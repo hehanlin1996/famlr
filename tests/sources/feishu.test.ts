@@ -615,4 +615,68 @@ describe('feishu source', () => {
     expect(retryRow?.attempts).toBe(1)
     expect(retryRow?.lastError).toContain('network timeout')
   })
+
+  it('cleans up first consumer on partial startup failure and does not hang in stop() if stdin is destroyed', async () => {
+    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    const client = new BusClient(socketPath)
+
+    // 1. Partial startup failure: card.action.trigger exits before ready
+    const partialRunner = new MockLarkRunner()
+    partialRunner.spawnConsume = (eventKey, args) => {
+      const handle = new FakeConsumeHandle()
+      partialRunner.spawnCalls.push({ eventKey, args, handle })
+      if (eventKey === 'im.message.receive_v1') {
+        queueMicrotask(() => handle.emitReady(eventKey))
+      } else {
+        queueMicrotask(() => {
+          handle.stderr.write('{"ok":false,"error":{"type":"validation","message":"bad key"}}\n')
+          handle.emit('exit', 2, null)
+        })
+      }
+      return handle
+    }
+
+    const partialDaemon = new FeishuSourceDaemon({
+      client,
+      config: FeishuSourceConfigSchema.parse({ ownerOpenId: 'ou_owner', allowedChats: [] }),
+      runner: partialRunner,
+      outboxPollMs: 60_000,
+    })
+
+    await expect(partialDaemon.start()).rejects.toThrow(/card\.action\.trigger failed before ready/)
+    const firstConsumer = partialRunner.spawnCalls.find(
+      (c) => c.eventKey === 'im.message.receive_v1',
+    )
+    expect(firstConsumer?.handle.signals).toEqual(['SIGTERM'])
+    expect(firstConsumer?.handle.stdinEnded).toBe(true)
+
+    // 2. Destroyed stdin before stop() resolves cleanly without hanging
+    const destroyedRunner = new MockLarkRunner()
+    const daemon = new FeishuSourceDaemon({
+      client,
+      config: FeishuSourceConfigSchema.parse({ ownerOpenId: 'ou_owner', allowedChats: [] }),
+      runner: destroyedRunner,
+      outboxPollMs: 60_000,
+    })
+    await daemon.start()
+    for (const call of destroyedRunner.spawnCalls) {
+      call.handle.stdin.destroy()
+    }
+    await expect(daemon.stop()).resolves.toBeUndefined()
+  })
 })
