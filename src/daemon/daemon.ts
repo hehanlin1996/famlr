@@ -115,7 +115,7 @@ export class FamlrDaemon {
   private passTimer?: NodeJS.Timeout
   private immediateTimer?: NodeJS.Timeout
   private nextEvalTimer?: NodeJS.Timeout
-  private passRunning = false
+  private activePass?: Promise<void>
   private rerunRequested = false
   private started = false
   private readonly seenFollowupInputs = new Set<string>()
@@ -125,7 +125,7 @@ export class FamlrDaemon {
     this.opts = opts
     this.famlrHome = opts.famlrHome ?? process.env.FAMLR_HOME ?? path.join(os.homedir(), '.famlr')
     this.socketPath = opts.socketPath ?? path.join(this.famlrHome, 'famlr.sock')
-    this.dbPath = opts.dbPath ?? path.join(this.famlrHome, 'famlr.db')
+    this.dbPath = opts.dbPath ?? path.join(this.famlrHome, 'state.db')
     this.lockPath = path.join(this.famlrHome, 'famlr.lock')
     this.passIntervalMs = opts.passIntervalMs ?? 2_000
   }
@@ -339,23 +339,29 @@ export class FamlrDaemon {
     if (!this.started || !this._engine || !this._effects || !this._sessionManager) {
       return
     }
-    if (this.passRunning) {
+    if (this.activePass) {
       this.rerunRequested = true
+      await this.activePass
       return
     }
 
-    this.passRunning = true
-    try {
-      do {
-        this.rerunRequested = false
-        this._engine.evaluateDue()
-        await this._effects.tick()
-        await this._sessionManager.pollAgents()
-      } while (this.rerunRequested && this.started)
-      this.scheduleNextEvalPass()
-    } finally {
-      this.passRunning = false
-    }
+    const pass = (async () => {
+      try {
+        do {
+          this.rerunRequested = false
+          this._engine!.evaluateDue()
+          await this._effects!.tick()
+          if (!this.started) break
+          await this._sessionManager!.pollAgents()
+        } while (this.rerunRequested && this.started)
+        this.scheduleNextEvalPass()
+      } finally {
+        this.activePass = undefined
+      }
+    })()
+
+    this.activePass = pass
+    await pass
   }
 
   private scheduleNextEvalPass(): void {
@@ -439,6 +445,10 @@ export class FamlrDaemon {
     if (this.nextEvalTimer) {
       clearTimeout(this.nextEvalTimer)
       this.nextEvalTimer = undefined
+    }
+
+    if (this.activePass) {
+      await this.activePass.catch(() => {})
     }
 
     await this._supervisor?.stop()
