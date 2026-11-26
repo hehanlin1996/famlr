@@ -242,14 +242,11 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     }
     const text = formatCandidateEnvelope(candidate, triggers)
     await this.ensureMainPane()
-    const delivered = await this.deliverOrQueue('famlr-main', {
+    await this.deliverOrQueue('famlr-main', {
       role: 'main',
       text,
       evalId: candidate.evalId,
     })
-    if (delivered) {
-      this.opts.engine.candidateDelivered(candidate.evalId)
-    }
   }
 
   private async handleStartTicket(payload: StartPayload): Promise<void> {
@@ -291,14 +288,19 @@ export class SessionManager implements AssessorPort, ExecutorPort {
         inputIds: pendingInputs.map((i) => i.id),
       })
     } catch (error) {
-      if (!(error instanceof Later)) {
-        this.opts.engine.deliveryFailed(
-          ticket.id,
-          assignment.id,
-          error instanceof Error ? error.message : String(error),
-        )
-      }
+      this.handleWorkerDeliveryError(ticket.id, assignment.id, error)
       throw error
+    }
+  }
+
+  private handleWorkerDeliveryError(ticketId: string, assignmentId: string, error: unknown): void {
+    if (!(error instanceof Later)) {
+      this.slots.release(ticketId)
+      this.opts.engine.deliveryFailed(
+        ticketId,
+        assignmentId,
+        error instanceof Error ? error.message : String(error),
+      )
     }
   }
 
@@ -312,8 +314,12 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       return
     }
 
-    const idSet = new Set(payload.inputIds)
-    const inputs = ticket.inputs.filter((i) => idSet.has(i.id))
+    const agentName = workerAgentName(ticket.id)
+    const alreadyQueued = new Set(
+      (this.pendingMessages.get(agentName) ?? []).flatMap((m) => m.inputIds ?? []),
+    )
+    const idSet = new Set([...ticket.undelivered, ...payload.inputIds])
+    const inputs = ticket.inputs.filter((i) => idSet.has(i.id) && !alreadyQueued.has(i.id))
     if (inputs.length === 0) {
       return
     }
@@ -323,25 +329,29 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       throw new Later(1000)
     }
 
-    const agentName = workerAgentName(ticket.id)
-    const state = await this.opts.host.getAgentState(agentName)
-    if (state === 'missing') {
-      const resumeSessionId = findSavedSessionId(ticket)
-      const pane = await this.ensureWorkerPane(ticket, assignment, resumeSessionId)
-      this.persistAssignmentPane(ticket.id, assignment.id, pane.paneId, pane.sessionId)
-      if (assignment.state === 'queued') {
-        this.opts.engine.assignmentStarted(ticket.id, assignment.id)
+    try {
+      const state = await this.opts.host.getAgentState(agentName)
+      if (state === 'missing') {
+        const resumeSessionId = findSavedSessionId(ticket)
+        const pane = await this.ensureWorkerPane(ticket, assignment, resumeSessionId)
+        this.persistAssignmentPane(ticket.id, assignment.id, pane.paneId, pane.sessionId)
+        if (assignment.state === 'queued') {
+          this.opts.engine.assignmentStarted(ticket.id, assignment.id)
+        }
       }
-    }
 
-    const envelope = formatWorkerEnvelope(ticket, assignment, inputs)
-    await this.deliverOrQueue(agentName, {
-      role: 'executor',
-      text: envelope,
-      ticketId: ticket.id,
-      assignmentId: assignment.id,
-      inputIds: inputs.map((i) => i.id),
-    })
+      const envelope = formatWorkerEnvelope(ticket, assignment, inputs)
+      await this.deliverOrQueue(agentName, {
+        role: 'executor',
+        text: envelope,
+        ticketId: ticket.id,
+        assignmentId: assignment.id,
+        inputIds: inputs.map((i) => i.id),
+      })
+    } catch (error) {
+      this.handleWorkerDeliveryError(ticket.id, assignment.id, error)
+      throw error
+    }
   }
 
   private async handleStopTicket(payload: StopPayload): Promise<void> {
@@ -513,6 +523,9 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     this.activeTurns.set(agentName, [...existingActive, ...batch])
 
     for (const item of batch) {
+      if (item.role === 'main' && item.evalId) {
+        this.opts.engine.candidateDelivered(item.evalId)
+      }
       if (item.role === 'executor' && item.ticketId && item.assignmentId && item.inputIds?.length) {
         this.opts.engine.inputsDelivered(item.ticketId, item.assignmentId, item.inputIds)
       }
@@ -598,9 +611,6 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     this.blockedAlerted.delete(agentName)
 
     for (const item of active) {
-      if (item.role === 'main' && item.evalId) {
-        this.opts.engine.candidateDelivered(item.evalId)
-      }
       if (item.role === 'executor' && item.ticketId) {
         if (item.inputIds && item.inputIds.length > 0) {
           this.opts.engine.inputsRead(item.ticketId, item.inputIds)
