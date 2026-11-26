@@ -1,0 +1,30 @@
+{
+  "name": "famlr",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "famlr": "./dist/cli/main.js",
+    "famlr-mcp": "./dist/mcp/bin.js"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsdown",
+    "check": "pnpm typecheck && pnpm test"
+  },
+  "dependencies": {
+    "cron-parser": "^5.10.6",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.10",
+    "tsdown": "^0.23.7",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}
