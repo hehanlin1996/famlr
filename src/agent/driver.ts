@@ -7,6 +7,7 @@ export interface DriverLaunchContext {
   agentName: string
   role: 'main' | 'executor'
   ticketId?: string
+  famlrHome?: string
   runtimeDir: string
   socketPath: string
   mcpCommand?: string
@@ -16,6 +17,7 @@ export interface DriverLaunchContext {
   resumeSessionId?: string
   sessionId?: string
   model?: string
+  autonomous?: boolean
   cwd: string
 }
 
@@ -37,6 +39,9 @@ function buildAgentEnv(ctx: DriverLaunchContext): Record<string, string> {
   const env: Record<string, string> = {
     FAMLR_SOCKET: ctx.socketPath,
     FAMLR_ROLE: ctx.role,
+  }
+  if (ctx.famlrHome) {
+    env.FAMLR_HOME = ctx.famlrHome
   }
   if (ctx.ticketId) {
     env.FAMLR_TICKET_ID = ctx.ticketId
@@ -74,13 +79,19 @@ function writeCommonRuntimeFiles(
   return { mcpConfigPath, promptPath, hooksPath, env }
 }
 
+function shellQuote(arg: string): string {
+  return `'${arg.replace(/'/g, `'\\''`)}'`
+}
+
 function hookCommand(ctx: DriverLaunchContext, event: string): string {
   const bin = ctx.famlrBin ?? 'famlr'
-  return `${bin} internal hook-event --agent ${ctx.agentName} --event ${event}`
+  return [bin, 'internal', 'hook-event', '--agent', ctx.agentName, '--event', event]
+    .map(shellQuote)
+    .join(' ')
 }
 
 /**
- * Generates launch specs, mcp.json, prompt.md, and Stop hooks for Claude Code.
+ * Generates launch specs, mcp.json, prompt.md, and Stop/Notification hooks for Claude Code.
  */
 export class ClaudeDriver implements AgentDriver {
   readonly kind: DriverKind = 'claude'
@@ -95,6 +106,17 @@ export class ClaudeDriver implements AgentDriver {
               {
                 type: 'command',
                 command: hookCommand(ctx, 'stop'),
+              },
+            ],
+          },
+        ],
+        Notification: [
+          {
+            matcher: '',
+            hooks: [
+              {
+                type: 'command',
+                command: hookCommand(ctx, 'notification'),
               },
             ],
           },
@@ -117,8 +139,8 @@ export class ClaudeDriver implements AgentDriver {
       '--strict-mcp-config',
       '--settings',
       hooksPath,
-      '--append-system-prompt',
-      ctx.systemPrompt,
+      '--append-system-prompt-file',
+      promptPath,
       '--dangerously-skip-permissions',
     )
 
@@ -157,6 +179,9 @@ export class CodexDriver implements AgentDriver {
     const args: string[] = []
     if (ctx.resumeSessionId) {
       args.push('resume', ctx.resumeSessionId)
+    }
+    if (ctx.autonomous !== false) {
+      args.push('--dangerously-bypass-approvals-and-sandbox')
     }
 
     args.push(

@@ -56,6 +56,8 @@ export class Evals {
     const nowMs = Date.parse(nowStr)
     const paused = this.deps.policy.isPaused()
     const shiftMs = Math.max(this.deps.config.evalWindowMs, 1000)
+    const rawTimeout = this.deps.config.evalTimeoutMs
+    const evalTimeoutMs = typeof rawTimeout === 'function' ? rawTimeout() : rawTimeout
 
     for (const thread of this.deps.repo.threads.list()) {
       const ev = thread.evaluating
@@ -69,11 +71,29 @@ export class Evals {
         continue
       }
 
-      if (ev.attempts === 0 && Date.parse(ev.deadlineAt) <= nowMs) {
+      if (Date.parse(ev.deadlineAt) > nowMs) {
+        continue
+      }
+
+      if (ev.attempts < 2) {
         const candidate = this.buildCandidate(ev)
         ev.attempts += 1
+        ev.deadlineAt = new Date(nowMs + evalTimeoutMs).toISOString()
         this.deps.repo.threads.save(thread)
-        this.deps.assessor.enqueue(candidate)
+        this.deps.assessor.enqueue({ ...candidate, deadlineAt: ev.deadlineAt })
+      } else {
+        const decision: Decision = {
+          id: key('dec', ev.id),
+          evalId: ev.id,
+          threadKey: thread.key,
+          kind: 'unavailable',
+          matchedRules: [],
+          reasons: [{ code: 'timeout' }],
+          at: nowStr,
+        }
+        this.deps.repo.decisions.save(decision)
+        this.settleEval(thread, decision, nowStr)
+        this.deps.assessor.cancel(ev.id)
       }
     }
   }
@@ -217,8 +237,15 @@ export class Evals {
     if (activeThread?.evaluating) {
       const now = isoTime(this.deps.now())
       const evId = activeThread.evaluating.id
+      const remainingIds = activeThread.evaluating.triggerIds.filter((id) => id !== triggerId)
       activeThread.evaluating.finishedAt = now
       activeThread.evaluating = undefined
+      if (remainingIds.length > 0) {
+        activeThread.pending = [
+          ...remainingIds,
+          ...activeThread.pending.filter((id) => !remainingIds.includes(id)),
+        ]
+      }
       this.promotePending(activeThread, now)
       this.deps.repo.threads.save(activeThread)
       this.deps.assessor.cancel(evId)
@@ -232,6 +259,10 @@ export class Evals {
       at: trigger.at,
       isOwner: trigger.isOwner,
     })
+
+    if (trigger.isOwner) {
+      this.tickets.markAttentionAnswered(ticketId, isoTime(this.deps.now()))
+    }
 
     for (const ref of trigger.threads) {
       this.tickets.bindThread(ticketId, ref, true)

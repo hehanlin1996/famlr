@@ -6,6 +6,7 @@ import { ZodError } from 'zod'
 import {
   DomainError,
   Engine,
+  key,
   type DecisionOutcome,
   type PolicyView,
   type Trigger,
@@ -163,13 +164,14 @@ export class BusServer {
         const now = new Date().toISOString()
 
         const results = list.map((item) => {
+          const derivedOwner = policyView.isOwner(item.actor)
           const trigger: Trigger = {
-            id: item.id ?? `trig-${randomUUID()}`,
+            id: item.id ?? (item.externalId ? key(item.source, item.externalId) : `trig-${randomUUID()}`),
             source: item.source,
             externalId: item.externalId,
             threads: item.threads,
             actor: item.actor,
-            isOwner: item.isOwner ?? policyView.isOwner(item.actor),
+            isOwner: item.source === 'local' ? (item.isOwner ?? derivedOwner) : derivedOwner,
             strength: item.strength,
             at: item.at ?? now,
             text: item.text,
@@ -264,7 +266,18 @@ export class BusServer {
         if (!req.outcome) {
           throw new HttpError(400, 'badRequest', 'route requires outcome or attachTicketId')
         }
-        return engine.decide(req.triggerId, req.outcome as DecisionOutcome)
+        const normalizedOutcome = {
+          ...req.outcome,
+          ...(req.outcome.reasons
+            ? {
+                reasons: req.outcome.reasons.map(({ message, detail, ...rest }) => ({
+                  ...rest,
+                  ...(detail !== undefined ? { detail } : message !== undefined ? { detail: message } : {}),
+                })),
+              }
+            : {}),
+        }
+        return engine.decide(req.triggerId, normalizedOutcome as DecisionOutcome)
       }
 
       case 'reply': {
@@ -328,6 +341,17 @@ export class BusServer {
             return { items: store.sources.list() }
           case 'policy':
             return store.policyVersions.current() ?? null
+          case 'outbox':
+            return this.options.outbox.list({
+              source: req.source,
+              limit: req.limit,
+              offset: req.offset,
+            })
+          case 'versions':
+            return {
+              policy: store.policyVersions.history(req.limit ?? 50),
+              sources: store.sourceVersions.history(req.limit ?? 50),
+            }
         }
         break
       }
@@ -336,22 +360,25 @@ export class BusServer {
         switch (req.target) {
           case 'policy': {
             if (!req.policy) throw new HttpError(400, 'badRequest', 'policy is required')
-            const version = store.policyVersions.save(
-              req.policy,
-              req.actor ?? 'rpc',
-            )
+            const current = store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
+            const merged = PolicyConfigSchema.parse({ ...current, ...req.policy })
+            const version = store.policyVersions.save(merged, req.actor ?? 'rpc')
             this.options.onPolicyOrSourcesChanged?.()
             return version
           }
           case 'source': {
             if (!req.source) throw new HttpError(400, 'badRequest', 'source is required')
             store.sources.save(req.source)
+            store.sourceVersions.save(store.sources.list(), req.actor ?? 'rpc')
             this.options.onPolicyOrSourcesChanged?.()
             return { ok: true, source: req.source }
           }
           case 'deleteSource': {
             if (!req.id) throw new HttpError(400, 'badRequest', 'id is required')
             const deleted = store.sources.delete(req.id)
+            if (deleted) {
+              store.sourceVersions.save(store.sources.list(), req.actor ?? 'rpc')
+            }
             this.options.onPolicyOrSourcesChanged?.()
             return { deleted }
           }

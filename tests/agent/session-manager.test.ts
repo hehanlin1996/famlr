@@ -263,6 +263,7 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(claudeFresh.herdrKind).toBe('claude')
     expect(claudeFresh.args).toContain('--mcp-config')
     expect(claudeFresh.args).toContain('--settings')
+    expect(claudeFresh.args).toContain('--append-system-prompt-file')
     expect(claudeFresh.args).not.toContain('--resume')
     expect(claudeFresh.env.FAMLR_SOCKET).toBe('/tmp/famlr.sock')
     expect(claudeFresh.env.FAMLR_ROLE).toBe('main')
@@ -274,7 +275,9 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(claudeMcp.mcpServers.famlr.env.FAMLR_ROLE).toBe('main')
 
     const claudeHooks = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'famlr-main', 'hooks.json'), 'utf8'))
-    expect(JSON.stringify(claudeHooks)).toContain('famlr internal hook-event --agent famlr-main --event stop')
+    expect(claudeHooks.hooks.Stop[0].hooks[0].command).toContain("'hook-event'")
+    expect(claudeHooks.hooks.Stop[0].hooks[0].command).toContain("'famlr-main'")
+    expect(claudeHooks.hooks.Notification[0].hooks[0].command).toContain("'notification'")
 
     const claudeResume = claude.prepareLaunch({
       agentName: 'worker-tk1',
@@ -301,6 +304,7 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     })
     expect(codexFresh.herdrKind).toBe('codex')
     expect(codexFresh.args[0]).not.toBe('resume')
+    expect(codexFresh.args).toContain('--dangerously-bypass-approvals-and-sandbox')
     expect(codexFresh.args.join(' ')).toContain('"hook-event"')
     expect(codexFresh.env.FAMLR_ROLE).toBe('executor')
     expect(codexFresh.env.FAMLR_TICKET_ID).toBe('tk_2')

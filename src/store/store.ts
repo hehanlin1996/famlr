@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
+import { z } from 'zod'
 import type {
   Decision,
   DecisionRepository,
@@ -47,6 +48,7 @@ export class SqliteStore implements Repositories {
   readonly decisions: DecisionRepository
   readonly sources: SourceRepository
   readonly policyVersions: Versions<PolicyConfig>
+  readonly sourceVersions: Versions<SourceRecord[]>
   readonly query: StoreQueries
 
   private txDepth = 0
@@ -248,6 +250,9 @@ export class SqliteStore implements Repositories {
 
     this.policyVersions = new Versions<PolicyConfig>(this.db, 'policy', (fn) => this.atomic(fn), {
       schema: PolicyConfigSchema,
+    })
+    this.sourceVersions = new Versions<SourceRecord[]>(this.db, 'sources', (fn) => this.atomic(fn), {
+      schema: z.array(SourceRecordSchema),
     })
 
     this.query = {

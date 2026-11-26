@@ -164,98 +164,102 @@ export async function runCronTick(client: BusClient, now: Date = new Date()): Pr
       continue
     }
 
-    const prevState: CronJobCursor = nextCursor.jobs[job.id] ?? {}
-    const quietActive =
-      job.respectQuietHours && policy?.quietHours
-        ? isInQuietHours(nowIso, policy.quietHours)
-        : false
+    try {
+      const prevState: CronJobCursor = nextCursor.jobs[job.id] ?? {}
+      const quietActive =
+        job.respectQuietHours && policy?.quietHours
+          ? isInQuietHours(nowIso, policy.quietHours)
+          : false
 
-    if (job.kind === 'cron' && job.expr) {
-      const interval = CronExpressionParser.parse(job.expr, {
-        currentDate: new Date(nowMs + 1),
-        tz: job.timezone ?? 'UTC',
-      })
-      const latestScheduled = interval.prev().toDate()
-      const latestMs = latestScheduled.getTime()
-      const lastTriggeredMs = prevState.lastTriggeredAt
-        ? Date.parse(prevState.lastTriggeredAt)
-        : undefined
+      if (job.kind === 'cron' && job.expr) {
+        const interval = CronExpressionParser.parse(job.expr, {
+          currentDate: new Date(nowMs + 1),
+          tz: job.timezone ?? 'UTC',
+        })
+        const latestScheduled = interval.prev().toDate()
+        const latestMs = latestScheduled.getTime()
+        const lastTriggeredMs = prevState.lastTriggeredAt
+          ? Date.parse(prevState.lastTriggeredAt)
+          : undefined
 
-      if (lastTriggeredMs !== undefined && latestMs <= lastTriggeredMs) {
-        continue
-      }
+        if (lastTriggeredMs !== undefined && latestMs <= lastTriggeredMs) {
+          continue
+        }
 
-      const ageMs = nowMs - latestMs
-      if (ageMs < 0 || ageMs > job.catchUpWindowMs) {
-        continue
-      }
-      if (quietActive) {
-        continue
-      }
+        const ageMs = nowMs - latestMs
+        if (ageMs < 0 || ageMs > job.catchUpWindowMs) {
+          continue
+        }
+        if (quietActive) {
+          continue
+        }
 
-      triggersToEmit.push(
-        buildCronTrigger(job, nowIso, latestScheduled.toISOString(), String(latestMs)),
-      )
-      nextCursor.jobs[job.id] = {
-        ...prevState,
-        lastTriggeredAt: nowIso,
-      }
-      cursorChanged = true
-      continue
-    }
-
-    if (job.kind === 'heartbeat' && job.intervalMs) {
-      if (quietActive) {
-        continue
-      }
-      const lastTriggeredMs = prevState.lastTriggeredAt
-        ? Date.parse(prevState.lastTriggeredAt)
-        : undefined
-      if (lastTriggeredMs !== undefined && nowMs - lastTriggeredMs < job.intervalMs) {
-        continue
-      }
-
-      triggersToEmit.push(buildCronTrigger(job, nowIso, nowIso, String(nowMs)))
-      nextCursor.jobs[job.id] = {
-        ...prevState,
-        lastTriggeredAt: nowIso,
-      }
-      cursorChanged = true
-      continue
-    }
-
-    if (job.kind === 'at' && job.at) {
-      if (prevState.status === 'completed' || prevState.status === 'expired') {
-        continue
-      }
-      const atMs = Date.parse(job.at)
-      if (Number.isNaN(atMs) || nowMs < atMs) {
-        continue
-      }
-
-      const overdueMs = nowMs - atMs
-      if (overdueMs > job.catchUpWindowMs) {
+        triggersToEmit.push(
+          buildCronTrigger(job, nowIso, latestScheduled.toISOString(), String(latestMs)),
+        )
         nextCursor.jobs[job.id] = {
           ...prevState,
-          status: 'expired',
-          completedAt: nowIso,
+          lastTriggeredAt: nowIso,
         }
         cursorChanged = true
         continue
       }
 
-      if (quietActive) {
+      if (job.kind === 'heartbeat' && job.intervalMs) {
+        if (quietActive) {
+          continue
+        }
+        const lastTriggeredMs = prevState.lastTriggeredAt
+          ? Date.parse(prevState.lastTriggeredAt)
+          : undefined
+        if (lastTriggeredMs !== undefined && nowMs - lastTriggeredMs < job.intervalMs) {
+          continue
+        }
+
+        triggersToEmit.push(buildCronTrigger(job, nowIso, nowIso, String(nowMs)))
+        nextCursor.jobs[job.id] = {
+          ...prevState,
+          lastTriggeredAt: nowIso,
+        }
+        cursorChanged = true
         continue
       }
 
-      triggersToEmit.push(buildCronTrigger(job, nowIso, new Date(atMs).toISOString(), String(atMs)))
-      nextCursor.jobs[job.id] = {
-        ...prevState,
-        status: 'completed',
-        lastTriggeredAt: nowIso,
-        completedAt: nowIso,
+      if (job.kind === 'at' && job.at) {
+        if (prevState.status === 'completed' || prevState.status === 'expired') {
+          continue
+        }
+        const atMs = Date.parse(job.at)
+        if (Number.isNaN(atMs) || nowMs < atMs) {
+          continue
+        }
+
+        const overdueMs = nowMs - atMs
+        if (overdueMs > job.catchUpWindowMs) {
+          nextCursor.jobs[job.id] = {
+            ...prevState,
+            status: 'expired',
+            completedAt: nowIso,
+          }
+          cursorChanged = true
+          continue
+        }
+
+        if (quietActive) {
+          continue
+        }
+
+        triggersToEmit.push(buildCronTrigger(job, nowIso, new Date(atMs).toISOString(), String(atMs)))
+        nextCursor.jobs[job.id] = {
+          ...prevState,
+          status: 'completed',
+          lastTriggeredAt: nowIso,
+          completedAt: nowIso,
+        }
+        cursorChanged = true
       }
-      cursorChanged = true
+    } catch (err) {
+      console.error(`[cron] job ${job.id} failed:`, err)
     }
   }
 

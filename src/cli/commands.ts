@@ -137,13 +137,14 @@ export async function sourcesShow(famlrHome: string, id: string): Promise<Source
 }
 
 export function sourcesLogs(famlrHome: string, id: string, lines = 100): string {
+  const safeLines = Math.max(1, Math.floor(lines))
   const logPath = path.join(famlrHome, 'logs', 'sources', `${id}.log`)
   if (!fs.existsSync(logPath)) {
     return ''
   }
   const content = fs.readFileSync(logPath, 'utf8')
   const split = content.split('\n')
-  return split.slice(-lines).join('\n')
+  return split.slice(-safeLines).join('\n')
 }
 
 async function setSourceEnabled(famlrHome: string, id: string, enabled: boolean): Promise<SourceRecord> {
@@ -331,6 +332,44 @@ export async function attachAgent(target = 'main', sessionName = 'famlr'): Promi
   })
 }
 
+function extractSessionIdFromJson(raw: string): string | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('{')) return undefined
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>
+    const candidate = parsed.session_id ?? parsed.sessionId ?? parsed['thread-id'] ?? parsed.threadId
+    return typeof candidate === 'string' && candidate.length > 0 ? candidate : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function readOptionalStdin(timeoutMs = 50): Promise<string> {
+  if (process.stdin.isTTY) return ''
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = []
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      process.stdin.off('data', onData)
+      process.stdin.off('end', onEnd)
+      process.stdin.off('error', onEnd)
+      resolve(Buffer.concat(chunks).toString('utf8'))
+    }
+    const onData = (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+    }
+    const onEnd = () => finish()
+    const timer = setTimeout(finish, timeoutMs)
+    process.stdin.on('data', onData)
+    process.stdin.once('end', onEnd)
+    process.stdin.once('error', onEnd)
+    process.stdin.resume()
+  })
+}
+
 export async function runInternalCommand(
   famlrHome: string,
   subcommand: string,
@@ -341,6 +380,7 @@ export async function runInternalCommand(
       let agentName = 'famlr-main'
       let event = 'stop'
       let sessionId: string | undefined
+      const positional: string[] = []
       for (let i = 0; i < args.length; i += 1) {
         if (args[i] === '--agent' && args[i + 1]) {
           agentName = args[i + 1]
@@ -351,6 +391,20 @@ export async function runInternalCommand(
         } else if (args[i] === '--session-id' && args[i + 1]) {
           sessionId = args[i + 1]
           i += 1
+        } else {
+          positional.push(args[i])
+        }
+      }
+      if (!sessionId) {
+        for (const arg of positional) {
+          sessionId = extractSessionIdFromJson(arg)
+          if (sessionId) break
+        }
+      }
+      if (!sessionId) {
+        const stdinText = await readOptionalStdin()
+        if (stdinText) {
+          sessionId = extractSessionIdFromJson(stdinText)
         }
       }
       const client = new BusClient(resolveSocketPath(famlrHome))

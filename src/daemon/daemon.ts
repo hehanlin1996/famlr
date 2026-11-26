@@ -213,6 +213,7 @@ export class FamlrDaemon {
           codex: new CodexDriver(),
         },
         wikiDir: this.opts.wikiDir ?? path.join(this.famlrHome, 'wiki'),
+        famlrHome: this.famlrHome,
         runtimeDir: path.join(this.famlrHome, 'runtime'),
         socketPath: this.socketPath,
         defaultCwd: this.opts.defaultCwd ?? this.famlrHome,
@@ -243,7 +244,8 @@ export class FamlrDaemon {
         executor: sessionManager,
         outbox,
         config: {
-          evalWindowMs: this.opts.evalWindowMs,
+          evalWindowMs: this.opts.evalWindowMs ?? 50,
+          evalTimeoutMs: () => getPolicy().evalTimeoutMs,
         },
         events: (event) => {
           const notice = noticeFromDomainEvent(event, store, this.seenFollowupInputs)
@@ -374,7 +376,7 @@ export class FamlrDaemon {
     let earliestMs = Infinity
     for (const thread of this._store.threads.list()) {
       const ev = thread.evaluating
-      if (ev && !ev.finishedAt && ev.attempts === 0) {
+      if (ev && !ev.finishedAt) {
         const deadlineMs = Date.parse(ev.deadlineAt)
         if (Number.isFinite(deadlineMs) && deadlineMs < earliestMs) {
           earliestMs = deadlineMs
@@ -418,6 +420,7 @@ export class FamlrDaemon {
     this.nextEvalTimer = undefined
     await this._supervisor?.stop().catch(() => {})
     await this._busServer?.close().catch(() => {})
+    await this._effects?.waitForInflight().catch(() => {})
     try {
       this._store?.close()
     } catch {
@@ -453,6 +456,7 @@ export class FamlrDaemon {
 
     await this._supervisor?.stop()
     await this._busServer?.close()
+    await this._effects?.waitForInflight()
     this._store?.close()
     this._store = undefined
     this._outbox = undefined

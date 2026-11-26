@@ -12,6 +12,8 @@ import type { DomainEvents, PolicyView, Repositories, AssessorPort, ExecutorPort
 export interface EngineConfig {
   /** Evaluation debounce window in milliseconds. */
   evalWindowMs?: number
+  /** Evaluation response timeout in milliseconds. */
+  evalTimeoutMs?: number | (() => number)
 }
 
 export interface PartDeps {

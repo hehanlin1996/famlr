@@ -196,11 +196,40 @@ export class DurableOutbox implements OutboxPort {
 
       const nextAttempts = row.attempts + 1
       const nextStatus: OutboxStatus = nextAttempts >= MAX_BLOCKING_FAILURES ? 'failed' : 'pending'
+      const backoffMs = Math.min(300_000, 5_000 * 2 ** row.attempts)
       this.store.db
         .prepare(
           'UPDATE outbox SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE id = ?',
         )
-        .run(nextStatus, nextAttempts, ts, outcome.error, nowIso, id)
+        .run(nextStatus, nextAttempts, ts + backoffMs, outcome.error, nowIso, id)
     })
+  }
+
+  /**
+   * Lists outbox rows (most recent first) for inspection/querying.
+   */
+  list(opts: { source?: string; limit?: number; offset?: number } = {}): {
+    items: OutboxRow[]
+    total: number
+  } {
+    const limit = opts.limit ?? 50
+    const offset = opts.offset ?? 0
+    const hasSource = opts.source !== undefined
+    const totalRow = hasSource
+      ? (this.store.db.prepare('SELECT COUNT(*) AS total FROM outbox WHERE source = ?').get(opts.source!) as {
+          total: number
+        })
+      : (this.store.db.prepare('SELECT COUNT(*) AS total FROM outbox').get() as { total: number })
+    const rows = hasSource
+      ? (this.store.db
+          .prepare('SELECT * FROM outbox WHERE source = ? ORDER BY rowid DESC LIMIT ? OFFSET ?')
+          .all(opts.source!, limit, offset) as unknown as RawOutboxRow[])
+      : (this.store.db
+          .prepare('SELECT * FROM outbox ORDER BY rowid DESC LIMIT ? OFFSET ?')
+          .all(limit, offset) as unknown as RawOutboxRow[])
+    return {
+      items: rows.map((r) => this.mapRow(r)),
+      total: totalRow.total,
+    }
   }
 }

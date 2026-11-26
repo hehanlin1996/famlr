@@ -119,16 +119,18 @@ export class Assignments {
         question: report.question ?? report.summary,
         at: reportAt,
       }
-    } else if (report.state === 'ready') {
-      assignment.state = 'completed'
-      assignment.endedAt = now
-    } else if (report.state === 'waiting' || report.state === 'blocked') {
-      assignment.state = 'completed'
-      assignment.endedAt = now
+    } else if (report.state === 'progress' || report.state === 'waiting' || report.state === 'ready') {
+      if (ticket.attention && !ticket.attention.answeredAt) {
+        ticket.attention.answeredAt = now
+      }
+      if (report.state === 'ready' || report.state === 'waiting') {
+        assignment.state = 'completed'
+        assignment.endedAt = now
+      }
     } else if (report.state === 'failed') {
       assignment.state = 'failed'
       assignment.endedAt = now
-    } else if (report.state === 'dropped') {
+    } else if (report.state === 'blocked' || report.state === 'dropped') {
       assignment.state = 'completed'
       assignment.endedAt = now
     }

@@ -78,8 +78,9 @@ export const OutboxOutcomeSchema = z.discriminatedUnion('status', [
 
 export const ReasonSchema = z.object({
   code: z.string(),
-  message: z.string(),
-  meta: z.record(z.string(), z.unknown()).optional(),
+  detail: z.string().optional(),
+  ruleId: z.string().optional(),
+  message: z.string().optional(),
 })
 
 export const DecisionOutcomeSchema = z.discriminatedUnion('kind', [
@@ -154,7 +155,17 @@ export const RpcRequestSchema = z.discriminatedUnion('method', [
   }),
   z.object({
     method: z.literal('query'),
-    target: z.enum(['tickets', 'triggers', 'decisions', 'threads', 'ticket', 'sources', 'policy']),
+    target: z.enum([
+      'tickets',
+      'triggers',
+      'decisions',
+      'threads',
+      'ticket',
+      'sources',
+      'policy',
+      'outbox',
+      'versions',
+    ]),
     id: z.string().optional(),
     limit: z.number().int().positive().max(500).optional(),
     offset: z.number().int().nonnegative().optional(),
@@ -165,7 +176,7 @@ export const RpcRequestSchema = z.discriminatedUnion('method', [
   z.object({
     method: z.literal('configure'),
     target: z.enum(['policy', 'source', 'deleteSource']),
-    policy: PolicyConfigSchema.optional(),
+    policy: PolicyConfigSchema.partial().optional(),
     source: SourceRecordSchema.optional(),
     id: z.string().optional(),
     actor: z.string().optional(),

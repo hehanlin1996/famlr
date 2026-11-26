@@ -48,7 +48,8 @@ export class Engine {
       events: { emit: options.events ?? (() => {}) },
       now: options.now ?? (() => new Date().toISOString()),
       config: {
-        evalWindowMs: options.config?.evalWindowMs ?? 5000,
+        evalWindowMs: options.config?.evalWindowMs ?? 50,
+        evalTimeoutMs: options.config?.evalTimeoutMs ?? 30_000,
       },
     }
     this.replies = new Replies(this.deps)

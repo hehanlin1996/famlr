@@ -7,6 +7,7 @@ import { z } from 'zod'
 import { BusClient } from '../bus/client.ts'
 import { isoTime, key, type ThreadRef, type Trigger } from '../core/index.ts'
 import type { OutboxRow, PolicyConfig, SourceRecord } from '../store/index.ts'
+import type { Thread } from '../core/index.ts'
 
 export const FeishuSourceConfigSchema = z.object({
   larkCliBin: z.string().min(1).default('lark-cli'),
@@ -71,6 +72,7 @@ export interface FeishuSourceDaemonOptions {
   runner?: LarkRunner
   outboxPollMs?: number
   readyTimeoutMs?: number
+  onFatalError?: (error: Error) => void
 }
 
 /**
@@ -245,7 +247,8 @@ export function normalizeFeishuMessageEvent(
   if (config.botOpenId && senderId === config.botOpenId) {
     return undefined
   }
-  if (config.botAppId && senderId === config.botAppId) {
+  const senderAppId = asString(senderIdObj?.app_id)
+  if (config.botAppId && (senderId === config.botAppId || senderAppId === config.botAppId)) {
     return undefined
   }
 
@@ -452,6 +455,7 @@ export class FeishuSourceDaemon {
   private readonly runner: LarkRunner
   private readonly outboxPollMs: number
   private readonly readyTimeoutMs: number
+  private readonly onFatalError?: (error: Error) => void
 
   private readonly consumers: ActiveConsumer[] = []
   private outboxTimer?: NodeJS.Timeout
@@ -464,6 +468,7 @@ export class FeishuSourceDaemon {
     this.runner = options.runner ?? createDefaultLarkRunner(options.config.larkCliBin)
     this.outboxPollMs = options.outboxPollMs ?? 500
     this.readyTimeoutMs = options.readyTimeoutMs ?? 15_000
+    this.onFatalError = options.onFatalError
   }
 
   async start(): Promise<void> {
@@ -539,7 +544,29 @@ export class FeishuSourceDaemon {
   }
 
   private async runStartupBackfill(): Promise<void> {
-    if (this.config.allowedChats.length === 0) {
+    let chatIds = [...this.config.allowedChats]
+    if (chatIds.length === 0) {
+      try {
+        const res = await this.client.rpc<{ items: Thread[] }>({
+          method: 'query',
+          target: 'threads',
+          limit: 200,
+        })
+        const discovered = new Set<string>()
+        for (const thread of res.items) {
+          if (thread.ref.source !== 'feishu') continue
+          const colonIdx = thread.ref.id.indexOf(':')
+          const chatId = colonIdx > 0 ? thread.ref.id.slice(0, colonIdx) : thread.ref.id
+          if (chatId && chatId !== 'card') {
+            discovered.add(chatId)
+          }
+        }
+        chatIds = [...discovered]
+      } catch {
+        // skip gracefully if thread query fails
+      }
+    }
+    if (chatIds.length === 0) {
       return
     }
 
@@ -549,7 +576,7 @@ export class FeishuSourceDaemon {
     const endIso = now.toISOString()
     const notices: FeishuNotice[] = []
 
-    for (const chatId of this.config.allowedChats) {
+    for (const chatId of chatIds) {
       try {
         const result = await this.runner.exec([
           'im',
@@ -703,10 +730,24 @@ export class FeishuSourceDaemon {
         }
       })
 
-      handle.once('error', (err) => failBeforeReady(err.message))
+      handle.once('error', (err) => {
+        if (!settled) {
+          failBeforeReady(err.message)
+          return
+        }
+        if (!this.stopped) {
+          const fatal = new Error(`lark-cli event consume ${eventKey} errored: ${err.message}`)
+          void this.stop().finally(() => this.onFatalError?.(fatal))
+        }
+      })
       handle.once('exit', (code) => {
         if (!settled) {
           failBeforeReady(`exit=${code ?? 'null'} ${stderrLines.join(' | ')}`)
+          return
+        }
+        if (!this.stopped) {
+          const fatal = new Error(`lark-cli event consume ${eventKey} exited unexpectedly with code ${code ?? 'null'}`)
+          void this.stop().finally(() => this.onFatalError?.(fatal))
         }
       })
     })
@@ -781,6 +822,7 @@ export class FeishuSourceDaemon {
       return
     }
 
+    const idempotencyKey = row.id.length > 50 ? key('feishu-idem', row.id) : row.id
     const cardJson = asString(row.message.channel.meta?.cardJson)
     const args = cardJson
       ? [
@@ -796,7 +838,7 @@ export class FeishuSourceDaemon {
           cardJson,
           '--reply-in-thread',
           '--idempotency-key',
-          row.id,
+          idempotencyKey,
         ]
       : [
           'im',
@@ -809,7 +851,7 @@ export class FeishuSourceDaemon {
           row.message.text,
           '--reply-in-thread',
           '--idempotency-key',
-          row.id,
+          idempotencyKey,
         ]
 
     try {
@@ -865,19 +907,38 @@ export async function runFeishuSourceCli(argv: string[] = process.argv.slice(2))
     ownerOpenId: parsedConfig.ownerOpenId || policyEntry?.value.ownerOpenId || '',
   }
 
-  const daemon = new FeishuSourceDaemon({ client, config })
+  let fatalError: Error | undefined
+  let resolveDone!: () => void
+  const donePromise = new Promise<void>((resolve) => {
+    resolveDone = resolve
+  })
+
+  const daemon = new FeishuSourceDaemon({
+    client,
+    config,
+    onFatalError: (err) => {
+      fatalError = err
+      resolveDone()
+    },
+  })
   await daemon.start()
 
-  await new Promise<void>((resolve) => {
-    let stopping = false
-    const shutdown = () => {
-      if (stopping) return
-      stopping = true
-      void daemon.stop().finally(resolve)
-    }
-    process.once('SIGINT', shutdown)
-    process.once('SIGTERM', shutdown)
-  })
+  let stopping = false
+  const shutdown = () => {
+    if (stopping) return
+    stopping = true
+    void daemon.stop().finally(resolveDone)
+  }
+  process.once('SIGINT', shutdown)
+  process.once('SIGTERM', shutdown)
+
+  await donePromise
+  process.off('SIGINT', shutdown)
+  process.off('SIGTERM', shutdown)
+
+  if (fatalError) {
+    throw fatalError
+  }
 
   return 0
 }

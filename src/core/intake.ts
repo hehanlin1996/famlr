@@ -73,18 +73,22 @@ export class Intake {
           isOwner: normalized.isOwner,
         })
 
-        if (runningAssignment(updated)) {
+        const currentTicket = normalized.isOwner
+          ? this.tickets.markAttentionAnswered(ticketId, at)
+          : updated
+
+        if (runningAssignment(currentTicket)) {
           this.deps.executor.deliverInputs(ticketId, [input.id])
-        } else if (latestAssignment(updated)?.state !== 'queued') {
+        } else if (latestAssignment(currentTicket)?.state !== 'queued') {
           const now = isoTime(this.deps.now())
           const assignment: Assignment = {
-            id: key('asg', ticketId, String(updated.assignments.length + 1), now),
+            id: key('asg', ticketId, String(currentTicket.assignments.length + 1), now),
             state: 'queued',
             createdAt: now,
           }
-          updated.assignments.push(assignment)
-          updated.updatedAt = now
-          this.deps.repo.tickets.save(updated)
+          currentTicket.assignments.push(assignment)
+          currentTicket.updatedAt = now
+          this.deps.repo.tickets.save(currentTicket)
           this.deps.executor.resumeTicket(ticketId, assignment.id)
         }
       }
@@ -94,9 +98,5 @@ export class Intake {
     const primaryRef = normalized.threads[0] ?? { source: normalized.source, id: normalized.id }
     enqueueForEval(this.deps, primaryRef, normalized.id, at)
     return 'stored'
-  }
-
-  getReplies(): Replies {
-    return this.replies
   }
 }
