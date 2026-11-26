@@ -347,7 +347,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
   })
 
   it('performs crash recovery sweep on startup and enforces famlr.lock', async () => {
-    const dbPath = path.join(tmpDir, 'famlr.db')
+    const dbPath = path.join(tmpDir, 'state.db')
     const preStore = openSqliteStore(dbPath)
     const preOutbox = new DurableOutbox(preStore)
     const preEffects = new EffectsQueue(preStore)
