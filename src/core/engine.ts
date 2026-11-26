@@ -1,0 +1,201 @@
+import { Assignments } from './assignments.ts'
+import { Evals, type DecisionOutcome } from './evals.ts'
+import { Intake } from './intake.ts'
+import type { Decision, ThreadRef, Ticket, Trigger, WorkerReport } from './model.ts'
+import type { EngineConfig, PartDeps } from './part.ts'
+import type {
+  AssessorPort,
+  Candidate,
+  DomainEventSink,
+  ExecutorPort,
+  OutboxPort,
+  PolicyView,
+  Repositories,
+} from './ports.ts'
+import { Replies, type ReplyRequest, type ReplyResult } from './replies.ts'
+import { Tickets } from './tickets.ts'
+
+export interface EngineOptions {
+  repo: Repositories
+  policy: PolicyView
+  assessor: AssessorPort
+  executor: ExecutorPort
+  outbox: OutboxPort
+  events?: DomainEventSink
+  now?: () => string
+  config?: EngineConfig
+}
+
+/**
+ * Deterministic core state machine coordinating Intake, Evals, Tickets, Assignments, and Replies.
+ * Every public mutator executes inside repo.atomic().
+ */
+export class Engine {
+  private readonly deps: PartDeps
+  private readonly replies: Replies
+  private readonly tickets: Tickets
+  private readonly intake: Intake
+  private readonly evals: Evals
+  private readonly assignments: Assignments
+
+  constructor(options: EngineOptions) {
+    this.deps = {
+      repo: options.repo,
+      policy: options.policy,
+      assessor: options.assessor,
+      executor: options.executor,
+      outbox: options.outbox,
+      events: { emit: options.events ?? (() => {}) },
+      now: options.now ?? (() => new Date().toISOString()),
+      config: {
+        evalWindowMs: options.config?.evalWindowMs ?? 5000,
+      },
+    }
+    this.replies = new Replies(this.deps)
+    this.tickets = new Tickets(this.deps, this.replies)
+    this.intake = new Intake(this.deps, this.tickets, this.replies)
+    this.evals = new Evals(this.deps, this.tickets, this.replies)
+    this.assignments = new Assignments(this.deps, this.tickets, this.replies)
+  }
+
+  // --- Sources ---
+
+  receive(trigger: Trigger): 'stored' | 'duplicate' | 'filtered' {
+    return this.deps.repo.atomic(() => this.intake.receive(trigger))
+  }
+
+  bindThread(ticketId: string, thread: ThreadRef, own: boolean): Ticket {
+    return this.deps.repo.atomic(() => this.tickets.bindThread(ticketId, thread, own))
+  }
+
+  threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
+    this.deps.repo.atomic(() => this.tickets.threadClosed(thread, outcome, at))
+  }
+
+  // --- Clock ---
+
+  evaluateDue(): void {
+    this.deps.repo.atomic(() => this.evals.evaluateDue())
+  }
+
+  // --- Main ---
+
+  candidate(triggerId: string): Candidate | undefined {
+    return this.evals.candidate(triggerId)
+  }
+
+  candidateDelivered(evalId: string): void {
+    this.deps.repo.atomic(() => this.evals.candidateDelivered(evalId))
+  }
+
+  decide(triggerId: string, outcome: DecisionOutcome): Decision {
+    return this.deps.repo.atomic(() => this.evals.decide(triggerId, outcome))
+  }
+
+  attach(ticketId: string, triggerId: string, note?: string): Ticket {
+    return this.deps.repo.atomic(() => this.evals.attach(ticketId, triggerId, note))
+  }
+
+  reply(request: ReplyRequest): ReplyResult {
+    return this.deps.repo.atomic(() => this.replies.send(request))
+  }
+
+  note(ticketId: string, text: string): Ticket {
+    return this.deps.repo.atomic(() => this.tickets.note(ticketId, text))
+  }
+
+  requestStatus(ticketId: string): boolean {
+    return this.deps.repo.atomic(() => this.tickets.requestStatus(ticketId))
+  }
+
+  // --- Executor ---
+
+  assignmentStarted(ticketId: string, assignmentId: string): void {
+    this.deps.repo.atomic(() => this.assignments.assignmentStarted(ticketId, assignmentId))
+  }
+
+  inputsDelivered(ticketId: string, assignmentId: string, inputIds: string[]): void {
+    this.deps.repo.atomic(() => this.assignments.inputsDelivered(ticketId, assignmentId, inputIds))
+  }
+
+  inputsRead(ticketId: string, inputIds: string[]): void {
+    this.deps.repo.atomic(() => this.assignments.inputsRead(ticketId, inputIds))
+  }
+
+  turnEnded(ticketId: string, assignmentId: string): void {
+    this.deps.repo.atomic(() => this.assignments.turnEnded(ticketId, assignmentId))
+  }
+
+  deliveryFailed(ticketId: string, assignmentId: string, error: string): void {
+    this.deps.repo.atomic(() => this.assignments.deliveryFailed(ticketId, assignmentId, error))
+  }
+
+  report(ticketId: string, report: WorkerReport): Ticket {
+    return this.deps.repo.atomic(() => this.assignments.report(ticketId, report))
+  }
+
+  ack(ticketId: string, triggerId: string, text: string): boolean {
+    return this.deps.repo.atomic(() => this.assignments.ack(ticketId, triggerId, text))
+  }
+
+  followForContext(ticketId: string, thread: ThreadRef): boolean {
+    return this.deps.repo.atomic(() => this.tickets.followForContext(ticketId, thread))
+  }
+
+  markUnrelated(ticketId: string, threadKey: string, reason: string): void {
+    this.deps.repo.atomic(() => this.tickets.markUnrelated(ticketId, threadKey, reason))
+  }
+
+  handback(ticketId: string, triggerId: string, reason: string): boolean {
+    return this.deps.repo.atomic(() => this.assignments.handback(ticketId, triggerId, reason))
+  }
+
+  assignmentInterrupted(ticketId: string, assignmentId: string): void {
+    this.deps.repo.atomic(() => this.assignments.assignmentInterrupted(ticketId, assignmentId))
+  }
+
+  // --- CLI / Owner ---
+
+  stopTicket(ticketId: string, reason?: string): Ticket {
+    return this.deps.repo.atomic(() => this.assignments.stopTicket(ticketId, reason))
+  }
+
+  retryTicket(ticketId: string): Ticket {
+    return this.deps.repo.atomic(() => this.assignments.retryTicket(ticketId))
+  }
+
+  unsubscribe(threadKey: string): boolean {
+    return this.deps.repo.atomic(() => this.tickets.unsubscribe(threadKey))
+  }
+
+  reevaluate(triggerId: string): boolean {
+    return this.deps.repo.atomic(() => this.evals.reevaluate(triggerId))
+  }
+}
+
+export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
+
+export type EngineForMain = Pick<
+  Engine,
+  'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'note' | 'requestStatus'
+>
+
+export type EngineForExecutor = Pick<
+  Engine,
+  | 'assignmentStarted'
+  | 'inputsDelivered'
+  | 'inputsRead'
+  | 'turnEnded'
+  | 'deliveryFailed'
+  | 'report'
+  | 'ack'
+  | 'followForContext'
+  | 'markUnrelated'
+  | 'handback'
+  | 'assignmentInterrupted'
+>
+
+export type EngineForCli = Pick<
+  Engine,
+  'stopTicket' | 'retryTicket' | 'unsubscribe' | 'reevaluate'
+>
