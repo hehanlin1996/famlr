@@ -558,6 +558,17 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   }
 
   /**
+   * Delivers a notice or relay message to the `famlr-main` coordinator pane.
+   */
+  async deliverMainNotice(text: string): Promise<void> {
+    await this.ensureMainPane()
+    await this.deliverOrQueue('famlr-main', {
+      role: 'main',
+      text,
+    })
+  }
+
+  /**
    * Handles a turn-end or lifecycle hook event (e.g. from `famlr internal hook-event`).
    */
   async onHookEvent(event: HookEvent): Promise<void> {
