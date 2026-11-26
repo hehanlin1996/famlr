@@ -1,0 +1,354 @@
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { BusClient } from '../../src/bus/client.ts'
+import { BusServer } from '../../src/bus/server.ts'
+import { Engine, type AssessorPort, type ExecutorPort } from '../../src/core/index.ts'
+import {
+  buildPolicyView,
+  DurableOutbox,
+  openSqliteStore,
+  PolicyConfigSchema,
+  type SourceRecord,
+} from '../../src/store/index.ts'
+import { SourceSupervisor } from '../../src/supervisor/supervisor.ts'
+
+function makeTestEnv() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-bus-test-'))
+  const dbPath = path.join(dir, 'famlr.db')
+  const socketPath = path.join(os.tmpdir(), `famlr-test-${randomUUID().slice(0, 8)}.sock`)
+
+  const store = openSqliteStore(dbPath)
+  const outbox = new DurableOutbox(store)
+  const policy = PolicyConfigSchema.parse({ ownerOpenId: 'owner-1' })
+  store.policyVersions.save(policy, 'test')
+
+  const assessor: AssessorPort = {
+    enqueue() {},
+    cancel() {},
+  }
+  const executor: ExecutorPort = {
+    startTicket() {},
+    deliverInputs() {},
+    stopTicket() {},
+    resumeTicket() {},
+  }
+
+  const getPolicyView = () => {
+    const currentPolicy = store.policyVersions.current()?.value ?? policy
+    const sources = new Map<string, SourceRecord>(store.sources.list().map((s) => [s.id, s]))
+    return buildPolicyView(currentPolicy, sources)
+  }
+
+  const engine = new Engine({
+    repo: store,
+    policy: {
+      sourceMode: (s) => getPolicyView().sourceMode(s),
+      isOwner: (a) => getPolicyView().isOwner(a),
+      gate: (t) => getPolicyView().gate(t),
+      isPaused: () => getPolicyView().isPaused(),
+      maxConcurrentExecutors: () => getPolicyView().maxConcurrentExecutors(),
+    },
+    assessor,
+    executor,
+    outbox,
+  })
+
+  return { dir, socketPath, store, outbox, engine, getPolicyView }
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 5000, intervalMs = 30): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((r) => setTimeout(r, intervalMs))
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`)
+}
+
+describe('BusServer, BusClient & SourceSupervisor', () => {
+  const cleanups: Array<() => Promise<void> | void> = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const fn = cleanups.pop()!
+      await fn()
+    }
+  })
+
+  it('submits triggers, updates cursor, claims and settles outbox, and handles RPCs via BusClient', async () => {
+    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+
+    store.sources.save({
+      id: 'test',
+      title: 'Test Source',
+      kind: 'interval',
+      command: '',
+      schedule: '60000',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    const client = new BusClient(socketPath)
+
+    // 1. Submit trigger via POST /v1/triggers
+    const res = await client.submitTriggers([
+      {
+        id: 'trig-1',
+        source: 'test',
+        threads: [{ source: 'test', id: 'th-1' }],
+        actor: { source: 'test', id: 'owner-1', name: 'Owner' },
+        isOwner: true,
+        strength: 'explicit',
+        at: '2026-11-26T12:00:00.000Z',
+        text: 'hello famlr',
+        channel: { source: 'test', thread: { source: 'test', id: 'th-1' } },
+        meta: {},
+      },
+    ])
+    expect(res.results).toEqual([{ id: 'trig-1', status: 'stored' }])
+
+    // Duplicate check
+    const dup = await client.submitTriggers([
+      {
+        id: 'trig-1',
+        source: 'test',
+        threads: [{ source: 'test', id: 'th-1' }],
+        actor: { source: 'test', id: 'owner-1', name: 'Owner' },
+        isOwner: true,
+        strength: 'explicit',
+        at: '2026-11-26T12:00:00.000Z',
+        text: 'hello famlr',
+        meta: {},
+      },
+    ])
+    expect(dup.results).toEqual([{ id: 'trig-1', status: 'duplicate' }])
+
+    // 2. Cursor GET & PUT
+    expect(await client.getCursor('test')).toBeNull()
+    await client.setCursor('test', { seq: 42 })
+    expect(await client.getCursor('test')).toEqual({ seq: 42 })
+
+    // 3. Outbox claim & settle via POST /v1/outbox/claim & POST /v1/outbox/:id/settle
+    await client.rpc({
+      method: 'reply',
+      request: {
+        channel: { source: 'test', thread: { source: 'test', id: 'th-1' } },
+        purpose: 'direct_reply',
+        text: 'pong',
+        idempotencyKey: 'msg-1',
+      },
+    })
+
+    const claimed = await client.claimOutbox('test', 10)
+    expect(claimed).toHaveLength(1)
+    expect(claimed[0].id).toBe('msg-1')
+    expect(claimed[0].status).toBe('sending')
+
+    await client.settleOutbox('msg-1', { status: 'sent' })
+    expect(outbox.status('msg-1')?.status).toBe('sent')
+
+    // 4. RPC query & daemonStatus
+    const queried = await client.rpc<{ items: unknown[]; total: number }>({
+      method: 'query',
+      target: 'triggers',
+      source: 'test',
+    })
+    expect(queried.total).toBe(1)
+
+    const status = await client.rpc<{ status: string }>({ method: 'daemonStatus' })
+    expect(status.status).toBe('ok')
+  })
+
+  it('SourceSupervisor launches an interval probe script that reads cursor, emits trigger, and updates cursor & health', async () => {
+    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+    await server.listen(socketPath)
+
+    const probePath = path.join(dir, 'probe-ok.mjs')
+    fs.writeFileSync(
+      probePath,
+      `
+import http from 'node:http';
+
+const socketPath = process.env.FAMLR_SOCKET;
+const sourceId = process.env.FAMLR_SOURCE_ID;
+
+function req(method, urlPath, body) {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const r = http.request({
+      socketPath,
+      path: urlPath,
+      method,
+      headers: payload ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {},
+    }, (res) => {
+      let data = '';
+      res.on('data', (c) => data += c);
+      res.on('end', () => resolve({ status: res.statusCode, body: data ? JSON.parse(data) : null }));
+    });
+    r.on('error', reject);
+    if (payload) r.write(payload);
+    r.end();
+  });
+}
+
+const cur = await req('GET', '/v1/sources/' + encodeURIComponent(sourceId) + '/cursor');
+const nextSeq = (cur.body?.cursor?.seq ?? 0) + 1;
+await req('POST', '/v1/triggers', {
+  triggers: [{
+    id: 'probe-trig-' + nextSeq,
+    source: sourceId,
+    threads: [{ source: sourceId, id: 'thread-probe' }],
+    actor: { source: sourceId, id: 'owner-1' },
+    isOwner: true,
+    strength: 'explicit',
+    at: new Date().toISOString(),
+    text: 'probe tick ' + nextSeq,
+    meta: {},
+  }],
+});
+await req('PUT', '/v1/sources/' + encodeURIComponent(sourceId) + '/cursor', { cursor: { seq: nextSeq } });
+`,
+    )
+
+    store.sources.save({
+      id: 'probe-src',
+      title: 'Probe Source',
+      kind: 'interval',
+      command: `node ${JSON.stringify(probePath)}`,
+      schedule: '60000',
+      mode: 'auto',
+      config: { timeoutMs: 5000 },
+      enabled: true,
+    })
+
+    const supervisor = new SourceSupervisor({
+      store,
+      famlrHome: dir,
+      socketPath,
+    })
+
+    cleanups.push(async () => {
+      await supervisor.stop()
+      await server.close()
+      store.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    supervisor.start()
+
+    await waitFor(() => {
+      const src = store.sources.get('probe-src')
+      return src?.health?.status === 'ok' && store.query.triggers({ source: 'probe-src' }).total >= 1
+    })
+
+    const src = store.sources.get('probe-src')!
+    expect(src.health?.ok).toBe(true)
+    expect(src.health?.status).toBe('ok')
+    expect(src.health?.consecutiveFailures).toBe(0)
+    expect(src.cursor).toEqual({ seq: 1 })
+    expect(store.triggers.get('probe-trig-1')?.text).toBe('probe tick 1')
+  })
+
+  it('SIGTERM-kills misbehaving interval script past timeoutMs, increments consecutiveFailures, schedules backoff, and leaves BusServer healthy', async () => {
+    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+    await server.listen(socketPath)
+
+    const badProbePath = path.join(dir, 'probe-hang.mjs')
+    fs.writeFileSync(
+      badProbePath,
+      `
+for (let i = 0; i < 20; i++) {
+  console.log('noisy stdout line ' + i);
+}
+console.error('noisy stderr line');
+setInterval(() => {}, 10000);
+`,
+    )
+
+    store.sources.save({
+      id: 'bad-src',
+      title: 'Hanging Source',
+      kind: 'interval',
+      command: `node ${JSON.stringify(badProbePath)}`,
+      schedule: '50',
+      mode: 'auto',
+      config: { timeoutMs: 300 },
+      enabled: true,
+    })
+
+    const supervisor = new SourceSupervisor({
+      store,
+      famlrHome: dir,
+      socketPath,
+      baseBackoffMs: 250,
+    })
+
+    cleanups.push(async () => {
+      await supervisor.stop()
+      await server.close()
+      store.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    supervisor.start()
+
+    await waitFor(() => {
+      const src = store.sources.get('bad-src')
+      return (src?.health?.consecutiveFailures ?? 0) >= 1
+    }, 5000)
+
+    const src = store.sources.get('bad-src')!
+    expect(src.health?.ok).toBe(false)
+    expect(src.health?.status).toBe('failing')
+    expect(src.health?.consecutiveFailures).toBeGreaterThanOrEqual(1)
+    expect(src.health?.nextRunAt).toBeTruthy()
+    expect(src.health?.error).toMatch(/timed out/i)
+
+    // Log file captured noisy stdout/stderr
+    const logPath = path.join(dir, 'logs', 'sources', 'bad-src.log')
+    expect(fs.existsSync(logPath)).toBe(true)
+    const logContent = fs.readFileSync(logPath, 'utf8')
+    expect(logContent).toContain('noisy stdout line 0')
+    expect(logContent).toContain('noisy stderr line')
+
+    // BusServer remains healthy and responsive
+    const client = new BusClient(socketPath)
+    const status = await client.rpc<{ status: string }>({ method: 'daemonStatus' })
+    expect(status.status).toBe('ok')
+  })
+})

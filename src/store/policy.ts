@@ -39,8 +39,14 @@ export type PolicyConfig = z.infer<typeof PolicyConfigSchema>
 
 export const SourceHealthSchema = z.object({
   ok: z.boolean(),
+  status: z.enum(['ok', 'degraded', 'failing', 'stopped']).optional(),
+  consecutiveFailures: z.number().int().nonnegative().optional(),
   lastCheckAt: z.string().optional(),
+  lastRunAt: z.string().optional(),
+  lastSuccessAt: z.string().optional(),
+  nextRunAt: z.string().optional(),
   error: z.string().optional(),
+  lastError: z.string().optional(),
 })
 
 export type SourceHealth = z.infer<typeof SourceHealthSchema>
