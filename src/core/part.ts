@@ -78,6 +78,15 @@ export function effectiveModeForTrigger(deps: PartDeps, trigger: Trigger): Accep
 }
 
 /**
+ * Returns true if the given trigger was previously handed back from the specified ticket.
+ */
+export function isHandedBackFromTicket(deps: PartDeps, ticketId: string, triggerId?: string): boolean {
+  if (!triggerId) return false
+  const disp = deps.repo.triggers.getDisposition(triggerId)
+  return disp?.handbacks?.includes(ticketId) ?? false
+}
+
+/**
  * Queues a trigger for Evaluation on the given thread, buffering into pending if an Eval is already active.
  */
 export function enqueueForEval(

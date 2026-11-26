@@ -262,6 +262,15 @@ describe('Engine core state machine', () => {
     } catch (err) {
       expect((err as DomainError).code).toBe('handedBackHere')
     }
+
+    // Interrupting or ending the ticket must NOT re-queue or re-evaluate the handed-back trigger
+    h.engine.inputsRead(ticketId, [h.repo.tickets.get(ticketId)!.inputs[0].id])
+    h.engine.assignmentInterrupted(ticketId, h.started[0].assignmentId)
+    expect(h.repo.tickets.get(ticketId)!.undelivered).toEqual([])
+    h.engine.stopTicket(ticketId, 'Done')
+    const thAfterStop = h.repo.threads.get(threadKey({ source: 'feishu', id: 'chat:1' }))!
+    expect(thAfterStop.evaluating?.triggerIds).toEqual([tr2.id])
+    expect(thAfterStop.pending).toEqual([])
   })
 
   it('5. observe mode intercepts decide(accept) as would_accept and reply(proactive) as would_reply without calling executor or outbox', () => {
@@ -327,5 +336,12 @@ describe('Engine core state machine', () => {
     h.engine.stopTicket(ticketId, 'Stopping now')
     const th = h.repo.threads.get(threadKey({ source: 'feishu', id: 'chat:1' }))!
     expect(th.evaluating?.triggerIds).toContain(tr2.id)
+
+    // Interruption callback arriving after ticket ended must be a no-op
+    const resumedCountBefore = h.resumed.length
+    const assignmentsBefore = h.repo.tickets.get(ticketId)!.assignments.length
+    h.engine.assignmentInterrupted(ticketId, afterInterrupt.assignments[1].id)
+    expect(h.resumed).toHaveLength(resumedCountBefore)
+    expect(h.repo.tickets.get(ticketId)!.assignments).toHaveLength(assignmentsBefore)
   })
 })
