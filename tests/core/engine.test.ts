@@ -429,4 +429,23 @@ describe('engine core state machine', () => {
     h.engine.receive(trOwner)
     expect(h.repo.tickets.get(ticketId)!.attention?.answeredAt).toBeDefined()
   })
+
+  it('9. stops auto-requeueing after 3 consecutive interrupted assignments', () => {
+    const h = makeHarness({ evalWindowMs: 50 })
+    const tr = makeTrigger({ id: key('local', 'm_int_1'), text: 'Loop guard' })
+    h.engine.receive(tr)
+    h.advance(50)
+    h.engine.evaluateDue()
+    const ticketId = h.engine.decide(tr.id, { kind: 'accept', title: 'Loop guard', scope: 'Scope' }).ticketId!
+
+    for (let index = 0; index < 3; index += 1) {
+      const latest = h.repo.tickets.get(ticketId)!.assignments.at(-1)!
+      h.engine.assignmentInterrupted(ticketId, latest.id)
+    }
+
+    const ticket = h.repo.tickets.get(ticketId)!
+    expect(ticket.assignments).toHaveLength(3)
+    expect(ticket.assignments.every(a => a.state === 'interrupted')).toBe(true)
+    expect(ticket.delivery?.error).toContain('3 consecutive times')
+  })
 })

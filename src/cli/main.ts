@@ -36,7 +36,7 @@ Usage:
 Commands:
   init [--owner-open-id <ou_xxx>] [--enable-feishu]
   daemon <start [--foreground] | stop | restart | status>
-  send "<message>" [--thread <id>] [--wait | --no-wait]
+  send "<message>" [--thread <id>] [--wait | --no-wait] [--timeout <ms>]
   tickets [list | show <id> | stop <id> | retry <id>]
   sources [list | show <id> | logs <id> | enable <id> | disable <id>]
   policy [show | pause | resume | history | rollback <rev>]
@@ -107,26 +107,43 @@ async function handleDaemonCommand(famlrHome: string, sub: string | undefined, t
   throw new Error(`Unknown daemon action: ${action}`)
 }
 
-async function handleSendCommand(famlrHome: string, sub: string | undefined, tail: string[]): Promise<number> {
-  const arguments_ = [sub, ...tail].filter((x): x is string => Boolean(x))
-  const threadId = getFlagValue(arguments_, '--thread')
-  const isWait = !arguments_.includes('--no-wait')
+function parseSendTimeout(rawTimeout: string | undefined): number | undefined {
+  if (rawTimeout === undefined) {
+    return undefined
+  }
+  const timeoutMs = Number(rawTimeout)
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+    throw new Error(`Invalid --timeout value: ${rawTimeout}`)
+  }
+  return timeoutMs
+}
+
+function collectSendText(arguments_: string[]): string {
   const messageParts: string[] = []
   for (let index = 0; index < arguments_.length; index += 1) {
-    if (arguments_[index] === '--thread') {
+    const token = arguments_[index]
+    if (token === '--thread' || token === '--timeout') {
       index += 1
       continue
     }
-    if (arguments_[index] === '--wait' || arguments_[index] === '--no-wait') {
-      continue
+    if (token !== '--wait' && token !== '--no-wait') {
+      messageParts.push(token)
     }
-    messageParts.push(arguments_[index])
   }
   const text = messageParts.join(' ').trim()
   if (!text) {
-    throw new Error('Usage: famlr send "<message>" [--thread <id>] [--wait]')
+    throw new Error('Usage: famlr send "<message>" [--thread <id>] [--wait | --no-wait] [--timeout <ms>]')
   }
-  const result = await runSendCommand({ famlrHome, text, threadId, wait: isWait })
+  return text
+}
+
+async function handleSendCommand(famlrHome: string, sub: string | undefined, tail: string[]): Promise<number> {
+  const arguments_ = [sub, ...tail].filter((x): x is string => Boolean(x))
+  const threadId = getFlagValue(arguments_, '--thread')
+  const timeoutMs = parseSendTimeout(getFlagValue(arguments_, '--timeout'))
+  const isWait = !arguments_.includes('--no-wait')
+  const text = collectSendText(arguments_)
+  const result = await runSendCommand({ famlrHome, text, threadId, wait: isWait, timeoutMs })
   if (result.replies.length > 0) {
     for (const reply of result.replies) {
       process.stdout.write(`${reply}\n`)

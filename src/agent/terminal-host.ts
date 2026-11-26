@@ -1,5 +1,6 @@
-import { execFile } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import process from 'node:process'
+import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
@@ -57,6 +58,7 @@ export interface HerdrHostOptions {
   defaultCwd?: string
   herdrBin?: string
   exec?: ExecCommandFunction
+  spawnServer?: () => void
 }
 
 const VALID_STATES = new Set<AgentPaneState>(['idle', 'working', 'blocked', 'done', 'missing', 'unknown'])
@@ -97,6 +99,12 @@ function extractOptionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined
 }
 
+function extractPaneIdFromResponse(parsed: Record<string, unknown> | undefined): string | undefined {
+  const body = (parsed?.result as Record<string, unknown> | undefined) ?? parsed
+  const rootPane = (body?.root_pane as Record<string, unknown> | undefined) ?? (body?.pane as Record<string, unknown> | undefined) ?? body
+  return extractOptionalString(rootPane?.pane_id ?? rootPane?.id)
+}
+
 async function defaultExec(
   command: string,
   arguments_: string[],
@@ -129,6 +137,7 @@ export class HerdrHost implements TerminalHost {
   private readonly defaultCwd: string
   private readonly herdrBin: string
   private readonly exec: ExecCommandFunction
+  private readonly spawnServer?: () => void
   private workspaceId?: string
   private anchorPaneId?: string
   readonly sessionName: string
@@ -139,6 +148,16 @@ export class HerdrHost implements TerminalHost {
     this.defaultCwd = options.defaultCwd ?? process.cwd()
     this.herdrBin = options.herdrBin ?? 'herdr'
     this.exec = options.exec ?? defaultExec
+    this.spawnServer = options.spawnServer ?? (options.exec
+      ? undefined
+      : () => {
+          const child = spawn(this.herdrBin, ['--session', this.sessionName, 'server'], {
+            cwd: this.defaultCwd,
+            detached: true,
+            stdio: 'ignore',
+          })
+          child.unref()
+        })
   }
 
   private async runHerdr(arguments_: string[], shouldAllowFailure = false): Promise<{ stdout: string, stderr: string, exitCode: number }> {
@@ -160,8 +179,36 @@ export class HerdrHost implements TerminalHost {
     return extractOptionalString(panes[0]?.pane_id ?? panes[0]?.id)
   }
 
+  private async ensureServerRunning(): Promise<void> {
+    if (!this.spawnServer) {
+      return
+    }
+    this.spawnServer()
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      await delay(200)
+      const probe = await this.runHerdr(['workspace', 'list'], true)
+      if (probe.exitCode === 0) {
+        return
+      }
+    }
+    throw new Error(`Timed out waiting for herdr --session ${this.sessionName} server to start`)
+  }
+
+  private async listWorkspacesWithAutoStart(): Promise<{ stdout: string, stderr: string, exitCode: number }> {
+    const first = await this.runHerdr(['workspace', 'list'], true)
+    if (first.exitCode === 0) {
+      return first
+    }
+    const combined = `${first.stderr}\n${first.stdout}`
+    if (!combined.includes('server_not_running') || !this.spawnServer) {
+      return first
+    }
+    await this.ensureServerRunning()
+    return this.runHerdr(['workspace', 'list'], true)
+  }
+
   private async findExistingSession(): Promise<boolean> {
-    const listResult = await this.runHerdr(['workspace', 'list'], true)
+    const listResult = await this.listWorkspacesWithAutoStart()
     if (listResult.exitCode !== 0) {
       return false
     }
@@ -224,6 +271,61 @@ export class HerdrHost implements TerminalHost {
     return paneId
   }
 
+  private buildTabCreateArguments(spec: EnsureAgentPaneSpec): string[] {
+    const arguments_ = ['tab', 'create', '--workspace', this.workspaceId ?? '', '--cwd', spec.cwd, '--label', spec.agentName, '--no-focus']
+    if (spec.env) {
+      for (const [k, v] of Object.entries(spec.env)) {
+        arguments_.push('--env', `${k}=${v}`)
+      }
+    }
+    return arguments_
+  }
+
+  private async createTabPane(spec: EnsureAgentPaneSpec): Promise<string> {
+    const tabResult = await this.runHerdr(this.buildTabCreateArguments(spec))
+    const paneId = extractPaneIdFromResponse(parseJsonSafe(tabResult.stdout))
+    if (paneId === undefined) {
+      throw new Error(`herdr tab create did not return a pane_id for ${spec.agentName}`)
+    }
+    return paneId
+  }
+
+  private async createAgentPane(spec: EnsureAgentPaneSpec): Promise<string> {
+    if (this.workspaceId !== undefined && this.workspaceId !== '') {
+      return this.createTabPane(spec)
+    }
+    return this.splitPane(spec)
+  }
+
+  private async maybeAcceptClaudeTrustPrompt(
+    spec: EnsureAgentPaneSpec,
+    startResult: { stdout: string, stderr: string, exitCode: number },
+  ): Promise<boolean> {
+    if (spec.kind !== 'claude') {
+      return false
+    }
+    const detail = `${startResult.stderr}\n${startResult.stdout}`
+    if (!/agent_not_ready|blocked/i.test(detail)) {
+      return false
+    }
+    const rawOutput = await this.readOutput(spec.agentName, 40)
+    const output = rawOutput.replaceAll(/\s+/g, ' ')
+    if (!/trust this folder|Quick safety check/i.test(output)) {
+      return false
+    }
+    await this.sendKeys(spec.agentName, ['Down'])
+    await delay(150)
+    await this.sendKeys(spec.agentName, ['Enter'])
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      await delay(300)
+      const state = await this.getAgentState(spec.agentName)
+      if (state === 'idle' || state === 'working') {
+        return true
+      }
+    }
+    return false
+  }
+
   async ensureSession(): Promise<void> {
     if (this.workspaceId !== undefined && this.anchorPaneId !== undefined) {
       return
@@ -272,13 +374,18 @@ export class HerdrHost implements TerminalHost {
     }
 
     await this.ensureSession()
-    const paneId = await this.splitPane(spec)
+    const paneId = await this.createAgentPane(spec)
 
     const startArguments = ['agent', 'start', spec.agentName, '--kind', spec.kind, '--pane', paneId]
     if (spec.args.length > 0) {
       startArguments.push('--', ...spec.args)
     }
-    await this.runHerdr(startArguments)
+    const startResult = await this.runHerdr(startArguments, true)
+    if (startResult.exitCode !== 0 && !(await this.maybeAcceptClaudeTrustPrompt(spec, startResult))) {
+      await this.closePane(paneId)
+      const detail = startResult.stderr.trim() || startResult.stdout.trim() || `exit code ${startResult.exitCode}`
+      throw new Error(`herdr --session ${this.sessionName} agent failed: ${detail}`)
+    }
 
     return (await this.getAgentInfo(spec.agentName)) ?? {
       paneId,

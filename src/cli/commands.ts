@@ -92,7 +92,7 @@ export async function runSendCommand(options: {
   const client = new BusClient(resolveSocketPath(options.famlrHome))
   return sendLocalMessage(client, options.text, {
     threadId: options.threadId,
-    waitTimeoutMs: options.wait === false ? 0 : (options.timeoutMs ?? 15_000),
+    waitTimeoutMs: options.wait === false ? 0 : (options.timeoutMs ?? 60_000),
   })
 }
 
@@ -344,7 +344,7 @@ export async function daemonStop(famlrHome: string): Promise<{ stopped: boolean,
     return { stopped: false }
   }
   process.kill(pid, 'SIGTERM')
-  const deadline = Date.now() + 5000
+  const deadline = Date.now() + 10_000
   while (Date.now() < deadline) {
     if (!isProcessAlive(pid)) {
       return { stopped: true, pid }

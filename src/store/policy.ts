@@ -41,7 +41,7 @@ export type PolicyRule = z.infer<typeof PolicyRuleSchema>
 export const PolicyConfigSchema = z.object({
   ownerOpenId: z.string().default(''),
   paused: z.boolean().default(false),
-  evalTimeoutMs: z.number().int().positive().default(30_000),
+  evalTimeoutMs: z.number().int().positive().default(90_000),
   quietHours: QuietHoursSchema.optional(),
   maxWorkers: z.number().int().positive().default(3),
   defaultMainDriver: z.string().min(1).default('claude'),
