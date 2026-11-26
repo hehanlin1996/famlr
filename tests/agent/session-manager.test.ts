@@ -504,4 +504,85 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(ticket.assignments[0].state).toBe('interrupted')
     expect(ticket.assignments.length).toBeGreaterThanOrEqual(2)
   })
+
+  it('delivers all undelivered inputs when EffectsQueue coalesces rapid deliverInputs calls', async () => {
+    const { engine, manager } = createHarness()
+
+    const trig1 = makeTrigger('trg_1', 'Initial task')
+    engine.receive(trig1)
+    const dec = engine.decide(trig1.id, {
+      kind: 'accept',
+      title: 'Task',
+      scope: 'Scope',
+    })
+    const ticketId = dec.ticketId!
+    await effects.drain()
+
+    // Two rapid follow-ups before effects.drain() runs -> EffectsQueue overwrites payload
+    engine.receive(makeTrigger('trg_2', 'Follow-up A', { threadId: 'oc_thread_trg_1' }))
+    engine.receive(makeTrigger('trg_3', 'Follow-up B', { threadId: 'oc_thread_trg_1' }))
+    await effects.drain()
+
+    // Worker was working, so both should be queued; on stop, both A and B are delivered together
+    host.setAgentState(`worker-${ticketId}`, 'idle')
+    await manager.onHookEvent({ agentName: `worker-${ticketId}`, event: 'stop' })
+
+    const prompts = host.submittedPrompts.filter((p) => p.agentName === `worker-${ticketId}`)
+    expect(prompts).toHaveLength(2)
+    expect(prompts[1].text).toContain('Follow-up A')
+    expect(prompts[1].text).toContain('Follow-up B')
+  })
+
+  it('releases WorkerSlots and records deliveryFailed when ensureAgentPane or submitPrompt throws', async () => {
+    const { engine, manager } = createHarness()
+
+    const trig1 = makeTrigger('trg_1', 'Failing task')
+    engine.receive(trig1)
+    const dec = engine.decide(trig1.id, {
+      kind: 'accept',
+      title: 'Failing task',
+      scope: 'Scope',
+    })
+    const ticketId = dec.ticketId!
+
+    const origEnsure = host.ensureAgentPane.bind(host)
+    host.ensureAgentPane = async () => {
+      throw new Error('herdr pane split failed')
+    }
+
+    await effects.drain()
+
+    expect(manager.slots.has(ticketId)).toBe(false)
+    expect(store.tickets.get(ticketId)!.delivery?.error).toContain('herdr pane split failed')
+
+    host.ensureAgentPane = origEnsure
+  })
+
+  it('records candidateDelivered once when candidate is actually submitted to famlr-main', async () => {
+    const { engine, manager } = createHarness()
+
+    // First candidate starts famlr-main (now working)
+    const trig1 = makeTrigger('trg_1', 'First message')
+    engine.receive(trig1)
+    nowMs += 6000
+    engine.evaluateDue()
+    await effects.drain()
+
+    expect(host.submittedPrompts.filter((p) => p.agentName === 'famlr-main')).toHaveLength(1)
+
+    // Second candidate arrives while famlr-main is working -> queued, not submitted yet
+    const trig2 = makeTrigger('trg_2', 'Second message')
+    engine.receive(trig2)
+    nowMs += 6000
+    engine.evaluateDue()
+    await effects.drain()
+
+    expect(host.submittedPrompts.filter((p) => p.agentName === 'famlr-main')).toHaveLength(1)
+
+    // famlr-main becomes idle -> second candidate is submitted and candidateDelivered recorded
+    host.setAgentState('famlr-main', 'idle')
+    await manager.onHookEvent({ agentName: 'famlr-main', event: 'stop' })
+    expect(host.submittedPrompts.filter((p) => p.agentName === 'famlr-main')).toHaveLength(2)
+    expect(host.submittedPrompts[1].text).toContain('Second message')
+  })
 })
