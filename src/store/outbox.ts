@@ -1,0 +1,203 @@
+import { threadKey, type OutboundMessage, type OutboxPort } from '../core/index.ts'
+import type { SqliteStore } from './store.ts'
+
+export type OutboxStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'gone' | 'withdrawn'
+
+export type OutboxOutcome =
+  | { status: 'sent' }
+  | { status: 'retry'; error: string }
+  | { status: 'gone'; reason: string }
+
+export interface OutboxRow {
+  id: string
+  source: string
+  ticketId?: string
+  channelKey: string
+  kind: OutboundMessage['kind']
+  status: OutboxStatus
+  attempts: number
+  nextAttemptAt: number
+  lastError?: string
+  message: OutboundMessage
+  createdAt: string
+  updatedAt: string
+}
+
+interface RawOutboxRow {
+  id: string
+  source: string
+  ticket_id: string | null
+  channel_key: string
+  kind: OutboundMessage['kind']
+  status: OutboxStatus
+  attempts: number
+  next_attempt_at: number
+  last_error: string | null
+  payload: string
+  created_at: string
+  updated_at: string
+}
+
+const MAX_BLOCKING_FAILURES = 3
+
+/**
+ * Durable SQLite-backed outbox implementing OutboxPort with per-(ticketId, channelKey) FIFO ordering.
+ */
+export class DurableOutbox implements OutboxPort {
+  private readonly store: SqliteStore
+  private readonly now: () => number
+
+  constructor(store: SqliteStore, opts?: { now?: () => number }) {
+    this.store = store
+    this.now = opts?.now ?? (() => Date.now())
+  }
+
+  private mapRow(row: RawOutboxRow): OutboxRow {
+    return {
+      id: row.id,
+      source: row.source,
+      ticketId: row.ticket_id ?? undefined,
+      channelKey: row.channel_key,
+      kind: row.kind,
+      status: row.status,
+      attempts: row.attempts,
+      nextAttemptAt: row.next_attempt_at,
+      lastError: row.last_error ?? undefined,
+      message: JSON.parse(row.payload) as OutboundMessage,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    }
+  }
+
+  /**
+   * OutboxPort alias for `send`.
+   */
+  enqueue(message: OutboundMessage): void {
+    this.send(message)
+  }
+
+  /**
+   * Persists an outbound message, deduplicating by `message.idempotencyKey`.
+   */
+  send(message: OutboundMessage): void {
+    const ts = this.now()
+    const channelKey = threadKey(message.channel.thread)
+    this.store.db
+      .prepare(
+        `INSERT OR IGNORE INTO outbox
+         (id, source, ticket_id, channel_key, kind, status, attempts, next_attempt_at, payload, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)`,
+      )
+      .run(
+        message.idempotencyKey,
+        message.channel.source,
+        message.ticketId ?? null,
+        channelKey,
+        message.kind,
+        ts,
+        JSON.stringify(message),
+        message.at,
+        message.at,
+      )
+  }
+
+  /**
+   * Withdraws a pending message if it has not yet been sent.
+   */
+  withdraw(idempotencyKey: string): void {
+    const nowIso = new Date(this.now()).toISOString()
+    this.store.db
+      .prepare("UPDATE outbox SET status = 'withdrawn', updated_at = ? WHERE id = ? AND status = 'pending'")
+      .run(nowIso, idempotencyKey)
+  }
+
+  /**
+   * Returns the current outbox row for `id`, or undefined if not found.
+   */
+  status(id: string): OutboxRow | undefined {
+    const row = this.store.db
+      .prepare('SELECT * FROM outbox WHERE id = ?')
+      .get(id) as RawOutboxRow | undefined
+    return row ? this.mapRow(row) : undefined
+  }
+
+  /**
+   * Claims up to `limit` ready head-of-line messages for `source`.
+   * Enforces strict per-(ticketId, channelKey) FIFO ordering until 3 consecutive failures.
+   */
+  claim(source: string, limit = 10): OutboxRow[] {
+    const ts = this.now()
+    const nowIso = new Date(ts).toISOString()
+
+    return this.store.atomic(() => {
+      const candidates = this.store.db
+        .prepare(
+          `SELECT o.* FROM outbox o
+           WHERE o.source = ?
+             AND o.status = 'pending'
+             AND o.next_attempt_at <= ?
+             AND NOT EXISTS (
+               SELECT 1 FROM outbox prev
+               WHERE COALESCE(prev.ticket_id, '') = COALESCE(o.ticket_id, '')
+                 AND prev.channel_key = o.channel_key
+                 AND prev.rowid < o.rowid
+                 AND prev.status IN ('pending', 'sending')
+                 AND prev.attempts < ?
+             )
+           ORDER BY o.rowid ASC
+           LIMIT ?`,
+        )
+        .all(source, ts, MAX_BLOCKING_FAILURES, limit) as unknown as RawOutboxRow[]
+
+      for (const row of candidates) {
+        this.store.db
+          .prepare("UPDATE outbox SET status = 'sending', updated_at = ? WHERE id = ?")
+          .run(nowIso, row.id)
+      }
+
+      return candidates.map((row) =>
+        this.mapRow({ ...row, status: 'sending', updated_at: nowIso }),
+      )
+    })
+  }
+
+  /**
+   * Settles a claimed message as `'sent'`, `'retry'`, or `'gone'`.
+   * After 3 consecutive `'retry'` outcomes, marks the row `'failed'` so subsequent FIFO items unblock.
+   */
+  settle(id: string, outcome: OutboxOutcome): void {
+    const ts = this.now()
+    const nowIso = new Date(ts).toISOString()
+
+    this.store.atomic(() => {
+      const row = this.store.db
+        .prepare('SELECT * FROM outbox WHERE id = ?')
+        .get(id) as RawOutboxRow | undefined
+      if (!row) {
+        throw new Error(`Unknown outbox message: ${id}`)
+      }
+
+      if (outcome.status === 'sent') {
+        this.store.db
+          .prepare("UPDATE outbox SET status = 'sent', last_error = NULL, updated_at = ? WHERE id = ?")
+          .run(nowIso, id)
+        return
+      }
+
+      if (outcome.status === 'gone') {
+        this.store.db
+          .prepare("UPDATE outbox SET status = 'gone', last_error = ?, updated_at = ? WHERE id = ?")
+          .run(outcome.reason, nowIso, id)
+        return
+      }
+
+      const nextAttempts = row.attempts + 1
+      const nextStatus: OutboxStatus = nextAttempts >= MAX_BLOCKING_FAILURES ? 'failed' : 'pending'
+      this.store.db
+        .prepare(
+          'UPDATE outbox SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE id = ?',
+        )
+        .run(nextStatus, nextAttempts, ts, outcome.error, nowIso, id)
+    })
+  }
+}

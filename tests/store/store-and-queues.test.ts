@@ -1,0 +1,359 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { DomainError, key, threadKey } from '../../src/core/index.ts'
+import type { Decision, OutboundMessage, Thread, Ticket, Trigger } from '../../src/core/index.ts'
+import {
+  buildPolicyView,
+  DurableOutbox,
+  EffectsQueue,
+  Later,
+  openSqliteStore,
+  PolicyConfigSchema,
+  SourceRecordSchema,
+  type PolicyConfig,
+  type SourceRecord,
+  type SqliteStore,
+} from '../../src/store/index.ts'
+
+function makeTempDb(): { dir: string; dbPath: string } {
+  const dir = mkdtempSync(join(tmpdir(), 'famlr-store-test-'))
+  return { dir, dbPath: join(dir, 'state.db') }
+}
+
+function makeTrigger(id: string, overrides: Partial<Trigger> = {}): Trigger {
+  return {
+    id,
+    source: 'feishu',
+    threads: [{ source: 'feishu', id: 'chat:1' }],
+    actor: { source: 'feishu', id: 'ou_owner' },
+    isOwner: true,
+    strength: 'explicit',
+    at: '2026-11-26T10:00:00.000Z',
+    text: 'hello',
+    channel: { source: 'feishu', thread: { source: 'feishu', id: 'chat:1' } },
+    meta: {},
+    ...overrides,
+  }
+}
+
+function makeTicket(id: string, slug: string): Ticket {
+  return {
+    id,
+    slug,
+    title: `Ticket ${slug}`,
+    scope: 'default',
+    origin: { triggerId: 'tr_1', triggerIds: ['tr_1'] },
+    channels: [{ source: 'feishu', thread: { source: 'feishu', id: 'chat:1' } }],
+    inputs: [],
+    undelivered: [],
+    assignments: [],
+    createdAt: '2026-11-26T10:00:00.000Z',
+    updatedAt: '2026-11-26T10:00:00.000Z',
+  }
+}
+
+describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
+  let tempDir: string
+  let dbPath: string
+  let store: SqliteStore
+
+  beforeEach(() => {
+    const tmp = makeTempDb()
+    tempDir = tmp.dir
+    dbPath = tmp.dbPath
+    store = openSqliteStore(dbPath)
+  })
+
+  afterEach(() => {
+    store.close()
+    rmSync(tempDir, { recursive: true, force: true })
+  })
+
+  it('persists domain entities, sources, and paginated queries across close & reopen', () => {
+    const tr = makeTrigger(key('feishu', 'm1'))
+    const threadRef = { source: 'feishu', id: 'chat:1' }
+    const th: Thread = {
+      key: threadKey(threadRef),
+      ref: threadRef,
+      createdAt: '2026-11-26T10:00:00.000Z',
+      subscriptions: ['tkt_1'],
+      pending: [],
+      meta: {},
+    }
+    const tkt = makeTicket('tkt_1', 'fix-bug')
+    const dec: Decision = {
+      id: 'dec_1',
+      evalId: 'eval_1',
+      threadKey: th.key,
+      kind: 'accept',
+      matchedRules: [],
+      reasons: [{ code: 'accepted' }],
+      ticketId: 'tkt_1',
+      at: '2026-11-26T10:00:01.000Z',
+    }
+    const src: SourceRecord = SourceRecordSchema.parse({
+      id: 'feishu',
+      title: 'Feishu Bot',
+      kind: 'feishu',
+      command: 'famlr-feishu',
+      mode: 'auto',
+      config: { appId: 'cli_123' },
+      enabled: true,
+    })
+
+    store.atomic(() => {
+      store.triggers.save(tr)
+      store.triggers.saveDisposition(tr.id, { acked: true, at: '2026-11-26T10:00:01.000Z' })
+      store.threads.save(th)
+      store.tickets.save(tkt)
+      store.decisions.save(dec)
+      store.sources.save(src)
+      store.sources.updateCursor('feishu', { seq: 42 })
+      store.sources.updateHealth('feishu', { ok: true, lastCheckAt: '2026-11-26T10:00:02.000Z' })
+    })
+
+    store.close()
+    store = openSqliteStore(dbPath)
+
+    expect(store.triggers.get(tr.id)).toEqual(tr)
+    expect(store.triggers.getDisposition(tr.id)?.acked).toBe(true)
+    expect(store.threads.get(th.key)).toEqual(th)
+    expect(store.tickets.get('tkt_1')).toEqual(tkt)
+    expect(store.decisions.get('dec_1')).toEqual(dec)
+
+    const loadedSrc = store.sources.get('feishu')
+    expect(loadedSrc?.cursor).toEqual({ seq: 42 })
+    expect(loadedSrc?.health?.ok).toBe(true)
+
+    const page = store.query.tickets({ limit: 10, offset: 0 })
+    expect(page.total).toBe(1)
+    expect(page.items).toHaveLength(1)
+  })
+
+  it('rolls back inner SAVEPOINT on DomainError without losing outer writes, and rolls back full top-level tx including effects/outbox and afterCommit', () => {
+    const outbox = new DurableOutbox(store)
+    const effects = new EffectsQueue(store)
+    const committed: string[] = []
+
+    // 1. Nested SAVEPOINT rollback preserves outer writes
+    store.atomic(() => {
+      store.tickets.save(makeTicket('tkt_outer', 'outer'))
+      store.afterCommit(() => committed.push('outer'))
+
+      expect(() =>
+        store.atomic(() => {
+          store.tickets.save(makeTicket('tkt_inner', 'inner'))
+          store.afterCommit(() => committed.push('inner'))
+          throw new DomainError('invalidReport', 'inner failure')
+        }),
+      ).toThrow(DomainError)
+    })
+
+    expect(store.tickets.get('tkt_outer')).toBeDefined()
+    expect(store.tickets.get('tkt_inner')).toBeUndefined()
+    expect(committed).toEqual(['outer'])
+
+    // 2. Top-level error rolls back domain mutations, effects.enqueue, outbox.send, and never fires afterCommit
+    committed.length = 0
+    expect(() =>
+      store.atomic(() => {
+        store.tickets.save(makeTicket('tkt_fail', 'fail'))
+        effects.enqueue('notify', 'k1', { msg: 'hi' })
+        outbox.send({
+          idempotencyKey: 'msg_fail',
+          ticketId: 'tkt_fail',
+          channel: { source: 'feishu', thread: { source: 'feishu', id: 'chat:1' } },
+          kind: 'ack',
+          text: 'working on it',
+          at: '2026-11-26T10:00:00.000Z',
+        })
+        store.afterCommit(() => committed.push('should-not-run'))
+        throw new Error('boom')
+      }),
+    ).toThrow('boom')
+
+    expect(store.tickets.get('tkt_fail')).toBeUndefined()
+    expect(outbox.status('msg_fail')).toBeUndefined()
+    expect(committed).toEqual([])
+  })
+
+  it('versions PolicyConfig (1 -> 2 -> 3) and rolls back to revision 1 as revision 4, building PolicyView', () => {
+    const p1: PolicyConfig = PolicyConfigSchema.parse({
+      ownerOpenId: 'ou_owner',
+      paused: false,
+      evalTimeoutMs: 5000,
+      maxWorkers: 3,
+      defaultMainDriver: 'claude',
+      defaultExecutorDriver: 'claude',
+      rules: [],
+    })
+    const p2: PolicyConfig = { ...p1, maxWorkers: 5 }
+    const p3: PolicyConfig = { ...p1, paused: true, maxWorkers: 2 }
+
+    const v1 = store.policyVersions.save(p1, 'init')
+    const v2 = store.policyVersions.save(p2, 'cli')
+    const v3 = store.policyVersions.save(p3, 'cli')
+    expect(v1.revision).toBe(1)
+    expect(v2.revision).toBe(2)
+    expect(v3.revision).toBe(3)
+    expect(store.policyVersions.revision()).toBe(3)
+
+    const v4 = store.policyVersions.rollback(1, 'cli')
+    expect(v4.revision).toBe(4)
+    expect(v4.value).toEqual(p1)
+    expect(store.policyVersions.current()?.value).toEqual(p1)
+    expect(store.policyVersions.history()).toHaveLength(4)
+
+    const sources = new Map<string, SourceRecord>([
+      [
+        'feishu',
+        SourceRecordSchema.parse({
+          id: 'feishu',
+          title: 'Feishu',
+          kind: 'feishu',
+          command: 'famlr-feishu',
+          mode: 'auto',
+          config: {},
+          enabled: true,
+        }),
+      ],
+    ])
+    const view = buildPolicyView(v4.value, sources)
+    expect(view.isPaused()).toBe(false)
+    expect(view.isOwner({ source: 'feishu', id: 'ou_owner' })).toBe(true)
+    expect(view.isOwner({ source: 'feishu', id: 'ou_other' })).toBe(false)
+    expect(view.sourceMode('feishu')).toBe('auto')
+    expect(view.sourceMode('unknown')).toBe('off')
+    expect(view.maxConcurrentExecutors()).toBe(3)
+    expect(view.gate(makeTrigger('tr_1'))).toEqual({ allow: true, mode: 'auto' })
+  })
+
+  it('DurableOutbox preserves strict per-(ticketId, channelKey) FIFO order, deduplicates ids, and unblocks after 3 consecutive failures', () => {
+    const outbox = new DurableOutbox(store)
+    const chat1 = { source: 'feishu', thread: { source: 'feishu', id: 'chat:1' } }
+
+    const ackMsg: OutboundMessage = {
+      idempotencyKey: 't1_ack',
+      ticketId: 't1',
+      channel: chat1,
+      kind: 'ack',
+      text: 'ack',
+      at: '2026-11-26T10:00:00.000Z',
+    }
+    const resultMsg: OutboundMessage = {
+      idempotencyKey: 't1_result',
+      ticketId: 't1',
+      channel: chat1,
+      kind: 'result',
+      text: 'done',
+      at: '2026-11-26T10:00:01.000Z',
+    }
+    const otherTicketMsg: OutboundMessage = {
+      idempotencyKey: 't2_ack',
+      ticketId: 't2',
+      channel: chat1,
+      kind: 'ack',
+      text: 't2 ack',
+      at: '2026-11-26T10:00:02.000Z',
+    }
+
+    outbox.send(ackMsg)
+    outbox.send(ackMsg) // duplicate idempotencyKey ignored
+    outbox.send(resultMsg)
+    outbox.send(otherTicketMsg)
+
+    // First claim: t1_ack and t2_ack are claimed; t1_result is blocked behind t1_ack
+    const batch1 = outbox.claim('feishu', 10)
+    expect(batch1.map((r) => r.id)).toEqual(['t1_ack', 't2_ack'])
+
+    // Settle t1_ack as sent -> t1_result becomes claimable
+    outbox.settle('t1_ack', { status: 'sent' })
+    const batch2 = outbox.claim('feishu', 10)
+    expect(batch2.map((r) => r.id)).toEqual(['t1_result'])
+
+    // Simulate 3 consecutive failures on t1_result -> marks failed and unblocks subsequent messages
+    const followMsg: OutboundMessage = {
+      idempotencyKey: 't1_follow',
+      ticketId: 't1',
+      channel: chat1,
+      kind: 'proactive',
+      text: 'follow up',
+      at: '2026-11-26T10:00:03.000Z',
+    }
+    outbox.send(followMsg)
+    expect(outbox.claim('feishu', 10)).toEqual([])
+
+    outbox.settle('t1_result', { status: 'retry', error: 'err1' })
+    expect(outbox.claim('feishu', 10).map((r) => r.id)).toEqual(['t1_result'])
+    outbox.settle('t1_result', { status: 'retry', error: 'err2' })
+    expect(outbox.claim('feishu', 10).map((r) => r.id)).toEqual(['t1_result'])
+    outbox.settle('t1_result', { status: 'retry', error: 'err3' })
+
+    expect(outbox.status('t1_result')?.status).toBe('failed')
+    expect(outbox.claim('feishu', 10).map((r) => r.id)).toEqual(['t1_follow'])
+  })
+
+  it('EffectsQueue coalesces waiting (kind, key), retries with backoff, and honors Later without incrementing failure count', async () => {
+    let nowMs = 1_000_000
+    const effects = new EffectsQueue(store, { now: () => nowMs })
+
+    effects.enqueue('sync', 'doc:1', { rev: 1 })
+    effects.enqueue('sync', 'doc:2', { rev: 1 })
+    effects.enqueue('sync', 'doc:1', { rev: 2 }) // coalesces into first slot
+
+    const seen: Array<{ key: string; rev: number; attempts: number }> = []
+    let mode: 'later' | 'fail' | 'ok' = 'later'
+
+    effects.handle(
+      'sync',
+      async (payload, ctx) => {
+        const p = payload as { rev: number }
+        seen.push({ key: ctx.key, rev: p.rev, attempts: ctx.attempts })
+        if (ctx.key === 'doc:1') {
+          if (mode === 'later') {
+            return new Later(50)
+          }
+          if (mode === 'fail') {
+            throw new Error('transient')
+          }
+        }
+        return 'ok'
+      },
+      { concurrency: 2, baseDelayMs: 100, maxDelayMs: 1000, maxAttempts: 4 },
+    )
+
+    await effects.tick()
+    await effects.drain()
+
+    // doc:1 ran first with coalesced rev:2 and returned Later; doc:2 succeeded
+    expect(seen).toEqual([
+      { key: 'doc:1', rev: 2, attempts: 0 },
+      { key: 'doc:2', rev: 1, attempts: 0 },
+    ])
+
+    // Before 50ms deferral expires, doc:1 does not run
+    nowMs += 20
+    await effects.tick()
+    expect(seen).toHaveLength(2)
+
+    // After 50ms, doc:1 runs with attempts still 0, then fails transiently
+    nowMs += 30
+    mode = 'fail'
+    await effects.tick()
+    await effects.drain()
+    expect(seen.at(-1)).toEqual({ key: 'doc:1', rev: 2, attempts: 0 })
+
+    // Retry backoff is 100ms (attempts = 1)
+    nowMs += 99
+    await effects.tick()
+    expect(seen).toHaveLength(3)
+
+    nowMs += 1
+    mode = 'ok'
+    await effects.tick()
+    await effects.drain()
+    expect(seen.at(-1)).toEqual({ key: 'doc:1', rev: 2, attempts: 1 })
+  })
+})
