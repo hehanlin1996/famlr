@@ -67,6 +67,7 @@ export const OkResponseSchema = z.object({
 export const OutboxClaimRequestSchema = z.object({
   source: z.string().min(1),
   limit: z.number().int().positive().max(100).default(10),
+  thread: z.string().min(1).optional(),
 })
 
 export const OutboxOutcomeSchema = z.discriminatedUnion('status', [

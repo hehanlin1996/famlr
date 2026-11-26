@@ -122,18 +122,18 @@ export class DurableOutbox implements OutboxPort {
   }
 
   /**
-   * Claims up to `limit` ready head-of-line messages for `source`.
+   * Claims up to `limit` ready head-of-line messages for `source` (optionally filtered by `thread` ID).
    * Enforces strict per-(ticketId, channelKey) FIFO ordering until 3 consecutive failures.
    */
-  claim(source: string, limit = 10): OutboxRow[] {
+  claim(source: string, limit = 10, thread?: string): OutboxRow[] {
     const ts = this.now()
     const nowIso = new Date(ts).toISOString()
+    const filterChannelKey = thread !== undefined ? threadKey({ source, id: thread }) : undefined
 
     return this.store.atomic(() => {
-      const candidates = this.store.db
-        .prepare(
-          `SELECT o.* FROM outbox o
+      const sql = `SELECT o.* FROM outbox o
            WHERE o.source = ?
+             ${filterChannelKey !== undefined ? 'AND o.channel_key = ?' : ''}
              AND o.status = 'pending'
              AND o.next_attempt_at <= ?
              AND NOT EXISTS (
@@ -145,9 +145,12 @@ export class DurableOutbox implements OutboxPort {
                  AND prev.attempts < ?
              )
            ORDER BY o.rowid ASC
-           LIMIT ?`,
-        )
-        .all(source, ts, MAX_BLOCKING_FAILURES, limit) as unknown as RawOutboxRow[]
+           LIMIT ?`
+      const params =
+        filterChannelKey !== undefined
+          ? [source, filterChannelKey, ts, MAX_BLOCKING_FAILURES, limit]
+          : [source, ts, MAX_BLOCKING_FAILURES, limit]
+      const candidates = this.store.db.prepare(sql).all(...params) as unknown as RawOutboxRow[]
 
       for (const row of candidates) {
         this.store.db

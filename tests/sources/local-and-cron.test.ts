@@ -145,6 +145,76 @@ describe('local & cron sources', () => {
     expect(extra).toEqual([])
   })
 
+  it('runLocalOutboxDrainer filters by threadId without claiming or incrementing attempts on concurrent local threads', async () => {
+    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    store.sources.save({
+      id: 'local',
+      title: 'Local CLI',
+      kind: 'daemon',
+      command: '',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    const client = new BusClient(socketPath)
+
+    await client.rpc({
+      method: 'reply',
+      request: {
+        channel: { source: 'local', thread: { source: 'local', id: 'thB' } },
+        purpose: 'direct_reply',
+        text: 'reply for B',
+        idempotencyKey: 'msg-thB',
+      },
+    })
+    await client.rpc({
+      method: 'reply',
+      request: {
+        channel: { source: 'local', thread: { source: 'local', id: 'thA' } },
+        purpose: 'direct_reply',
+        text: 'reply for A',
+        idempotencyKey: 'msg-thA',
+      },
+    })
+
+    const repliesA = await runLocalOutboxDrainer(client, {
+      threadId: 'thA',
+      timeoutMs: 500,
+      pollIntervalMs: 15,
+    })
+    expect(repliesA).toEqual(['reply for A'])
+    expect(outbox.status('msg-thA')?.status).toBe('sent')
+
+    // thB must remain untouched: still pending with 0 attempts
+    const rowB = outbox.status('msg-thB')
+    expect(rowB?.status).toBe('pending')
+    expect(rowB?.attempts).toBe(0)
+
+    const repliesB = await runLocalOutboxDrainer(client, {
+      threadId: 'thB',
+      timeoutMs: 500,
+      pollIntervalMs: 15,
+    })
+    expect(repliesB).toEqual(['reply for B'])
+    expect(outbox.status('msg-thB')?.status).toBe('sent')
+  })
+
   it('runCronTick coalesces 3-day downtime to 1 trigger, persists lastTriggeredAt, and skips heartbeat during quietHours', async () => {
     const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
 

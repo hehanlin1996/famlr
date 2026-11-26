@@ -206,7 +206,7 @@ export class BusServer {
 
       if (method === 'POST' && pathname === '/v1/outbox/claim') {
         const body = OutboxClaimRequestSchema.parse(await readJsonBody(req))
-        const items = this.options.outbox.claim(body.source, body.limit)
+        const items = this.options.outbox.claim(body.source, body.limit, body.thread)
         sendJson(res, 200, { items })
         return
       }

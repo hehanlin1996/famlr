@@ -113,10 +113,11 @@ export class BusClient {
     )
   }
 
-  async claimOutbox(source: string, limit = 10): Promise<OutboxRow[]> {
+  async claimOutbox(source: string, limit = 10, thread?: string): Promise<OutboxRow[]> {
     const res = await this.request<{ items: OutboxRow[] }>('POST', '/v1/outbox/claim', {
       source,
       limit,
+      ...(thread !== undefined ? { thread } : {}),
     })
     return res.items
   }
