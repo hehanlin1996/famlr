@@ -11,7 +11,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { ClaudeDriver, CodexDriver } from '../../src/agent/driver.ts'
+import { AgyDriver, ClaudeDriver, CodexDriver } from '../../src/agent/driver.ts'
 import {
   composeExecutorPrompt,
   composeMainPrompt,
@@ -220,6 +220,7 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       drivers: {
         claude: new ClaudeDriver(),
         codex: new CodexDriver(),
+        agy: new AgyDriver(),
       },
       wikiDir: wikiDirectory,
       runtimeDir: runtimeDirectory,
@@ -687,5 +688,52 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(calls.some(c => c[0] === 'tab' && c[1] === 'create')).toBe(true)
     expect(calls.some(c => c[0] === 'agent' && c[1] === 'send-keys' && c.includes('Down'))).toBe(true)
     expect(calls.some(c => c[0] === 'agent' && c[1] === 'send-keys' && c.includes('Enter'))).toBe(true)
+  })
+
+  it('agyDriver prepares args, stages workspace plugin bundle, and updates .gitignore', () => {
+    const agy = new AgyDriver()
+    const workspaceDirectory = path.join(temporaryDirectory, 'agy-wiki')
+    fs.mkdirSync(path.join(workspaceDirectory, '.git'), { recursive: true })
+    const socketPath = path.join(temporaryDirectory, 'famlr.sock')
+
+    const fresh = agy.prepareLaunch({
+      agentName: 'famlr-main',
+      role: 'main',
+      runtimeDir: path.join(runtimeDirectory, 'agy-main'),
+      socketPath,
+      famlrBin: '/abs/dist/cli/main.js',
+      mcpCommand: process.execPath,
+      mcpArgs: ['/abs/dist/mcp/bin.js'],
+      systemPrompt: 'Agy main prompt',
+      model: 'auto',
+      cwd: workspaceDirectory,
+    })
+
+    expect(fresh.herdrKind).toBe('agy')
+    expect(fresh.args).toContain('--settings')
+    expect(fresh.args).toContain('--dangerously-skip-permissions')
+    expect(fresh.args).toContain('--model')
+    expect(fresh.args).toContain('auto')
+
+    const pluginDirectory = path.join(workspaceDirectory, '.agents', 'plugins', 'famlr')
+    expect(fs.existsSync(path.join(pluginDirectory, 'plugin.json'))).toBe(true)
+    expect(fs.existsSync(path.join(pluginDirectory, 'mcp_config.json'))).toBe(true)
+    expect(fs.readFileSync(path.join(pluginDirectory, 'rules', 'AGENTS.md'), 'utf8')).toBe('Agy main prompt')
+    const hooksText = fs.readFileSync(path.join(pluginDirectory, 'hooks.json'), 'utf8')
+    expect(hooksText).toContain('famlr-stop')
+    expect(hooksText).toContain('/abs/dist/cli/main.js')
+    expect(fs.readFileSync(path.join(workspaceDirectory, '.gitignore'), 'utf8')).toContain('.agents/plugins/famlr/')
+
+    const resumed = agy.prepareLaunch({
+      agentName: 'worker-tk9',
+      role: 'executor',
+      ticketId: 'tk_9',
+      runtimeDir: path.join(runtimeDirectory, 'agy-worker'),
+      socketPath,
+      systemPrompt: 'Agy worker prompt',
+      resumeSessionId: 'conv-123',
+      cwd: workspaceDirectory,
+    })
+    expect(resumed.args.slice(0, 4)).toEqual(['--settings', path.join(runtimeDirectory, 'agy-worker', 'agy-settings.json'), '--resume', 'conv-123'])
   })
 })

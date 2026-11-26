@@ -381,7 +381,12 @@ function extractSessionIdFromJson(raw: string): string | undefined {
     return undefined
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>
-    const candidate = parsed.session_id ?? parsed.sessionId ?? parsed['thread-id'] ?? parsed.threadId
+    const candidate = parsed.session_id
+      ?? parsed.sessionId
+      ?? parsed['thread-id']
+      ?? parsed.threadId
+      ?? parsed.conversationId
+      ?? parsed.conversation_id
     return typeof candidate === 'string' && candidate.length > 0 ? candidate : undefined
   }
   catch {
@@ -492,6 +497,7 @@ async function runHookEventCommand(famlrHome: string, arguments_: string[]): Pro
       at: new Date().toISOString(),
     },
   })
+  process.stdout.write('{}\n')
   return 0
 }
 

@@ -6,7 +6,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
-import { ClaudeDriver, CodexDriver } from '../agent/driver.ts'
+import { AgyDriver, ClaudeDriver, CodexDriver } from '../agent/driver.ts'
 import { SessionManager } from '../agent/session-manager.ts'
 import { HerdrHost } from '../agent/terminal-host.ts'
 import { BusServer } from '../bus/server.ts'
@@ -241,6 +241,7 @@ export class FamlrDaemon {
       drivers: {
         claude: new ClaudeDriver(),
         codex: new CodexDriver(),
+        agy: new AgyDriver(),
       },
       wikiDir: this.opts.wikiDir ?? path.join(this.famlrHome, 'wiki'),
       famlrHome: this.famlrHome,

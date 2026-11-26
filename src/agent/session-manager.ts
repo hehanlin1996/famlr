@@ -387,6 +387,9 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     if (kindName === 'codex') {
       return this.opts.drivers.codex
     }
+    if (kindName === 'agy') {
+      return this.opts.drivers.agy
+    }
     return this.opts.drivers.claude
   }
 
