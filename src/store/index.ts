@@ -1,9 +1,9 @@
 export {
-  EffectsQueue,
-  Later,
   type EffectContext,
   type EffectHandlerOptions,
   type EffectRunner,
+  EffectsQueue,
+  Later,
 } from './effects.ts'
 export {
   DurableOutbox,
@@ -14,23 +14,23 @@ export {
 export {
   buildPolicyView,
   isInQuietHours,
-  PolicyConfigSchema,
-  PolicyRuleSchema,
-  QuietHoursSchema,
-  SourceHealthSchema,
-  SourceRecordSchema,
   type PolicyConfig,
+  PolicyConfigSchema,
   type PolicyRule,
+  PolicyRuleSchema,
   type QuietHours,
+  QuietHoursSchema,
   type SourceHealth,
+  SourceHealthSchema,
   type SourceRecord,
+  SourceRecordSchema,
 } from './policy.ts'
 export { initializeSchema, STORE_PRAGMAS, STORE_SCHEMA } from './schema.ts'
 export {
   openSqliteStore,
-  SqliteStore,
   type PageResult,
-  type SourceRepository,
+  type SourceRepo,
+  SqliteStore,
   type StoreQueries,
 } from './store.ts'
-export { Versions, type VersionEntry, type VersionsOptions } from './versions.ts'
+export { type VersionEntry, Versions, type VersionsOptions } from './versions.ts'

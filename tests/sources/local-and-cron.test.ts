@@ -1,3 +1,5 @@
+import type { AssessorPort, ExecutorPort } from '../../src/core/index.ts'
+import type { SourceRecord } from '../../src/store/index.ts'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -5,7 +7,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BusClient } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
-import { Engine, type AssessorPort, type ExecutorPort } from '../../src/core/index.ts'
+import { Engine } from '../../src/core/index.ts'
 import {
   CronSourceConfigSchema,
   DEFAULT_MEMORY_UPKEEP_JOB,
@@ -17,15 +19,15 @@ import {
   DurableOutbox,
   openSqliteStore,
   PolicyConfigSchema,
-  type SourceRecord,
+
 } from '../../src/store/index.ts'
 
-function makeTestEnv() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-sources-test-'))
-  const dbPath = path.join(dir, 'famlr.db')
+function makeTestEnvironment() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-sources-test-'))
+  const databasePath = path.join(directory, 'famlr.db')
   const socketPath = path.join(os.tmpdir(), `famlr-src-${randomUUID().slice(0, 8)}.sock`)
 
-  const store = openSqliteStore(dbPath)
+  const store = openSqliteStore(databasePath)
   const outbox = new DurableOutbox(store)
   const policy = PolicyConfigSchema.parse({ ownerOpenId: 'owner-1' })
   store.policyVersions.save(policy, 'test')
@@ -43,16 +45,16 @@ function makeTestEnv() {
 
   const getPolicyView = () => {
     const currentPolicy = store.policyVersions.current()?.value ?? policy
-    const sources = new Map<string, SourceRecord>(store.sources.list().map((s) => [s.id, s]))
+    const sources = new Map<string, SourceRecord>(store.sources.list().map(s => [s.id, s]))
     return buildPolicyView(currentPolicy, sources)
   }
 
   const engine = new Engine({
     repo: store,
     policy: {
-      sourceMode: (s) => getPolicyView().sourceMode(s),
-      isOwner: (a) => getPolicyView().isOwner(a),
-      gate: (t) => getPolicyView().gate(t),
+      sourceMode: s => getPolicyView().sourceMode(s),
+      isOwner: a => getPolicyView().isOwner(a),
+      gate: t => getPolicyView().gate(t),
       isPaused: () => getPolicyView().isPaused(),
       maxConcurrentExecutors: () => getPolicyView().maxConcurrentExecutors(),
     },
@@ -61,7 +63,7 @@ function makeTestEnv() {
     outbox,
   })
 
-  return { dir, socketPath, store, outbox, engine, getPolicyView }
+  return { directory, socketPath, store, outbox, engine, getPolicyView }
 }
 
 describe('local & cron sources', () => {
@@ -69,13 +71,13 @@ describe('local & cron sources', () => {
 
   afterEach(async () => {
     while (cleanups.length > 0) {
-      const fn = cleanups.pop()!
-      await fn()
+      const function_ = cleanups.pop()!
+      await function_()
     }
   })
 
   it('sendLocalMessage posts an isOwner: true trigger on local channel and resolves with reply from DurableOutbox', async () => {
-    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
     store.sources.save({
       id: 'local',
       title: 'Local CLI',
@@ -97,7 +99,7 @@ describe('local & cron sources', () => {
     cleanups.push(async () => {
       await server.close()
       store.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(directory, { recursive: true, force: true })
       fs.rmSync(socketPath, { force: true })
     })
 
@@ -106,12 +108,12 @@ describe('local & cron sources', () => {
     // Simulate Main replying shortly after trigger arrives
     const sendPromise = sendLocalMessage(client, 'check status', {
       threadId: 'cli-thread-1',
-      waitTimeoutMs: 2_000,
+      waitTimeoutMs: 2000,
       pollIntervalMs: 20,
     })
 
     // Wait briefly for trigger to be stored, then enqueue a reply via DurableOutbox / Bus RPC
-    await new Promise((r) => setTimeout(r, 60))
+    await new Promise(r => setTimeout(r, 60))
     const storedTriggers = store.query.triggers({ source: 'local' })
     expect(storedTriggers.items).toHaveLength(1)
     expect(storedTriggers.items[0].isOwner).toBe(true)
@@ -146,7 +148,7 @@ describe('local & cron sources', () => {
   })
 
   it('runLocalOutboxDrainer filters by threadId without claiming or incrementing attempts on concurrent local threads', async () => {
-    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
     store.sources.save({
       id: 'local',
       title: 'Local CLI',
@@ -168,7 +170,7 @@ describe('local & cron sources', () => {
     cleanups.push(async () => {
       await server.close()
       store.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(directory, { recursive: true, force: true })
       fs.rmSync(socketPath, { force: true })
     })
 
@@ -216,7 +218,7 @@ describe('local & cron sources', () => {
   })
 
   it('runCronTick coalesces 3-day downtime to 1 trigger, persists lastTriggeredAt, and skips heartbeat during quietHours', async () => {
-    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
 
     // Configure quietHours 23:00 - 07:00 UTC
     store.policyVersions.save(
@@ -262,7 +264,7 @@ describe('local & cron sources', () => {
       cursor: {
         jobs: {
           'daily-upkeep': { lastTriggeredAt: '2026-11-23T02:00:00.000Z' },
-          hb: { lastTriggeredAt: '2026-11-23T02:00:00.000Z' },
+          'hb': { lastTriggeredAt: '2026-11-23T02:00:00.000Z' },
         },
       },
     })
@@ -278,7 +280,7 @@ describe('local & cron sources', () => {
     cleanups.push(async () => {
       await server.close()
       store.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(directory, { recursive: true, force: true })
       fs.rmSync(socketPath, { force: true })
     })
 
@@ -310,11 +312,11 @@ describe('local & cron sources', () => {
 
     const triggersAfter3 = store.query.triggers({ source: 'cron' })
     expect(triggersAfter3.total).toBe(2)
-    expect(triggersAfter3.items.map((t) => t.text)).toContain('Heartbeat check')
+    expect(triggersAfter3.items.map(t => t.text)).toContain('Heartbeat check')
   })
 
   it('handles one-shot at jobs: fires within catchUpWindowMs once and marks done; expires older ones without firing', async () => {
-    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
 
     const config = CronSourceConfigSchema.parse({
       jobs: [
@@ -359,7 +361,7 @@ describe('local & cron sources', () => {
     cleanups.push(async () => {
       await server.close()
       store.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(directory, { recursive: true, force: true })
       fs.rmSync(socketPath, { force: true })
     })
 
@@ -389,7 +391,7 @@ describe('local & cron sources', () => {
     expect(DEFAULT_MEMORY_UPKEEP_JOB.prompt).toMatch(/git/i)
     expect(DEFAULT_MEMORY_UPKEEP_JOB.prompt).toMatch(/memory|wiki/i)
 
-    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
     store.sources.save({
       id: 'cron',
       title: 'Cron',
@@ -412,7 +414,7 @@ describe('local & cron sources', () => {
     cleanups.push(async () => {
       await server.close()
       store.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(directory, { recursive: true, force: true })
       fs.rmSync(socketPath, { force: true })
     })
 

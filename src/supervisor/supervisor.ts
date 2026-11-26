@@ -1,8 +1,11 @@
-import { spawn, type ChildProcess } from 'node:child_process'
+import type { Buffer } from 'node:buffer'
+import type { ChildProcess } from 'node:child_process'
+import type { SourceRecord, SqliteStore } from '../store/index.ts'
+import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import process from 'node:process'
 import { CronExpressionParser } from 'cron-parser'
-import type { SourceRecord, SqliteStore } from '../store/index.ts'
 
 export interface SourceSupervisorOptions {
   store: SqliteStore
@@ -36,48 +39,48 @@ function sourceSignature(s: SourceRecord): string {
   })
 }
 
+const INTERVAL_UNIT_MS = new Map<string, number>([
+  ['ms', 1],
+  ['s', 1000],
+  ['m', 60_000],
+  ['h', 3_600_000],
+])
+
 export function parseIntervalMs(schedule: string | undefined, config: Record<string, unknown>): number {
   if (typeof config.intervalMs === 'number' && config.intervalMs > 0) {
     return config.intervalMs
   }
-  if (!schedule) {
+  if (schedule === undefined || schedule === '') {
     return 60_000
   }
   const trimmed = schedule.trim()
-  const match = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/i.exec(trimmed)
+  const match = /^(\d+(?:\.\d+)?)\s*(ms|[smh])?$/i.exec(trimmed)
   if (!match) {
     return 60_000
   }
   const value = Number(match[1])
   const unit = (match[2] ?? 'ms').toLowerCase()
-  switch (unit) {
-    case 'ms':
-      return Math.max(10, Math.round(value))
-    case 's':
-      return Math.max(10, Math.round(value * 1000))
-    case 'm':
-      return Math.max(10, Math.round(value * 60_000))
-    case 'h':
-      return Math.max(10, Math.round(value * 3_600_000))
-    default:
-      return 60_000
-  }
+  const multiplier = INTERVAL_UNIT_MS.get(unit)
+  return multiplier === undefined ? 60_000 : Math.max(10, Math.round(value * multiplier))
 }
 
 function nextCronDelayMs(schedule: string): number {
-  const expr = CronExpressionParser.parse(schedule)
-  const nextDate = expr.next().toDate()
+  const expression = CronExpressionParser.parse(schedule)
+  const nextDate = expression.next().toDate()
   return Math.max(10, nextDate.getTime() - Date.now())
 }
 
 function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
-  if (child.pid === undefined) return
+  if (child.pid === undefined)
+    return
   try {
     process.kill(-child.pid, signal)
-  } catch {
+  }
+  catch {
     try {
       child.kill(signal)
-    } catch {
+    }
+    catch {
       // process already exited
     }
   }
@@ -105,85 +108,37 @@ export class SourceSupervisor {
     this.famlrHome = options.famlrHome
     this.socketPath = options.socketPath
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 30_000
-    this.baseBackoffMs = options.baseBackoffMs ?? 1_000
+    this.baseBackoffMs = options.baseBackoffMs ?? 1000
     this.maxBackoffMs = options.maxBackoffMs ?? 60_000
-    this.stopTimeoutMs = options.stopTimeoutMs ?? 5_000
+    this.stopTimeoutMs = options.stopTimeoutMs ?? 5000
   }
 
-  start(): void {
-    if (this.running) return
-    this.running = true
-    this.sync()
-  }
-
-  sync(): void {
-    if (!this.running) return
-
-    const sources = this.store.sources.list()
-    const desired = new Map<string, SourceRecord>()
-    for (const s of sources) {
-      if (s.enabled && s.command.trim() !== '') {
-        desired.set(s.id, s)
+  private async trackTeardown(id: string, entry: ManagedSource): Promise<void> {
+    const previous = this.pendingTeardowns.get(id) ?? Promise.resolve()
+    const next = (async (): Promise<void> => {
+      try {
+        await previous
       }
-    }
-
-    // Stop removed, disabled, or reconfigured sources
-    for (const [id, entry] of this.managed.entries()) {
-      const next = desired.get(id)
-      if (!next || sourceSignature(next) !== entry.signature) {
-        this.managed.delete(id)
-        void this.trackTeardown(id, entry)
+      catch {
+        // ignore previous teardown error
       }
-    }
-
-    // Start newly added or reconfigured sources (after any in-flight teardown for that id)
-    for (const [id, record] of desired.entries()) {
-      if (this.managed.has(id)) continue
-      const pending = this.pendingTeardowns.get(id)
-      if (pending) {
-        void pending.then(() => {
-          if (!this.running || this.managed.has(id)) return
-          const latest = this.store.sources.get(id)
-          if (!latest || !latest.enabled || latest.command.trim() === '') return
-          const entry = this.createEntry(latest)
-          this.managed.set(id, entry)
-          this.launchEntry(entry)
-        })
-      } else {
-        const entry = this.createEntry(record)
-        this.managed.set(id, entry)
-        this.launchEntry(entry)
-      }
-    }
-  }
-
-  async stop(): Promise<void> {
-    this.running = false
-    const entries = [...this.managed.entries()]
-    this.managed.clear()
-
-    const teardowns = entries.map(([id, entry]) => this.trackTeardown(id, entry))
-    await Promise.all([...this.pendingTeardowns.values(), ...teardowns])
-  }
-
-  private trackTeardown(id: string, entry: ManagedSource): Promise<void> {
-    const prev = this.pendingTeardowns.get(id) ?? Promise.resolve()
-    const next = prev
-      .catch(() => {})
-      .then(() => this.teardownEntry(id, entry))
-      .finally(() => {
-        if (this.pendingTeardowns.get(id) === next) {
-          this.pendingTeardowns.delete(id)
-        }
-      })
+      await this.teardownEntry(id, entry)
+    })()
     this.pendingTeardowns.set(id, next)
-    return next
+    try {
+      await next
+    }
+    finally {
+      if (this.pendingTeardowns.get(id) === next) {
+        this.pendingTeardowns.delete(id)
+      }
+    }
   }
 
   private createEntry(record: SourceRecord): ManagedSource {
-    const logDir = path.join(this.famlrHome, 'logs', 'sources')
-    fs.mkdirSync(logDir, { recursive: true })
-    const logPath = path.join(logDir, `${record.id}.log`)
+    const logDirectory = path.join(this.famlrHome, 'logs', 'sources')
+    fs.mkdirSync(logDirectory, { recursive: true })
+    const logPath = path.join(logDirectory, `${record.id}.log`)
     const logStream = fs.createWriteStream(logPath, { flags: 'a' })
 
     return {
@@ -205,18 +160,22 @@ export class SourceSupervisor {
     const child = entry.activeChild
     if (child && child.exitCode === null && child.signalCode === null) {
       await new Promise<void>((resolve) => {
-        let settled = false
-        const done = () => {
-          if (settled) return
-          settled = true
-          clearTimeout(forceTimer)
+        let isSettled = false
+        let forceTimer: NodeJS.Timeout | undefined
+        const done = (): void => {
+          if (isSettled)
+            return
+          isSettled = true
+          if (forceTimer !== undefined) {
+            clearTimeout(forceTimer)
+          }
           resolve()
         }
         child.once('exit', done)
         child.once('error', done)
         killProcessGroup(child, 'SIGTERM')
 
-        const forceTimer = setTimeout(() => {
+        forceTimer = setTimeout(() => {
           killProcessGroup(child, 'SIGKILL')
           done()
         }, this.stopTimeoutMs)
@@ -228,15 +187,67 @@ export class SourceSupervisor {
     })
   }
 
-  private launchEntry(entry: ManagedSource): void {
-    if (!this.running || entry.stopping) return
+  private stopRemovedSources(desired: Map<string, SourceRecord>): void {
+    for (const [id, entry] of this.managed) {
+      const next = desired.get(id)
+      if (!next || sourceSignature(next) !== entry.signature) {
+        this.managed.delete(id)
+        void this.trackTeardown(id, entry)
+      }
+    }
+  }
 
-    if (entry.record.kind === 'daemon') {
-      this.spawnDaemon(entry)
-    } else if (entry.record.kind === 'interval') {
-      this.runScheduledOnce(entry)
-    } else if (entry.record.kind === 'cron') {
-      this.scheduleNextCron(entry)
+  private startSourceAfterPending(id: string, pending: Promise<void>): void {
+    void (async () => {
+      await pending
+      if (!this.running || this.managed.has(id))
+        return
+      const latest = this.store.sources.get(id)
+      if (!latest || !latest.enabled || latest.command.trim() === '')
+        return
+      const entry = this.createEntry(latest)
+      this.managed.set(id, entry)
+      this.launchEntry(entry)
+    })()
+  }
+
+  private startDesiredSources(desired: Map<string, SourceRecord>): void {
+    for (const [id, record] of desired) {
+      if (this.managed.has(id))
+        continue
+      const pending = this.pendingTeardowns.get(id)
+      if (pending) {
+        this.startSourceAfterPending(id, pending)
+      }
+      else {
+        const entry = this.createEntry(record)
+        this.managed.set(id, entry)
+        this.launchEntry(entry)
+      }
+    }
+  }
+
+  private launchEntry(entry: ManagedSource): void {
+    if (!this.running || entry.stopping)
+      return
+
+    switch (entry.record.kind) {
+      case 'daemon': {
+        this.spawnDaemon(entry)
+
+        break
+      }
+      case 'interval': {
+        this.runScheduledOnce(entry)
+
+        break
+      }
+      case 'cron': {
+        this.scheduleNextCron(entry)
+
+        break
+      }
+    // No default
     }
   }
 
@@ -277,13 +288,15 @@ export class SourceSupervisor {
       if (this.store.sources.get(id)) {
         this.store.sources.updateHealth(id, health)
       }
-    } catch {
+    }
+    catch {
       // ignore if store was closed during shutdown
     }
   }
 
   private spawnDaemon(entry: ManagedSource): void {
-    if (!this.running || entry.stopping) return
+    if (!this.running || entry.stopping)
+      return
     const nowIso = new Date().toISOString()
     const child = this.spawnChild(entry)
 
@@ -295,14 +308,16 @@ export class SourceSupervisor {
       lastRunAt: nowIso,
     })
 
-    let settled = false
-    const onFailure = (errMsg: string) => {
-      if (settled) return
-      settled = true
+    let isSettled = false
+    const onFailure = (errorMessage: string): void => {
+      if (isSettled)
+        return
+      isSettled = true
       if (entry.activeChild === child) {
         entry.activeChild = undefined
       }
-      if (!this.running || entry.stopping) return
+      if (!this.running || entry.stopping)
+        return
 
       entry.consecutiveFailures += 1
       const delayMs = this.computeBackoffMs(entry.consecutiveFailures)
@@ -315,8 +330,8 @@ export class SourceSupervisor {
         consecutiveFailures: entry.consecutiveFailures,
         lastCheckAt: atIso,
         lastRunAt: atIso,
-        error: errMsg,
-        lastError: errMsg,
+        error: errorMessage,
+        lastError: errorMessage,
         nextRunAt,
       })
 
@@ -326,11 +341,11 @@ export class SourceSupervisor {
       }, delayMs)
     }
 
-    child.once('error', (err) => {
+    child.once('error', (error) => {
       if (!entry.logStream.writableEnded) {
-        entry.logStream.write(`[spawn error] ${err.message}\n`)
+        entry.logStream.write(`[spawn error] ${error.message}\n`)
       }
-      onFailure(`Daemon spawn error: ${err.message}`)
+      onFailure(`Daemon spawn error: ${error.message}`)
     })
 
     child.once('exit', (code, signal) => {
@@ -339,21 +354,23 @@ export class SourceSupervisor {
   }
 
   private scheduleNextCron(entry: ManagedSource): void {
-    if (!this.running || entry.stopping) return
+    if (!this.running || entry.stopping)
+      return
     let delayMs: number
     try {
       delayMs = nextCronDelayMs(entry.record.schedule ?? '* * * * *')
-    } catch (err) {
+    }
+    catch (error) {
       const atIso = new Date().toISOString()
-      const errMsg = err instanceof Error ? err.message : String(err)
+      const errorMessage = error instanceof Error ? error.message : String(error)
       entry.consecutiveFailures += 1
       this.safeUpdateHealth(entry.record.id, {
         ok: false,
         status: 'failing',
         consecutiveFailures: entry.consecutiveFailures,
         lastCheckAt: atIso,
-        error: errMsg,
-        lastError: errMsg,
+        error: errorMessage,
+        lastError: errorMessage,
       })
       return
     }
@@ -364,99 +381,145 @@ export class SourceSupervisor {
     }, delayMs)
   }
 
-  private runScheduledOnce(entry: ManagedSource): void {
-    if (!this.running || entry.stopping) return
+  private handleScheduledSuccess(entry: ManagedSource, startedAt: string, finishedAt: string): void {
+    entry.consecutiveFailures = 0
+    const delayMs
+      = entry.record.kind === 'cron'
+        ? nextCronDelayMs(entry.record.schedule ?? '* * * * *')
+        : parseIntervalMs(entry.record.schedule, entry.record.config)
+    const nextRunAt = new Date(Date.now() + delayMs).toISOString()
 
-    const timeoutMs =
-      typeof entry.record.config?.timeoutMs === 'number' && entry.record.config.timeoutMs > 0
+    this.safeUpdateHealth(entry.record.id, {
+      ok: true,
+      status: 'ok',
+      consecutiveFailures: 0,
+      lastCheckAt: finishedAt,
+      lastRunAt: startedAt,
+      lastSuccessAt: finishedAt,
+      nextRunAt,
+    })
+
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined
+      this.runScheduledOnce(entry)
+    }, delayMs)
+  }
+
+  private handleScheduledFailure(
+    entry: ManagedSource,
+    details: { startedAt: string, finishedAt: string, errorMessage?: string },
+  ): void {
+    entry.consecutiveFailures += 1
+    const backoffMs = this.computeBackoffMs(entry.consecutiveFailures)
+    const nextRunAt = new Date(Date.now() + backoffMs).toISOString()
+    const message = details.errorMessage ?? 'Source run failed'
+
+    this.safeUpdateHealth(entry.record.id, {
+      ok: false,
+      status: 'failing',
+      consecutiveFailures: entry.consecutiveFailures,
+      lastCheckAt: details.finishedAt,
+      lastRunAt: details.startedAt,
+      error: message,
+      lastError: message,
+      nextRunAt,
+    })
+
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined
+      this.runScheduledOnce(entry)
+    }, backoffMs)
+  }
+
+  private runScheduledOnce(entry: ManagedSource): void {
+    if (!this.running || entry.stopping)
+      return
+
+    const timeoutMs
+      = typeof entry.record.config?.timeoutMs === 'number' && entry.record.config.timeoutMs > 0
         ? entry.record.config.timeoutMs
         : this.defaultTimeoutMs
 
     const startedAt = new Date().toISOString()
     const child = this.spawnChild(entry)
-    let timedOut = false
+    let isTimedOut = false
     let killEscalationTimer: NodeJS.Timeout | undefined
 
     const timeoutTimer = setTimeout(() => {
-      timedOut = true
+      isTimedOut = true
       killProcessGroup(child, 'SIGTERM')
       killEscalationTimer = setTimeout(() => {
         killProcessGroup(child, 'SIGKILL')
       }, 500)
     }, timeoutMs)
 
-    let settled = false
-    const finish = (succeeded: boolean, errMsg?: string) => {
-      if (settled) return
-      settled = true
+    let isSettled = false
+    const finish = (isSucceeded: boolean, errorMessage?: string): void => {
+      if (isSettled)
+        return
+      isSettled = true
       clearTimeout(timeoutTimer)
-      if (killEscalationTimer) clearTimeout(killEscalationTimer)
+      if (killEscalationTimer)
+        clearTimeout(killEscalationTimer)
       if (entry.activeChild === child) {
         entry.activeChild = undefined
       }
-      if (!this.running || entry.stopping) return
+      if (!this.running || entry.stopping)
+        return
 
       const finishedAt = new Date().toISOString()
-
-      if (succeeded) {
-        entry.consecutiveFailures = 0
-        const delayMs =
-          entry.record.kind === 'cron'
-            ? nextCronDelayMs(entry.record.schedule ?? '* * * * *')
-            : parseIntervalMs(entry.record.schedule, entry.record.config)
-        const nextRunAt = new Date(Date.now() + delayMs).toISOString()
-
-        this.safeUpdateHealth(entry.record.id, {
-          ok: true,
-          status: 'ok',
-          consecutiveFailures: 0,
-          lastCheckAt: finishedAt,
-          lastRunAt: startedAt,
-          lastSuccessAt: finishedAt,
-          nextRunAt,
-        })
-
-        entry.timer = setTimeout(() => {
-          entry.timer = undefined
-          this.runScheduledOnce(entry)
-        }, delayMs)
-      } else {
-        entry.consecutiveFailures += 1
-        const backoffMs = this.computeBackoffMs(entry.consecutiveFailures)
-        const nextRunAt = new Date(Date.now() + backoffMs).toISOString()
-        const message = errMsg ?? 'Source run failed'
-
-        this.safeUpdateHealth(entry.record.id, {
-          ok: false,
-          status: 'failing',
-          consecutiveFailures: entry.consecutiveFailures,
-          lastCheckAt: finishedAt,
-          lastRunAt: startedAt,
-          error: message,
-          lastError: message,
-          nextRunAt,
-        })
-
-        entry.timer = setTimeout(() => {
-          entry.timer = undefined
-          this.runScheduledOnce(entry)
-        }, backoffMs)
+      if (isSucceeded) {
+        this.handleScheduledSuccess(entry, startedAt, finishedAt)
+      }
+      else {
+        this.handleScheduledFailure(entry, { startedAt, finishedAt, errorMessage })
       }
     }
 
-    child.once('error', (err) => {
+    child.once('error', (error) => {
       if (!entry.logStream.writableEnded) {
-        entry.logStream.write(`[spawn error] ${err.message}\n`)
+        entry.logStream.write(`[spawn error] ${error.message}\n`)
       }
-      finish(false, `Source spawn error: ${err.message}`)
+      finish(false, `Source spawn error: ${error.message}`)
     })
 
     child.once('exit', (code, signal) => {
-      const succeeded = !timedOut && code === 0
-      const errMsg = timedOut
+      const isSucceeded = !isTimedOut && code === 0
+      const errorMessage = isTimedOut
         ? `Source run timed out after ${timeoutMs}ms`
         : `Source run failed (code=${code ?? 'null'}, signal=${signal ?? 'null'})`
-      finish(succeeded, errMsg)
+      finish(isSucceeded, errorMessage)
     })
+  }
+
+  start(): void {
+    if (this.running)
+      return
+    this.running = true
+    this.sync()
+  }
+
+  sync(): void {
+    if (!this.running)
+      return
+
+    const desired = new Map<string, SourceRecord>()
+    for (const s of this.store.sources.list()) {
+      if (s.enabled && s.command.trim() !== '') {
+        desired.set(s.id, s)
+      }
+    }
+
+    this.stopRemovedSources(desired)
+    this.startDesiredSources(desired)
+  }
+
+  async stop(): Promise<void> {
+    this.running = false
+    const entries = [...this.managed]
+    this.managed.clear()
+
+    const teardowns = entries.map(async ([id, entry]) => this.trackTeardown(id, entry))
+    await Promise.all([...this.pendingTeardowns.values(), ...teardowns])
   }
 }

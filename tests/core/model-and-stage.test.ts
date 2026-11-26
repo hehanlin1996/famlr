@@ -1,14 +1,13 @@
+import type { Ticket, Trigger } from '../../src/core/model.ts'
 import { describe, expect, it } from 'vitest'
 import { DomainError } from '../../src/core/errors.ts'
 import { isoTime, key, threadKey } from '../../src/core/ids.ts'
 import { MemoryRepositories } from '../../src/core/memory-repo.ts'
 import {
   followupOwners,
-  liveTicket,
+  isLiveTicket,
+  isWaitingForPerson,
   runningAssignment,
-  waitsForPerson,
-  type Ticket,
-  type Trigger,
 } from '../../src/core/model.ts'
 import { canRetry, ticketStage } from '../../src/core/stage.ts'
 
@@ -21,9 +20,15 @@ describe('core primitives, followupOwners, ticketStage, and MemoryRepositories',
 
     const repo = new MemoryRepositories()
     const t: Trigger = {
-      id: key('local', '1'), source: 'local', threads: [{ source: 'local', id: 'th1' }],
-      actor: { source: 'local', id: 'owner' }, isOwner: true, strength: 'explicit',
-      at: '2026-11-26T10:00:00.000Z', text: 'hello', meta: {},
+      id: key('local', '1'),
+      source: 'local',
+      threads: [{ source: 'local', id: 'th1' }],
+      actor: { source: 'local', id: 'owner' },
+      isOwner: true,
+      strength: 'explicit',
+      at: '2026-11-26T10:00:00.000Z',
+      text: 'hello',
+      meta: {},
     }
     repo.atomic(() => {
       repo.triggers.save(t)
@@ -39,10 +44,17 @@ describe('core primitives, followupOwners, ticketStage, and MemoryRepositories',
   it('assigns followupOwners only to isOwner triggers on non-context subscribed live or resumable tickets', () => {
     const repo = new MemoryRepositories()
     const tk: Ticket = {
-      id: 'tk_1', slug: 'fix-bug', title: 'Fix bug', scope: 'Fix X',
+      id: 'tk_1',
+      slug: 'fix-bug',
+      title: 'Fix bug',
+      scope: 'Fix X',
       origin: { triggerId: 'tr_0', triggerIds: ['tr_0'] },
-      channels: [], inputs: [{ id: 'in_1', kind: 'trigger', triggerId: 'tr_1', at: '2026-11-26T10:01:00.000Z', isOwner: true }],
-      undelivered: ['in_1'], assignments: [], createdAt: '2026-11-26T10:00:00.000Z', updatedAt: '2026-11-26T10:01:00.000Z',
+      channels: [],
+      inputs: [{ id: 'in_1', kind: 'trigger', triggerId: 'tr_1', at: '2026-11-26T10:01:00.000Z', isOwner: true }],
+      undelivered: ['in_1'],
+      assignments: [],
+      createdAt: '2026-11-26T10:00:00.000Z',
+      updatedAt: '2026-11-26T10:01:00.000Z',
     }
     const stoppedTk: Ticket = {
       ...tk,
@@ -76,14 +88,21 @@ describe('core primitives, followupOwners, ticketStage, and MemoryRepositories',
 
   it('ranks ticketStage strictly in precedence order and computes canRetry and predicates', () => {
     const base: Ticket = {
-      id: 'tk_1', slug: 'work', title: 'Work', scope: 'Scope',
-      origin: { triggerId: 'tr_0', triggerIds: ['tr_0'] }, channels: [], inputs: [], undelivered: [],
+      id: 'tk_1',
+      slug: 'work',
+      title: 'Work',
+      scope: 'Scope',
+      origin: { triggerId: 'tr_0', triggerIds: ['tr_0'] },
+      channels: [],
+      inputs: [],
+      undelivered: [],
       assignments: [{ id: 'as_1', state: 'running', createdAt: '2026-11-26T10:00:00.000Z', report: { state: 'blocked', summary: 'stuck', at: '2026-11-26T10:05:00.000Z' } }],
-      createdAt: '2026-11-26T10:00:00.000Z', updatedAt: '2026-11-26T10:05:00.000Z',
+      createdAt: '2026-11-26T10:00:00.000Z',
+      updatedAt: '2026-11-26T10:05:00.000Z',
     }
-    expect(liveTicket(base)).toBe(true)
+    expect(isLiveTicket(base)).toBe(true)
     expect(runningAssignment(base)?.id).toBe('as_1')
-    expect(waitsForPerson(base)).toBe(true)
+    expect(isWaitingForPerson(base)).toBe(true)
     expect(ticketStage(base)).toEqual({ stage: 'person', action: 'blocked' })
     expect(canRetry(base)).toBe(true)
     expect(ticketStage({ ...base, attention: { id: 'att_1', question: 'Which DB?', at: '2026-11-26T10:06:00.000Z' } }))

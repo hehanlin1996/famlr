@@ -1,44 +1,52 @@
-import { latestAssignment, type Ticket, type TicketEnded } from './model.ts'
+import type { Ticket, TicketEnded } from './model.ts'
+import { latestAssignment } from './model.ts'
 
-export type TicketStage =
-  | { stage: 'ended'; reason: TicketEnded['reason'] }
-  | { stage: 'person'; action: 'delivery' | 'answer' | 'review' | 'blocked' | 'failed' }
-  | { stage: 'working'; action?: 'queued' }
-  | { stage: 'idle' }
+export type TicketStage
+  = | { stage: 'ended', reason: TicketEnded['reason'] }
+    | { stage: 'person', action: 'delivery' | 'answer' | 'review' | 'blocked' | 'failed' }
+    | { stage: 'working', action?: 'queued' }
+    | { stage: 'idle' }
+
+const REPORT_PERSON_ACTION: Partial<Record<NonNullable<Ticket['assignments'][number]['report']>['state'], 'review' | 'blocked' | 'failed'>> = {
+  ready: 'review',
+  blocked: 'blocked',
+  failed: 'failed',
+}
+
+function isFailedAssignment(latest: Ticket['assignments'][number] | undefined): boolean {
+  return latest?.state === 'failed' || latest?.state === 'interrupted'
+}
+
+function stageFromAssignment(ticket: Ticket): TicketStage {
+  const latest = latestAssignment(ticket)
+  const reportState = latest?.report?.state
+  const personAction = reportState === undefined ? undefined : REPORT_PERSON_ACTION[reportState]
+  if (personAction !== undefined) {
+    return { stage: 'person', action: personAction }
+  }
+  if (isFailedAssignment(latest)) {
+    return { stage: 'person', action: 'failed' }
+  }
+  if (ticket.undelivered.length > 0 || latest?.state === 'queued') {
+    return { stage: 'working', action: 'queued' }
+  }
+  return reportState === 'waiting' ? { stage: 'idle' } : { stage: 'working' }
+}
 
 /**
  * Derives the current ticket stage in strict precedence order.
  */
 export function ticketStage(ticket: Ticket): TicketStage {
-  if (ticket.ended) {
+  if (ticket.ended !== undefined) {
     return { stage: 'ended', reason: ticket.ended.reason }
   }
-  if (ticket.delivery) {
+  if (ticket.delivery !== undefined) {
     return { stage: 'person', action: 'delivery' }
   }
-  if (ticket.attention && !ticket.attention.answeredAt) {
+  if (ticket.attention !== undefined && (ticket.attention.answeredAt === undefined || ticket.attention.answeredAt === '')) {
     return { stage: 'person', action: 'answer' }
   }
-
-  const latest = latestAssignment(ticket)
-  const reportState = latest?.report?.state
-  if (reportState === 'ready') {
-    return { stage: 'person', action: 'review' }
-  }
-  if (reportState === 'blocked') {
-    return { stage: 'person', action: 'blocked' }
-  }
-  if (reportState === 'failed' || latest?.state === 'failed' || latest?.state === 'interrupted') {
-    return { stage: 'person', action: 'failed' }
-  }
-
-  if (ticket.undelivered.length > 0 || latest?.state === 'queued') {
-    return { stage: 'working', action: 'queued' }
-  }
-  if (reportState === 'waiting') {
-    return { stage: 'idle' }
-  }
-  return { stage: 'working' }
+  return stageFromAssignment(ticket)
 }
 
 /**

@@ -1,8 +1,3 @@
-import { execFileSync } from 'node:child_process'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
 import type {
   AgentPaneState,
   EnsureAgentPaneSpec,
@@ -10,6 +5,11 @@ import type {
   PaneMetadata,
   TerminalHost,
 } from '../../src/agent/terminal-host.ts'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
 import { BusClient } from '../../src/bus/client.ts'
 import {
   policyPause,
@@ -23,35 +23,32 @@ import { FamlrDaemon } from '../../src/daemon/daemon.ts'
 import { runLocalOutboxDrainer, sendLocalMessage } from '../../src/sources/local.ts'
 import { openSqliteStore } from '../../src/store/index.ts'
 
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 4_000): Promise<void> {
+async function waitFor(isReady: () => boolean | Promise<boolean>, timeoutMs = 4000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (await predicate()) return
-    await new Promise((r) => setTimeout(r, 15))
+    if (await isReady())
+      return
+    await new Promise(r => setTimeout(r, 15))
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`)
 }
 
-function extractTag(text: string, tag: string): string | undefined {
-  const match = new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`).exec(text)
-  return match?.[1]?.trim()
-}
-
 function extractCandidateId(promptText: string): string | undefined {
-  const match =
-    /triggerIds:\s*([^\s,\n]+)/.exec(promptText) ??
-    /triggerId:\s*([^\s,\n]+)/.exec(promptText) ??
-    /-\s*\[([^\]]+)\]/.exec(promptText)
-  if (match?.[1]) return match[1]
+  const match
+    = /triggerIds:\s*([^\s,]+)/.exec(promptText)
+      ?? /triggerId:\s*([^\s,]+)/.exec(promptText)
+      ?? /-\s*\[([^\]]+)\]/.exec(promptText)
+  if (match?.[1] !== undefined && match[1] !== '')
+    return match[1]
   return undefined
 }
 
 class ScriptedTerminalHost implements TerminalHost {
-  panes = new Map<string, PaneInfo>()
-  specs = new Map<string, EnsureAgentPaneSpec>()
-  submittedPrompts: Array<{ agentName: string; text: string }> = []
   private paneSeq = 0
   private readonly onSubmit: (agentName: string, text: string, spec: EnsureAgentPaneSpec) => Promise<void> | void
+  panes = new Map<string, PaneInfo>()
+  specs = new Map<string, EnsureAgentPaneSpec>()
+  submittedPrompts: Array<{ agentName: string, text: string }> = []
 
   constructor(onSubmit: (agentName: string, text: string, spec: EnsureAgentPaneSpec) => Promise<void> | void) {
     this.onSubmit = onSubmit
@@ -96,7 +93,8 @@ class ScriptedTerminalHost implements TerminalHost {
     pane.state = 'working'
     void Promise.resolve(this.onSubmit(agentName, text, spec)).finally(() => {
       const current = this.panes.get(agentName)
-      if (current) current.state = 'idle'
+      if (current)
+        current.state = 'idle'
     })
   }
 
@@ -104,39 +102,47 @@ class ScriptedTerminalHost implements TerminalHost {
   async readOutput(): Promise<string> {
     return ''
   }
+
   async reportMetadata(_paneId: string, _meta: PaneMetadata): Promise<void> {}
   async closePane(paneId: string): Promise<void> {
-    for (const [name, pane] of this.panes.entries()) {
-      if (pane.paneId === paneId) this.panes.delete(name)
+    for (const [name, pane] of this.panes) {
+      if (pane.paneId === paneId)
+        this.panes.delete(name)
     }
   }
+
   attachCommand(agentName: string): string[] {
     return ['herdr', '--session', 'famlr', 'agent', 'attach', agentName]
   }
 }
 
 describe('famlr E2E acceptance loops', () => {
-  const tempDirs: string[] = []
+  const temporaryDirectories: string[] = []
   const daemons: FamlrDaemon[] = []
 
   afterEach(async () => {
     for (const d of daemons.splice(0)) {
-      await d.stop().catch(() => {})
+      try {
+        await d.stop()
+      }
+      catch {
+        // ignore cleanup error
+      }
     }
-    for (const dir of tempDirs.splice(0)) {
-      fs.rmSync(dir, { recursive: true, force: true })
+    for (const directory of temporaryDirectories.splice(0)) {
+      fs.rmSync(directory, { recursive: true, force: true })
     }
   })
 
   function makeHome(): string {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-e2e-'))
-    tempDirs.push(dir)
-    return dir
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-e2e-'))
+    temporaryDirectories.push(directory)
+    return directory
   }
 
-  it('Loop 1: init creates Git-backed wiki/ and seeds state.db; direct reply edits wiki/USER.md in <1s without creating a Ticket', async () => {
+  it('loop 1: init creates Git-backed wiki/ and seeds state.db; direct reply edits wiki/USER.md in <1s without creating a Ticket', async () => {
     const home = makeHome()
-    const initRes = await initFamlrHome(home, { ownerOpenId: 'ou_owner', probeBins: false })
+    const initResult = await initFamlrHome(home, { ownerOpenId: 'ou_owner', probeBins: false })
 
     expect(fs.existsSync(path.join(home, 'wiki', 'IDENTITY.md'))).toBe(true)
     expect(fs.existsSync(path.join(home, 'wiki', 'USER.md'))).toBe(true)
@@ -144,19 +150,21 @@ describe('famlr E2E acceptance loops', () => {
     expect(fs.existsSync(path.join(home, 'wiki', 'wiki', 'preferences.md'))).toBe(true)
     expect(fs.existsSync(path.join(home, 'wiki', 'PROACTIVE_PREFERENCES.md'))).toBe(false)
 
-    const gitLog = execFileSync('git', ['log', '--oneline'], {
+    const gitLog = execFileSync('/usr/bin/git', ['log', '--oneline'], {
       cwd: path.join(home, 'wiki'),
       encoding: 'utf8',
     })
     expect(gitLog.trim().length).toBeGreaterThan(0)
-    expect(initRes.sources).toEqual(expect.arrayContaining(['local', 'cron', 'feishu']))
+    expect(initResult.sources).toEqual(expect.arrayContaining(['local', 'cron', 'feishu']))
 
     const socketPath = path.join(home, 'famlr.sock')
     const client = new BusClient(socketPath)
     const host = new ScriptedTerminalHost(async (agentName, text) => {
-      if (agentName !== 'famlr-main') return
+      if (agentName !== 'famlr-main')
+        return
       const triggerId = extractCandidateId(text)
-      if (!triggerId) return
+      if (triggerId === undefined || triggerId === '')
+        return
       fs.appendFileSync(path.join(home, 'wiki', 'USER.md'), '\n- 偏好：先看结论\n', 'utf8')
       await client.rpc({
         method: 'route',
@@ -175,21 +183,21 @@ describe('famlr E2E acceptance loops', () => {
     await daemon.start()
 
     const startedAt = Date.now()
-    const res = await runSendCommand({
+    const result = await runSendCommand({
       famlrHome: home,
       text: '记住我喜欢先看结论',
       wait: true,
-      timeoutMs: 3_000,
+      timeoutMs: 3000,
     })
     const elapsed = Date.now() - startedAt
 
-    expect(res.replies).toEqual(['已记住：以后回复优先给结论。'])
-    expect(elapsed).toBeLessThan(1_000)
+    expect(result.replies).toEqual(['已记住：以后回复优先给结论。'])
+    expect(elapsed).toBeLessThan(1000)
     expect(fs.readFileSync(path.join(home, 'wiki', 'USER.md'), 'utf8')).toContain('先看结论')
     expect(daemon.store.tickets.list()).toHaveLength(0)
   })
 
-  it('Loop 2: background ticket spawns isolated worker, second chat replies immediately, and follow-up routes to worker -> ready -> final summary', async () => {
+  it('loop 2: background ticket spawns isolated worker, second chat replies immediately, and follow-up routes to worker -> ready -> final summary', async () => {
     const home = makeHome()
     await initFamlrHome(home, { probeBins: false })
 
@@ -202,7 +210,8 @@ describe('famlr E2E acceptance loops', () => {
       if (agentName === 'famlr-main') {
         expect(spec.cwd).toBe(path.join(home, 'wiki'))
         const triggerId = extractCandidateId(text)
-        if (!triggerId) return
+        if (triggerId === undefined || triggerId === '')
+          return
         if (text.includes('分析仓库架构')) {
           const decision = await client.rpc<{ ticketId?: string }>({
             method: 'route',
@@ -230,9 +239,9 @@ describe('famlr E2E acceptance loops', () => {
 
       if (agentName.startsWith('worker-')) {
         const ticketId = agentName.slice('worker-'.length)
-        const expectedWorkDir = path.join(home, 'work', `${ticketId}-arch-analysis`)
-        expect(spec.cwd).toBe(expectedWorkDir)
-        expect(fs.existsSync(expectedWorkDir)).toBe(true)
+        const expectedWorkDirectory = path.join(home, 'work', `${ticketId}-arch-analysis`)
+        expect(spec.cwd).toBe(expectedWorkDirectory)
+        expect(fs.existsSync(expectedWorkDirectory)).toBe(true)
         workerTurnCount += 1
         if (workerTurnCount === 1) {
           // Initial assignment turn: keep working/waiting for follow-up
@@ -271,69 +280,71 @@ describe('famlr E2E acceptance loops', () => {
 
     const first = await sendLocalMessage(client, '分析仓库架构', {
       threadId: 'thread-arch',
-      waitTimeoutMs: 3_000,
+      waitTimeoutMs: 3000,
     })
     expect(first.replies).toEqual(['已接单，正在后台分析仓库架构。'])
     await waitFor(() => activeTicketId !== '' && host.panes.has(`worker-${activeTicketId}`))
 
     const second = await sendLocalMessage(client, '顺便问下今天日期', {
       threadId: 'thread-date',
-      waitTimeoutMs: 3_000,
+      waitTimeoutMs: 3000,
     })
     expect(second.replies).toEqual(['今天是 2026-11-26。'])
 
     const followup = await sendLocalMessage(client, '顺便把模块数量也写进结论', {
       threadId: 'thread-arch',
-      waitTimeoutMs: 3_000,
+      waitTimeoutMs: 3000,
     })
     expect(followup.replies.length).toBeGreaterThanOrEqual(1)
 
     const remaining = await runLocalOutboxDrainer(client, {
       threadId: 'thread-arch',
-      timeoutMs: 1_500,
+      timeoutMs: 1500,
       stopOnFirstReply: false,
     })
     const allReplies = [...followup.replies, ...remaining]
-    expect(allReplies.some((r) => r.includes('架构分析完成'))).toBe(true)
+    expect(allReplies.some(r => r.includes('架构分析完成'))).toBe(true)
   })
 
-  it('Loop 3: self-programmed custom Source probe emits Trigger and delivers proactive notification', async () => {
+  it('loop 3: self-programmed custom Source probe emits Trigger and delivers proactive notification', async () => {
     const home = makeHome()
     await initFamlrHome(home, { probeBins: false })
 
     const socketPath = path.join(home, 'famlr.sock')
     const client = new BusClient(socketPath)
-    const probeDir = path.join(home, 'sources', 'release-watch')
-    fs.mkdirSync(probeDir, { recursive: true })
-    const probePath = path.join(probeDir, 'probe.mjs')
+    const probeDirectory = path.join(home, 'sources', 'release-watch')
+    fs.mkdirSync(probeDirectory, { recursive: true })
+    const probePath = path.join(probeDirectory, 'probe.mjs')
     fs.writeFileSync(
       probePath,
       [
-        "import http from 'node:http';",
-        "const sock = process.env.FAMLR_SOCKET;",
-        "const payload = JSON.stringify({",
-        "  triggers: [{",
-        "    id: 'release-watch-v1',",
-        "    source: 'release-watch',",
-        "    threads: [{ source: 'release-watch', id: 'v1.0.0' }],",
-        "    actor: { source: 'release-watch', id: 'github', name: 'GitHub' },",
-        "    isOwner: true,",
-        "    strength: 'explicit',",
-        "    text: 'New release v1.0.0 published'",
-        "  }]",
-        "});",
-        "await new Promise((resolve, reject) => {",
-        "  const req = http.request({ socketPath: sock, path: '/v1/triggers', method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } }, (res) => { res.resume(); res.on('end', resolve); });",
-        "  req.on('error', reject); req.write(payload); req.end();",
-        "});",
+        'import http from \'node:http\';',
+        'const sock = process.env.FAMLR_SOCKET;',
+        'const payload = JSON.stringify({',
+        '  triggers: [{',
+        '    id: \'release-watch-v1\',',
+        '    source: \'release-watch\',',
+        '    threads: [{ source: \'release-watch\', id: \'v1.0.0\' }],',
+        '    actor: { source: \'release-watch\', id: \'github\', name: \'GitHub\' },',
+        '    isOwner: true,',
+        '    strength: \'explicit\',',
+        '    text: \'New release v1.0.0 published\'',
+        '  }]',
+        '});',
+        'await new Promise((resolve, reject) => {',
+        '  const req = http.request({ socketPath: sock, path: \'/v1/triggers\', method: \'POST\', headers: { \'content-type\': \'application/json\', \'content-length\': Buffer.byteLength(payload) } }, (res) => { res.resume(); res.on(\'end\', resolve); });',
+        '  req.on(\'error\', reject); req.write(payload); req.end();',
+        '});',
       ].join('\n'),
       'utf8',
     )
 
     const host = new ScriptedTerminalHost(async (agentName, text) => {
-      if (agentName !== 'famlr-main') return
+      if (agentName !== 'famlr-main')
+        return
       const triggerId = extractCandidateId(text)
-      if (!triggerId || !text.includes('New release v1.0.0')) return
+      if (triggerId === undefined || triggerId === '' || !text.includes('New release v1.0.0'))
+        return
       await client.rpc({
         method: 'reply',
         request: {
@@ -375,13 +386,13 @@ describe('famlr E2E acceptance loops', () => {
 
     const replies = await runLocalOutboxDrainer(client, {
       threadId: 'proactive-release',
-      timeoutMs: 4_000,
+      timeoutMs: 4000,
       stopOnFirstReply: true,
     })
     expect(replies).toEqual(['提醒：release-watch 检测到新版本 v1.0.0 已发布。'])
   })
 
-  it('Loop 4: daemon restart preserves open tickets and unsent outbox; policy pause/resume/rollback 1 works cleanly', async () => {
+  it('loop 4: daemon restart preserves open tickets and unsent outbox; policy pause/resume/rollback 1 works cleanly', async () => {
     const home = makeHome()
     await initFamlrHome(home, { probeBins: false })
 
@@ -391,10 +402,12 @@ describe('famlr E2E acceptance loops', () => {
 
     const makeHost = () =>
       new ScriptedTerminalHost(async (agentName, text) => {
-        if (agentName !== 'famlr-main') return
+        if (agentName !== 'famlr-main')
+          return
         evalCount += 1
         const triggerId = extractCandidateId(text)
-        if (!triggerId) return
+        if (triggerId === undefined || triggerId === '')
+          return
         if (text.includes('长任务')) {
           await client.rpc({
             method: 'route',
@@ -431,7 +444,8 @@ describe('famlr E2E acceptance loops', () => {
       waitTimeoutMs: 0,
     })
     await waitFor(() => {
-      if (daemon1.store.tickets.list().length !== 1) return false
+      if (daemon1.store.tickets.list().length !== 1)
+        return false
       const row = daemon1.store.db.prepare('SELECT COUNT(*) AS c FROM outbox').get() as { c: number }
       return row.c >= 1 && host1.panes.get('famlr-main')?.state === 'idle'
     })
@@ -452,7 +466,7 @@ describe('famlr E2E acceptance loops', () => {
     expect(daemon2.store.tickets.list()).toHaveLength(1)
     const drained = await runLocalOutboxDrainer(client, {
       threadId: 'thread-persist',
-      timeoutMs: 2_000,
+      timeoutMs: 2000,
       stopOnFirstReply: true,
     })
     expect(drained).toEqual(['长任务已受理。'])
@@ -470,7 +484,8 @@ describe('famlr E2E acceptance loops', () => {
     expect(duringPause.replies).toEqual([])
 
     await policyResume(home)
-    expect((await policyShow(home)).value.paused).toBe(false)
+    const resumedView = await policyShow(home)
+    expect(resumedView.value.paused).toBe(false)
 
     await policyRollback(home, 1)
     const rolledBack = await policyShow(home)
@@ -483,7 +498,8 @@ describe('famlr E2E acceptance loops', () => {
     const verifyStore = openSqliteStore(path.join(home, 'state.db'))
     try {
       expect(verifyStore.tickets.list()).toHaveLength(1)
-    } finally {
+    }
+    finally {
       verifyStore.close()
     }
   })

@@ -1,21 +1,21 @@
-import { z } from 'zod'
-import { BusClient } from '../bus/client.ts'
-import {
-  ChannelRefSchema,
-  DecisionOutcomeSchema,
-  ThreadRefSchema,
-} from '../bus/protocol.ts'
+import type { BusClient } from '../bus/client.ts'
 import type { Ticket } from '../core/index.ts'
+import { z } from 'zod'
+import {
+  ChannelRefSchema as ChannelReferenceSchema,
+  DecisionOutcomeSchema,
+  ThreadRefSchema as ThreadReferenceSchema,
+} from '../bus/protocol.ts'
 import { PolicyConfigSchema, SourceRecordSchema } from '../store/index.ts'
 
 export type McpRole = 'main' | 'executor' | 'cli'
 
-export interface McpToolDefinition<TArgs = unknown> {
+export interface McpToolDefinition<TArguments = unknown> {
   name: string
   description: string
-  schema: z.ZodType<TArgs>
+  schema: z.ZodType<TArguments>
   inputSchema: Record<string, unknown>
-  handler: (args: TArgs) => Promise<unknown>
+  handler: (arguments_: TArguments) => Promise<unknown>
 }
 
 export interface CreateMcpToolsOptions {
@@ -24,28 +24,28 @@ export interface CreateMcpToolsOptions {
   ticketId?: string
 }
 
-const RouteArgsSchema = z.object({
+const RouteArgumentsSchema = z.object({
   triggerId: z.string().min(1),
   outcome: DecisionOutcomeSchema.optional(),
   attachTicketId: z.string().min(1).optional(),
   note: z.string().optional(),
 })
 
-const ReplyArgsSchema = z.object({
+const ReplyArgumentsSchema = z.object({
   ticketId: z.string().min(1).optional(),
-  channel: ChannelRefSchema.optional(),
+  channel: ChannelReferenceSchema.optional(),
   purpose: z.enum(['direct_reply', 'ack', 'attention', 'result', 'proactive']),
   text: z.string(),
   idempotencyKey: z.string().optional(),
 })
 
-const AckArgsSchema = z.object({
+const AckArgumentsSchema = z.object({
   ticketId: z.string().min(1).optional(),
   triggerId: z.string().min(1),
   text: z.string(),
 })
 
-const ReportArgsSchema = z.object({
+const ReportArgumentsSchema = z.object({
   ticketId: z.string().min(1).optional(),
   state: z.enum(['progress', 'waiting', 'attention', 'ready', 'blocked', 'failed', 'dropped']),
   summary: z.string().default(''),
@@ -53,16 +53,16 @@ const ReportArgsSchema = z.object({
   at: z.string().optional(),
 })
 
-const SubscriptionArgsSchema = z.object({
+const SubscriptionArgumentsSchema = z.object({
   action: z.enum(['unsubscribe', 'followForContext', 'markUnrelated', 'handback']),
   ticketId: z.string().optional(),
   threadKey: z.string().optional(),
-  thread: ThreadRefSchema.optional(),
+  thread: ThreadReferenceSchema.optional(),
   triggerId: z.string().optional(),
   reason: z.string().optional(),
 })
 
-const QueryArgsSchema = z.object({
+const QueryArgumentsSchema = z.object({
   target: z.enum([
     'tickets',
     'triggers',
@@ -82,7 +82,7 @@ const QueryArgsSchema = z.object({
   threadKey: z.string().optional(),
 })
 
-const ConfigureArgsSchema = z.object({
+const ConfigureArgumentsSchema = z.object({
   target: z.enum(['policy', 'source', 'deleteSource']),
   policy: PolicyConfigSchema.partial().optional(),
   source: SourceRecordSchema.optional(),
@@ -91,163 +91,177 @@ const ConfigureArgsSchema = z.object({
   reason: z.string().optional(),
 })
 
-function defineTool<TArgs>(
-  name: string,
-  description: string,
-  schema: z.ZodType<TArgs>,
-  handler: (args: TArgs) => Promise<unknown>,
-): McpToolDefinition<TArgs> {
+function defineTool<TArguments>(definition: {
+  name: string
+  description: string
+  schema: z.ZodType<TArguments>
+  handler: (arguments_: TArguments) => Promise<unknown>
+}): McpToolDefinition<TArguments> {
   return {
-    name,
-    description,
-    schema,
-    inputSchema: z.toJSONSchema(schema) as Record<string, unknown>,
-    handler,
+    name: definition.name,
+    description: definition.description,
+    schema: definition.schema,
+    inputSchema: z.toJSONSchema(definition.schema),
+    handler: definition.handler,
   }
 }
 
 function requireTicketId(explicit: string | undefined, defaultTicketId: string | undefined, toolName: string): string {
   const resolved = explicit ?? defaultTicketId
-  if (!resolved) {
+  if (resolved === undefined || resolved === '') {
     throw new Error(`${toolName} requires ticketId (pass explicitly or set FAMLR_TICKET_ID)`)
   }
   return resolved
 }
 
+function createReplyTool(client: BusClient, defaultTicketId: string | undefined): McpToolDefinition {
+  return defineTool({
+    name: 'famlr_reply',
+    description: 'Send an outbound reply through DurableOutbox (resolving channel from ticket if omitted).',
+    schema: ReplyArgumentsSchema,
+    handler: async (arguments_) => {
+      const ticketId = arguments_.ticketId ?? defaultTicketId
+      let channel = arguments_.channel
+      if (!channel) {
+        if (ticketId === undefined || ticketId === '') {
+          throw new Error('famlr_reply requires channel or ticketId')
+        }
+        const ticket = await client.rpc<Ticket>({
+          method: 'query',
+          target: 'ticket',
+          id: ticketId,
+        })
+        if (ticket.channels.length === 0) {
+          throw new Error(`Ticket ${ticketId} has no bound channel; pass channel explicitly`)
+        }
+        channel = ticket.channels[0]
+      }
+      return client.rpc({
+        method: 'reply',
+        request: {
+          ticketId,
+          channel,
+          purpose: arguments_.purpose,
+          text: arguments_.text,
+          idempotencyKey: arguments_.idempotencyKey,
+        },
+      })
+    },
+  }) as McpToolDefinition
+}
+
+function createTicketActionTools(client: BusClient, defaultTicketId: string | undefined): McpToolDefinition[] {
+  return [
+    defineTool({
+      name: 'famlr_route',
+      description: 'Route a trigger via a decision (accept, direct_reply, stop, ignore, unavailable) or attach it to an existing ticket.',
+      schema: RouteArgumentsSchema,
+      handler: async arguments_ =>
+        client.rpc({
+          method: 'route',
+          triggerId: arguments_.triggerId,
+          outcome: arguments_.outcome,
+          attachTicketId: arguments_.attachTicketId,
+          note: arguments_.note,
+        }),
+    }),
+    createReplyTool(client, defaultTicketId),
+    defineTool({
+      name: 'famlr_ack',
+      description: 'Acknowledge a trigger on a ticket and send an ack message to its channel.',
+      schema: AckArgumentsSchema,
+      handler: async arguments_ =>
+        client.rpc({
+          method: 'ack',
+          ticketId: requireTicketId(arguments_.ticketId, defaultTicketId, 'famlr_ack'),
+          triggerId: arguments_.triggerId,
+          text: arguments_.text,
+        }),
+    }),
+    defineTool({
+      name: 'famlr_report',
+      description: 'Report worker assignment progress or terminal/attention state for a ticket.',
+      schema: ReportArgumentsSchema,
+      handler: async arguments_ =>
+        client.rpc({
+          method: 'report',
+          ticketId: requireTicketId(arguments_.ticketId, defaultTicketId, 'famlr_report'),
+          report: {
+            state: arguments_.state,
+            summary: arguments_.summary,
+            question: arguments_.question,
+            at: arguments_.at ?? new Date().toISOString(),
+          },
+        }),
+    }),
+  ] as McpToolDefinition[]
+}
+
+function createManagementTools(
+  client: BusClient,
+  defaultTicketId: string | undefined,
+  defaultActor: string,
+): McpToolDefinition[] {
+  return [
+    defineTool({
+      name: 'famlr_subscription',
+      description: 'Manage thread/ticket subscriptions (unsubscribe, followForContext, markUnrelated, handback).',
+      schema: SubscriptionArgumentsSchema,
+      handler: async arguments_ =>
+        client.rpc({
+          method: 'subscription',
+          action: arguments_.action,
+          ticketId: arguments_.ticketId ?? defaultTicketId,
+          threadKey: arguments_.threadKey,
+          thread: arguments_.thread,
+          triggerId: arguments_.triggerId,
+          reason: arguments_.reason,
+        }),
+    }),
+    defineTool({
+      name: 'famlr_query',
+      description: 'Query tickets, triggers, decisions, threads, sources, or policy from the daemon store.',
+      schema: QueryArgumentsSchema,
+      handler: async arguments_ =>
+        client.rpc({
+          method: 'query',
+          target: arguments_.target,
+          id: arguments_.id,
+          limit: arguments_.limit,
+          offset: arguments_.offset,
+          ended: arguments_.ended,
+          source: arguments_.source,
+          threadKey: arguments_.threadKey,
+        }),
+    }),
+    defineTool({
+      name: 'famlr_configure',
+      description: 'Configure daemon policy or source registrations.',
+      schema: ConfigureArgumentsSchema,
+      handler: async arguments_ =>
+        client.rpc({
+          method: 'configure',
+          target: arguments_.target,
+          policy: arguments_.policy,
+          source: arguments_.source,
+          id: arguments_.id,
+          actor: arguments_.actor ?? defaultActor,
+          reason: arguments_.reason,
+        }),
+    }),
+  ] as McpToolDefinition[]
+}
+
 /**
  * Builds the exact 7 famlr_* MCP tools forwarding RPCs over BusClient.
  */
-export function createMcpTools(opts: CreateMcpToolsOptions): McpToolDefinition[] {
-  const { client } = opts
-  const defaultTicketId = opts.ticketId || undefined
-  const defaultActor = opts.role ? `mcp:${opts.role}` : 'mcp'
+export function createMcpTools(options: CreateMcpToolsOptions): McpToolDefinition[] {
+  const { client } = options
+  const defaultTicketId = options.ticketId !== undefined && options.ticketId !== '' ? options.ticketId : undefined
+  const defaultActor = options.role !== undefined && options.role !== '' ? `mcp:${options.role}` : 'mcp'
 
   return [
-    defineTool(
-      'famlr_route',
-      'Route a trigger via a decision (accept, direct_reply, stop, ignore, unavailable) or attach it to an existing ticket.',
-      RouteArgsSchema,
-      async (args) =>
-        client.rpc({
-          method: 'route',
-          triggerId: args.triggerId,
-          outcome: args.outcome,
-          attachTicketId: args.attachTicketId,
-          note: args.note,
-        }),
-    ),
-
-    defineTool(
-      'famlr_reply',
-      'Send an outbound reply through DurableOutbox (resolving channel from ticket if omitted).',
-      ReplyArgsSchema,
-      async (args) => {
-        const ticketId = args.ticketId ?? defaultTicketId
-        let channel = args.channel
-        if (!channel) {
-          if (!ticketId) {
-            throw new Error('famlr_reply requires channel or ticketId')
-          }
-          const ticket = await client.rpc<Ticket>({
-            method: 'query',
-            target: 'ticket',
-            id: ticketId,
-          })
-          channel = ticket.channels[0]
-          if (!channel) {
-            throw new Error(`Ticket ${ticketId} has no bound channel; pass channel explicitly`)
-          }
-        }
-        return client.rpc({
-          method: 'reply',
-          request: {
-            ticketId,
-            channel,
-            purpose: args.purpose,
-            text: args.text,
-            idempotencyKey: args.idempotencyKey,
-          },
-        })
-      },
-    ),
-
-    defineTool(
-      'famlr_ack',
-      'Acknowledge a trigger on a ticket and send an ack message to its channel.',
-      AckArgsSchema,
-      async (args) =>
-        client.rpc({
-          method: 'ack',
-          ticketId: requireTicketId(args.ticketId, defaultTicketId, 'famlr_ack'),
-          triggerId: args.triggerId,
-          text: args.text,
-        }),
-    ),
-
-    defineTool(
-      'famlr_report',
-      'Report worker assignment progress or terminal/attention state for a ticket.',
-      ReportArgsSchema,
-      async (args) =>
-        client.rpc({
-          method: 'report',
-          ticketId: requireTicketId(args.ticketId, defaultTicketId, 'famlr_report'),
-          report: {
-            state: args.state,
-            summary: args.summary,
-            question: args.question,
-            at: args.at ?? new Date().toISOString(),
-          },
-        }),
-    ),
-
-    defineTool(
-      'famlr_subscription',
-      'Manage thread/ticket subscriptions (unsubscribe, followForContext, markUnrelated, handback).',
-      SubscriptionArgsSchema,
-      async (args) =>
-        client.rpc({
-          method: 'subscription',
-          action: args.action,
-          ticketId: args.ticketId ?? defaultTicketId,
-          threadKey: args.threadKey,
-          thread: args.thread,
-          triggerId: args.triggerId,
-          reason: args.reason,
-        }),
-    ),
-
-    defineTool(
-      'famlr_query',
-      'Query tickets, triggers, decisions, threads, sources, or policy from the daemon store.',
-      QueryArgsSchema,
-      async (args) =>
-        client.rpc({
-          method: 'query',
-          target: args.target,
-          id: args.id,
-          limit: args.limit,
-          offset: args.offset,
-          ended: args.ended,
-          source: args.source,
-          threadKey: args.threadKey,
-        }),
-    ),
-
-    defineTool(
-      'famlr_configure',
-      'Configure daemon policy or source registrations.',
-      ConfigureArgsSchema,
-      async (args) =>
-        client.rpc({
-          method: 'configure',
-          target: args.target,
-          policy: args.policy,
-          source: args.source,
-          id: args.id,
-          actor: args.actor ?? defaultActor,
-          reason: args.reason,
-        }),
-    ),
-  ] as McpToolDefinition[]
+    ...createTicketActionTools(client, defaultTicketId),
+    ...createManagementTools(client, defaultTicketId, defaultActor),
+  ]
 }

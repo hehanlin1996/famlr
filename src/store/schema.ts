@@ -102,7 +102,7 @@ CREATE INDEX IF NOT EXISTS idx_outbox_fifo ON outbox (ticket_id, channel_key, st
 /**
  * Applies SQLite pragmas and ensures all store tables and indexes exist.
  */
-export function initializeSchema(db: DatabaseSync): void {
-  db.exec(STORE_PRAGMAS)
-  db.exec(STORE_SCHEMA)
+export function initializeSchema(database: DatabaseSync): void {
+  database.exec(STORE_PRAGMAS)
+  database.exec(STORE_SCHEMA)
 }

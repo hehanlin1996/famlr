@@ -1,9 +1,4 @@
-import { spawn } from 'node:child_process'
-import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
-import { PassThrough } from 'node:stream'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { Buffer } from 'node:buffer'
 import type {
   AgentPaneState,
   EnsureAgentPaneSpec,
@@ -11,6 +6,12 @@ import type {
   PaneMetadata,
   TerminalHost,
 } from '../../src/agent/terminal-host.ts'
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { PassThrough } from 'node:stream'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { BusClient } from '../../src/bus/client.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
 import { McpServer } from '../../src/mcp/server.ts'
@@ -23,12 +24,12 @@ interface RecordedPrompt {
 }
 
 class FakeTerminalHost implements TerminalHost {
+  private paneSeq = 0
   sessionEnsured = false
   panes = new Map<string, PaneInfo>()
   specs = new Map<string, EnsureAgentPaneSpec>()
   submittedPrompts: RecordedPrompt[] = []
   closedPanes: string[] = []
-  private paneSeq = 0
 
   async ensureSession(): Promise<void> {
     this.sessionEnsured = true
@@ -81,7 +82,7 @@ class FakeTerminalHost implements TerminalHost {
 
   async closePane(paneId: string): Promise<void> {
     this.closedPanes.push(paneId)
-    for (const [name, pane] of this.panes.entries()) {
+    for (const [name, pane] of this.panes) {
       if (pane.paneId === paneId) {
         this.panes.delete(name)
       }
@@ -93,23 +94,24 @@ class FakeTerminalHost implements TerminalHost {
   }
 }
 
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
+async function waitFor(isReady: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (await predicate()) return
-    await new Promise((r) => setTimeout(r, 15))
+    if (await isReady())
+      return
+    await new Promise(r => setTimeout(r, 15))
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`)
 }
 
-function createMcpClientHarness(socketPath: string, opts?: { role?: 'main' | 'executor'; ticketId?: string }) {
+function createMcpClientHarness(socketPath: string, options?: { role?: 'main' | 'executor', ticketId?: string }) {
   const input = new PassThrough()
   const output = new PassThrough()
   const client = new BusClient(socketPath)
   const tools = createMcpTools({
     client,
-    role: opts?.role,
-    ticketId: opts?.ticketId,
+    role: options?.role,
+    ticketId: options?.ticketId,
   })
   const server = new McpServer({ tools, input, output })
   server.start()
@@ -128,23 +130,23 @@ function createMcpClientHarness(socketPath: string, opts?: { role?: 'main' | 'ex
   })
 
   let nextId = 1
-  const call = async (method: string, params?: unknown): Promise<Record<string, unknown>> => {
+  const call = async (method: string, parameters?: unknown): Promise<Record<string, unknown>> => {
     const id = nextId++
-    input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`)
-    await waitFor(() => responses.some((r) => r.id === id))
-    return responses.find((r) => r.id === id)!
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params: parameters })}\n`)
+    await waitFor(() => responses.some(r => r.id === id))
+    return responses.find(r => r.id === id)!
   }
 
-  const notify = (method: string, params?: unknown): void => {
-    input.write(`${JSON.stringify({ jsonrpc: '2.0', method, params })}\n`)
+  const notify = (method: string, parameters?: unknown): void => {
+    input.write(`${JSON.stringify({ jsonrpc: '2.0', method, params: parameters })}\n`)
   }
 
-  const callTool = async (name: string, args: Record<string, unknown>): Promise<unknown> => {
-    const res = await call('tools/call', { name, arguments: args })
-    if (res.error) {
-      throw new Error(`JSON-RPC error: ${JSON.stringify(res.error)}`)
+  const callTool = async (name: string, arguments_: Record<string, unknown>): Promise<unknown> => {
+    const response = await call('tools/call', { name, arguments: arguments_ })
+    if (response.error !== undefined) {
+      throw new Error(`JSON-RPC error: ${JSON.stringify(response.error)}`)
     }
-    const result = res.result as { content: Array<{ type: string; text: string }>; isError?: boolean }
+    const result = response.result as { content: Array<{ type: string, text: string }>, isError?: boolean }
     if (result.isError) {
       throw new Error(`Tool error: ${result.content[0]?.text ?? 'unknown'}`)
     }
@@ -163,11 +165,11 @@ function createMcpClientHarness(socketPath: string, opts?: { role?: 'main' | 'ex
 }
 
 describe('famlr-mcp stdio server & FamlrDaemon', () => {
-  let tmpDir: string
+  let temporaryDirectory: string
   let daemon: FamlrDaemon | undefined
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-mcp-daemon-'))
+    temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-mcp-daemon-'))
   })
 
   afterEach(async () => {
@@ -175,13 +177,13 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
       await daemon.stop()
       daemon = undefined
     }
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    fs.rmSync(temporaryDirectory, { recursive: true, force: true })
   })
 
   it('exposes exactly the 7 famlr_* tools over stdio JSON-RPC 2.0', async () => {
     const host = new FakeTerminalHost()
     daemon = new FamlrDaemon({
-      famlrHome: tmpDir,
+      famlrHome: temporaryDirectory,
       host,
       evalWindowMs: 10,
       passIntervalMs: 5000,
@@ -189,14 +191,14 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     await daemon.start()
 
     const mcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
-    const initRes = await mcp.call('initialize', { protocolVersion: '2024-11-05' })
-    expect((initRes.result as { serverInfo: { name: string } }).serverInfo.name).toBe('famlr-mcp')
+    const initResponse = await mcp.call('initialize', { protocolVersion: '2024-11-05' })
+    expect((initResponse.result as { serverInfo: { name: string } }).serverInfo.name).toBe('famlr-mcp')
     mcp.notify('notifications/initialized')
 
-    const listRes = await mcp.call('tools/list')
-    const toolNames = ((listRes.result as { tools: Array<{ name: string }> }).tools ?? [])
-      .map((t) => t.name)
-      .sort()
+    const listResponse = await mcp.call('tools/list')
+    const toolNames = ((listResponse.result as { tools: Array<{ name: string }> }).tools ?? [])
+      .map(t => t.name)
+      .toSorted((a, b) => a.localeCompare(b))
     expect(toolNames).toEqual([
       'famlr_ack',
       'famlr_configure',
@@ -212,7 +214,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
   it('runs trigger -> famlr_route(accept) -> famlr_report(progress/ready) -> famlr_reply(result) end-to-end', async () => {
     const host = new FakeTerminalHost()
     daemon = new FamlrDaemon({
-      famlrHome: tmpDir,
+      famlrHome: temporaryDirectory,
       host,
       evalWindowMs: 10,
       passIntervalMs: 5000,
@@ -243,7 +245,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     expect(sub.status).toBe('stored')
 
     // Wait for afterCommit + evalWindowMs to deliver candidate to Main without waiting 5s
-    await waitFor(() => host.submittedPrompts.some((p) => p.agentName === 'famlr-main'))
+    await waitFor(() => host.submittedPrompts.some(p => p.agentName === 'famlr-main'))
     const mainMcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
 
     const decision = (await mainMcp.callTool('famlr_route', {
@@ -258,11 +260,11 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     const ticketId = decision.ticketId
 
     // Wait for Executor pane to be launched and prompted
-    await waitFor(() => host.submittedPrompts.some((p) => p.agentName === `worker-${ticketId}`))
+    await waitFor(() => host.submittedPrompts.some(p => p.agentName === `worker-${ticketId}`))
 
     // Mark famlr-main idle so any wake would immediately submitPrompt
     host.panes.get('famlr-main')!.state = 'idle'
-    const mainPromptsBeforeProgress = host.submittedPrompts.filter((p) => p.agentName === 'famlr-main').length
+    const mainPromptsBeforeProgress = host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length
 
     const execMcp = createMcpClientHarness(daemon.socketPath, { role: 'executor', ticketId })
     await execMcp.callTool('famlr_report', {
@@ -271,8 +273,8 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     })
 
     // Give microtasks/effects a moment to run and confirm Main was NOT woken
-    await new Promise((r) => setTimeout(r, 80))
-    expect(host.submittedPrompts.filter((p) => p.agentName === 'famlr-main').length).toBe(
+    await new Promise(r => setTimeout(r, 80))
+    expect(host.submittedPrompts.filter(p => p.agentName === 'famlr-main')).toHaveLength(
       mainPromptsBeforeProgress,
     )
 
@@ -283,9 +285,9 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     })
 
     await waitFor(
-      () => host.submittedPrompts.filter((p) => p.agentName === 'famlr-main').length > mainPromptsBeforeProgress,
+      () => host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length > mainPromptsBeforeProgress,
     )
-    const latestMainPrompt = host.submittedPrompts.filter((p) => p.agentName === 'famlr-main').at(-1)!
+    const latestMainPrompt = host.submittedPrompts.findLast(p => p.agentName === 'famlr-main')!
     expect(latestMainPrompt.text).toContain('Done X')
 
     // Main sends final result via famlr_reply (without explicit channel -> resolved from ticket)
@@ -296,7 +298,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     })
 
     const outboxItems = await client.claimOutbox('lark', 10)
-    expect(outboxItems.some((item) => item.kind === 'result' && item.message.text === 'Here is X')).toBe(
+    expect(outboxItems.some(item => item.kind === 'result' && item.message.text === 'Here is X')).toBe(
       true,
     )
 
@@ -307,7 +309,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
   it('famlr_configure updates policy revision and triggers SourceSupervisor.sync()', async () => {
     const host = new FakeTerminalHost()
     daemon = new FamlrDaemon({
-      famlrHome: tmpDir,
+      famlrHome: temporaryDirectory,
       host,
       evalWindowMs: 10,
       passIntervalMs: 5000,
@@ -326,7 +328,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     })
     expect(daemon.store.policyVersions.revision()).toBe(initialRevision + 1)
 
-    const markerFile = path.join(tmpDir, 'source-ran.txt')
+    const markerFile = path.join(temporaryDirectory, 'source-ran.txt')
     await mcp.callTool('famlr_configure', {
       target: 'source',
       source: {
@@ -347,14 +349,14 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
   })
 
   it('performs crash recovery sweep on startup and enforces famlr.lock', async () => {
-    const dbPath = path.join(tmpDir, 'state.db')
-    const preStore = openSqliteStore(dbPath)
+    const databasePath = path.join(temporaryDirectory, 'state.db')
+    const preStore = openSqliteStore(databasePath)
     const preOutbox = new DurableOutbox(preStore)
     const preEffects = new EffectsQueue(preStore)
 
     // Seed stale 'running' effect and stale 'sending' outbox row
     const effectId = preEffects.enqueue('main.notice', 'stale-notice', { text: 'Recovered notice' })
-    preStore.db.prepare("UPDATE effects SET state = 'running' WHERE id = ?").run(effectId)
+    preStore.db.prepare('UPDATE effects SET state = \'running\' WHERE id = ?').run(effectId)
 
     preOutbox.send({
       idempotencyKey: 'stale-outbox-1',
@@ -363,15 +365,15 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
       text: 'Stale sending msg',
       at: new Date().toISOString(),
     })
-    preStore.db.prepare("UPDATE outbox SET status = 'sending' WHERE id = 'stale-outbox-1'").run()
+    preStore.db.prepare('UPDATE outbox SET status = \'sending\' WHERE id = \'stale-outbox-1\'').run()
     preStore.close()
 
     // Write a stale lock with a dead PID
-    fs.writeFileSync(path.join(tmpDir, 'famlr.lock'), '99999999\n', 'utf8')
+    fs.writeFileSync(path.join(temporaryDirectory, 'famlr.lock'), '99999999\n', 'utf8')
 
     const host = new FakeTerminalHost()
     daemon = new FamlrDaemon({
-      famlrHome: tmpDir,
+      famlrHome: temporaryDirectory,
       host,
       evalWindowMs: 10,
       passIntervalMs: 5000,
@@ -381,22 +383,22 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     // Stale 'sending' outbox row was reset to 'pending' and can be claimed
     const client = new BusClient(daemon.socketPath)
     const claimed = await client.claimOutbox('lark', 10)
-    expect(claimed.map((r) => r.id)).toContain('stale-outbox-1')
+    expect(claimed.map(r => r.id)).toContain('stale-outbox-1')
 
     // Stale 'running' effect was reset to 'waiting' and executed
     await waitFor(() =>
-      host.submittedPrompts.some((p) => p.agentName === 'famlr-main' && p.text.includes('Recovered notice')),
+      host.submittedPrompts.some(p => p.agentName === 'famlr-main' && p.text.includes('Recovered notice')),
     )
 
     // Second daemon in same famlrHome must fail to acquire lock
-    const second = new FamlrDaemon({ famlrHome: tmpDir, host })
+    const second = new FamlrDaemon({ famlrHome: temporaryDirectory, host })
     await expect(second.start()).rejects.toThrow(/already running|lock/i)
   })
 
   it('spawns src/mcp/bin.ts as a real stdio child process with strict JSON-RPC stdout', async () => {
     const host = new FakeTerminalHost()
     daemon = new FamlrDaemon({
-      famlrHome: tmpDir,
+      famlrHome: temporaryDirectory,
       host,
       evalWindowMs: 10,
       passIntervalMs: 5000,
@@ -415,54 +417,55 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     })
 
     const lines: string[] = []
-    let buf = ''
+    let buffer = ''
     child.stdout.on('data', (chunk: Buffer) => {
-      buf += chunk.toString('utf8')
-      const parts = buf.split('\n')
-      buf = parts.pop() ?? ''
+      buffer += chunk.toString('utf8')
+      const parts = buffer.split('\n')
+      buffer = parts.pop() ?? ''
       for (const p of parts) {
-        if (p.trim()) lines.push(p)
+        if (p.trim())
+          lines.push(p)
       }
     })
 
     child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' })}\n`)
-    await waitFor(() => lines.length >= 1)
-    const parsed = JSON.parse(lines[0]) as { jsonrpc: string; id: number; result: { tools: Array<{ name: string }> } }
+    await waitFor(() => lines.length > 0)
+    const parsed = JSON.parse(lines[0]) as { jsonrpc: string, id: number, result: { tools: Array<{ name: string }> } }
     expect(parsed.jsonrpc).toBe('2.0')
     expect(parsed.id).toBe(1)
     expect(parsed.result.tools).toHaveLength(7)
 
     child.stdin.end()
-    await new Promise<void>((resolve) => child.once('exit', () => resolve()))
+    await new Promise<void>(resolve => child.once('exit', () => resolve()))
   })
 
-  it('FamlrDaemon.stop() awaits in-flight EffectsQueue handlers before closing SQLite', async () => {
+  it('famlrDaemon.stop() awaits in-flight EffectsQueue handlers before closing SQLite', async () => {
     const host = new FakeTerminalHost()
     daemon = new FamlrDaemon({
-      famlrHome: tmpDir,
+      famlrHome: temporaryDirectory,
       host,
       evalWindowMs: 10,
       passIntervalMs: 5000,
     })
     await daemon.start()
 
-    let handlerFinished = false
-    let dbWriteSucceeded = false
+    let isHandlerFinished = false
+    let isDatabaseWriteSucceeded = false
     const effects = new EffectsQueue(daemon.store)
     effects.handle('slow.test', async () => {
-      await new Promise((r) => setTimeout(r, 80))
+      await new Promise(r => setTimeout(r, 80))
       // Verify store is still open when handler finishes
       daemon!.store.sources.list()
-      dbWriteSucceeded = true
-      handlerFinished = true
+      isDatabaseWriteSucceeded = true
+      isHandlerFinished = true
     })
     effects.enqueue('slow.test', 'k1', {})
     // Start the effect on the daemon's own effects queue via a notice or direct waitForInflight test
     const origTick = effects.tick()
     await origTick
     await effects.waitForInflight()
-    expect(handlerFinished).toBe(true)
-    expect(dbWriteSucceeded).toBe(true)
+    expect(isHandlerFinished).toBe(true)
+    expect(isDatabaseWriteSucceeded).toBe(true)
 
     await daemon.stop()
   })

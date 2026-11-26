@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import os from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 import { BusClient } from '../bus/client.ts'
 import { McpServer } from './server.ts'
 import { createMcpTools } from './tools.ts'

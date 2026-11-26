@@ -1,37 +1,46 @@
 import { z } from 'zod'
 import { PolicyConfigSchema, SourceRecordSchema } from '../store/index.ts'
 
-export const ActorRefSchema = z.object({
+const UnknownRecordSchema = z.record(z.string(), z.unknown())
+const MatchedRulesSchema = z.array(z.string()).optional()
+
+export const ActorReferenceSchema = z.object({
   source: z.string().min(1),
   id: z.string().min(1),
   name: z.string().optional(),
 })
 
-export const ThreadRefSchema = z.object({
+export const ThreadReferenceSchema = z.object({
   source: z.string().min(1),
   id: z.string().min(1),
 })
 
-export const ChannelRefSchema = z.object({
+export const ChannelReferenceSchema = z.object({
   source: z.string().min(1),
-  thread: ThreadRefSchema,
+  thread: ThreadReferenceSchema,
   replyTo: z.string().optional(),
-  meta: z.record(z.string(), z.unknown()).optional(),
+  meta: UnknownRecordSchema.optional(),
 })
+
+export {
+  ActorReferenceSchema as ActorRefSchema,
+  ChannelReferenceSchema as ChannelRefSchema,
+  ThreadReferenceSchema as ThreadRefSchema,
+}
 
 export const TriggerInputSchema = z.object({
   id: z.string().min(1).optional(),
   source: z.string().min(1),
   externalId: z.string().optional(),
-  threads: z.array(ThreadRefSchema),
-  actor: ActorRefSchema,
+  threads: z.array(ThreadReferenceSchema),
+  actor: ActorReferenceSchema,
   isOwner: z.boolean().optional(),
   strength: z.enum(['explicit', 'inferred']).default('explicit'),
   at: z.string().optional(),
   text: z.string(),
-  channel: ChannelRefSchema.optional(),
+  channel: ChannelReferenceSchema.optional(),
   mode: z.enum(['off', 'observe', 'auto']).optional(),
-  meta: z.record(z.string(), z.unknown()).default({}),
+  meta: UnknownRecordSchema.default({}),
 })
 
 export type TriggerInput = z.input<typeof TriggerInputSchema>
@@ -83,12 +92,14 @@ export const ReasonSchema = z.object({
   message: z.string().optional(),
 })
 
+const ReasonsSchema = z.array(ReasonSchema).optional()
+
 export const DecisionOutcomeSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('direct_reply'),
     text: z.string(),
-    matchedRules: z.array(z.string()).optional(),
-    reasons: z.array(ReasonSchema).optional(),
+    matchedRules: MatchedRulesSchema,
+    reasons: ReasonsSchema,
   }),
   z.object({
     kind: z.literal('accept'),
@@ -96,19 +107,19 @@ export const DecisionOutcomeSchema = z.discriminatedUnion('kind', [
     scope: z.string(),
     slug: z.string().optional(),
     acknowledgement: z.string().optional(),
-    matchedRules: z.array(z.string()).optional(),
-    reasons: z.array(ReasonSchema).optional(),
+    matchedRules: MatchedRulesSchema,
+    reasons: ReasonsSchema,
   }),
   z.object({
     kind: z.enum(['stop', 'ignore', 'unavailable']),
-    matchedRules: z.array(z.string()).optional(),
-    reasons: z.array(ReasonSchema).optional(),
+    matchedRules: MatchedRulesSchema,
+    reasons: ReasonsSchema,
   }),
 ])
 
 export const ReplyRequestSchema = z.object({
   ticketId: z.string().optional(),
-  channel: ChannelRefSchema,
+  channel: ChannelReferenceSchema,
   purpose: z.enum(['direct_reply', 'ack', 'attention', 'result', 'proactive']),
   text: z.string(),
   idempotencyKey: z.string().optional(),
@@ -149,7 +160,7 @@ export const RpcRequestSchema = z.discriminatedUnion('method', [
     action: z.enum(['unsubscribe', 'followForContext', 'markUnrelated', 'handback']),
     ticketId: z.string().optional(),
     threadKey: z.string().optional(),
-    thread: ThreadRefSchema.optional(),
+    thread: ThreadReferenceSchema.optional(),
     triggerId: z.string().optional(),
     reason: z.string().optional(),
   }),
@@ -192,7 +203,7 @@ export const RpcRequestSchema = z.discriminatedUnion('method', [
   }),
   z.object({
     method: z.literal('hookEvent'),
-    event: z.record(z.string(), z.unknown()),
+    event: UnknownRecordSchema,
   }),
   z.object({
     method: z.literal('daemonStatus'),

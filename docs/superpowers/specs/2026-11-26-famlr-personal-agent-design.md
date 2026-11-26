@@ -11,11 +11,13 @@
 ## 1. 背景、定位与设计目标
 
 ### 1.1 项目意图（Why）
-`famlr`（取意 *Familiar*，随身伙伴）是一款面向个人开发者的 **单用户自托管（BYOC）Always-on Personal Agent 系统**，常驻运行于个人服务器或主力开发机。
+
+`famlr`（取意 _Familiar_，随身伙伴）是一款面向个人开发者的 **单用户自托管（BYOC）Always-on Personal Agent 系统**，常驻运行于个人服务器或主力开发机。
 
 现有 Coding Agent（如 Claude Code、Codex）擅长在单次交互中读写文件、运行命令、加载 Skill，但一旦离开终端窗口或跨越多天等待外部事件，协调负担仍全部落在人身上。`famlr` **不重复造底层 Coding Agent Loop 的轮子**，而是直接把成熟的交互式 Coding Agent 放进持久化终端工作区（`Herdr`）中运行，并在其外层构建一套 **确定性事件驱动微内核（`Engine`）**：让个人助理能够通过飞书随时对话、在后台并行推进工程与调研任务、自己编写监控探针持续跟进外部变化，并把长期记忆沉淀为透明可控的本地 Git 化 Personal Wiki。
 
 ### 1.2 v0.1 核心目标（Goals）
+
 1. **持续对话委托与本地 Personal Wiki**：通过飞书私聊或本地 CLI 延续同一段对话上下文；短问答与偏好记录秒级响应，长期知识与个人画像沉淀到 Git 版本化的 Markdown 知识库。
 2. **主动服务与自编程事件源闭环**：内核不写死业务监控逻辑；Agent 能根据自然语言委托自行编写监控探针脚本（如 GitHub 仓库发版监控、RSS/技术日报抓取）并注册进系统，按排期零模型开销检测，命中条件后再唤醒 Agent 分析推送。
 3. **后台工程委派与并行不阻塞**：多步调研、代码修改、PR 提交、飞书文档/日历/多维表格批处理作为独立 `Ticket` 派发给隔离工作区中的 `Executor` 执行；期间前台 `Main` 随时可继续对话、追加要求或叫停工单。
@@ -23,6 +25,7 @@
 5. **故障与重启可恢复**：系统运行状态、事件去重、订阅关系与待发送消息全部由 SQLite 事务化持有；编排守护进程重启不杀死 `Herdr` 中的活跃会话，未发出的回执与中断的任务按规则恢复。
 
 ### 1.3 初版非目标（Non-Goals）
+
 - **不做多租户 SaaS**：不做多用户账号体系、多人团队权限同步矩阵或计费隔离。
 - **初版不写 Web 前端 Panel**：v0.1 以“飞书交互卡片 + `Herdr` TUI + `famlr` CLI”承载全部交互与监督能力，零前端构建包袱（本地 Socket/HTTP API 天然支持后续随时外挂 Web Panel）。
 - **不自研底层大模型推理 Loop 与内置 QuickJS 沙箱**：底层推理、文件编辑、Bash 执行与 `SKILL.md` 渐进式披露直接复用本机 `Claude Code` 与 `Codex`；程序化工具编排（PTC）直接通过原生 TS/Python 脚本与 `workflows/` 目录落地。
@@ -30,7 +33,9 @@
 - **初版不内置业务类监控源**：仅随仓内置 `local`、`feishu`、`cron` 三个基础 `Source` 实现；GitHub、日报等业务监控源交由 Agent 运行后自行编写注册。
 
 ### 1.4 反目标 / 架构红线（Anti-Goals）
+
 以下情况即使“代码能跑”也视为设计失败：
+
 - **靠爬终端屏幕文本（Screen Scraping）提取 Agent 回复或工单结论**：交互式 TUI 的全屏刷新、折叠与转义符极易污染结果；所有对外回复与工单状态流转**必须**走结构化 `CallbackBridge`（`famlr-mcp` / CLI），终端画面读取仅用于存活排障和人工预览。
 - **`Main Agent` 被耗时工作卡死**：严禁在 `Main` 会话中执行长耗时编译、大范围代码重构或多源深抓，导致用户发新消息半天无响应。
 - **多个后台 Worker 直接对用户刷屏**：普通进展（`progress`）必须静默落库；除工单接手追问时的极短幂等确认（`ack`）外，所有结果交付与阻塞提问统一由 `Main` 收口表达。
@@ -43,12 +48,12 @@
 
 在设计阶段我们对比了三种顶层方案，最终选定 **方案 A**：
 
-| 维度 | **方案 A：确定性 `Engine` 微内核 + 全外部总线 + `Herdr` 双角色执行面（已选定）** | 方案 B：以 `Main Agent` 为中枢的极简管道架构（类 OpenClaw） | 方案 C：全自研 TypeScript Shared Harness + 内置 QuickJS |
-| :--- | :--- | :--- | :--- |
-| **控制权归属** | 纯代码状态机（`Engine` + SQLite）管事件去重、工单生命周期、线程订阅与可靠投递；Agent 只做研判与执行 | 薄消息队列直接唤醒 `Main`，任务拆分、路由与状态全靠模型调工具自管 | 自研模型调用 Loop、上下文压缩、工具沙箱与状态机 |
-| **底层执行器** | 桥接交互式 `Claude Code` / `Codex` 跑在 `Herdr` Pane 中，随时可真人 `attach` | 子进程或后台脚本调用，难以做跨会话恢复与现场接管 | 需自行维护所有模型适配、权限工具、压缩策略，研发量巨大 |
-| **扩展性** | 全外部事件/投递 API，Agent 可用任意语言自写新 `Source` 交由 `SourceSupervisor` 托管 | 易加脚本但缺少统一游标、幂等去重与健康熔断语义 | 强类型内聚但扩展新工具/连接器往往需要改宿主源码 |
-| **取舍结论** | **兼顾高可靠状态流转、成熟 Coding CLI 战力与极强自演进弹性** | 起步最快，但并发工单与长期订阅增多后极易漏单、串台 | 重复造 Coding CLI 轮子，偏离 Personal Agent 核心差异化价值 |
+| 维度           | **方案 A：确定性 `Engine` 微内核 + 全外部总线 + `Herdr` 双角色执行面（已选定）**                    | 方案 B：以 `Main Agent` 为中枢的极简管道架构（类 OpenClaw）       | 方案 C：全自研 TypeScript Shared Harness + 内置 QuickJS    |
+| :------------- | :-------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------- | :--------------------------------------------------------- |
+| **控制权归属** | 纯代码状态机（`Engine` + SQLite）管事件去重、工单生命周期、线程订阅与可靠投递；Agent 只做研判与执行 | 薄消息队列直接唤醒 `Main`，任务拆分、路由与状态全靠模型调工具自管 | 自研模型调用 Loop、上下文压缩、工具沙箱与状态机            |
+| **底层执行器** | 桥接交互式 `Claude Code` / `Codex` 跑在 `Herdr` Pane 中，随时可真人 `attach`                        | 子进程或后台脚本调用，难以做跨会话恢复与现场接管                  | 需自行维护所有模型适配、权限工具、压缩策略，研发量巨大     |
+| **扩展性**     | 全外部事件/投递 API，Agent 可用任意语言自写新 `Source` 交由 `SourceSupervisor` 托管                 | 易加脚本但缺少统一游标、幂等去重与健康熔断语义                    | 强类型内聚但扩展新工具/连接器往往需要改宿主源码            |
+| **取舍结论**   | **兼顾高可靠状态流转、成熟 Coding CLI 战力与极强自演进弹性**                                        | 起步最快，但并发工单与长期订阅增多后极易漏单、串台                | 重复造 Coding CLI 轮子，偏离 Personal Agent 核心差异化价值 |
 
 ---
 
@@ -97,7 +102,8 @@ flowchart TB
 ```
 
 ### 3.2 运行时数据目录结构（默认 `~/.famlr`，可通过 `FAMLR_HOME` 覆盖）
-*[Builder's Call]*：将运行态 SQLite 数据库与用户可读知识库在同一根目录下物理分仓，严格遵守“配置归数据库、知识归文件”单一真值原则：
+
+_[Builder's Call]_：将运行态 SQLite 数据库与用户可读知识库在同一根目录下物理分仓，严格遵守“配置归数据库、知识归文件”单一真值原则：
 
 ```text
 ~/.famlr/
@@ -121,7 +127,8 @@ flowchart TB
 ```
 
 ### 3.3 源码工程结构
-*[Builder's Call]*：采用单包 TypeScript 工程（Node 24 原生 ESM + 内置 `node:sqlite` 同步事务引擎 + `zod` Schema 校验 + `vitest` 测试），零 C++ 原生编译依赖，不拆多包 Monorepo，内部严格执行单向依赖（`src/core` 零外部 I/O，支持纯内存毫秒级单测）：
+
+_[Builder's Call]_：采用单包 TypeScript 工程（Node 24 原生 ESM + 内置 `node:sqlite` 同步事务引擎 + `zod` Schema 校验 + `vitest` 测试），零 C++ 原生编译依赖，不拆多包 Monorepo，内部严格执行单向依赖（`src/core` 零外部 I/O，支持纯内存毫秒级单测）：
 
 ```text
 famlr/
@@ -154,6 +161,7 @@ famlr/
 ### 4.1 控制面领域模型与状态机（`src/core/` & `src/store/`）
 
 `src/core/` 是整个系统的纯领域内核，严格遵守以下四条架构铁律：
+
 1. **绝对零外部 I/O**：不依赖 SQLite、`herdr`、飞书、文件系统或网络；状态读写、时钟 `now()` 与外部副作用均通过构造函数注入的 `Ports` 接口交互，配合 `MemoryRepositories` 支持毫秒级内存单测。
 2. **同步单事务边界（`repo.atomic`）**：`Engine` 是唯一写入口，每个公开方法均包裹在 `this.repo.atomic(() => ...)` 中，领域状态更新与待执行副作用入队在同一事务内原子完成。
 3. **“祈使命令（Commands）”与“过去式事实（Facts）”分离**：请求改变状态的方法使用祈使句（如 `receive`、`decide`、`attach`、`stopTicket`、`retryTicket`），违背领域不变量时抛 `DomainError(code)`；外部适配器汇报已发生结果的方法使用过去式（如 `candidateDelivered`、`assignmentStarted`、`inputsDelivered`、`inputsRead`、`turnEnded`、`deliveryFailed`、`assignmentInterrupted`）。
@@ -170,6 +178,7 @@ flowchart LR
 ```
 
 #### `src/core/` 模块拆分清单
+
 ```text
 src/core/
 ├── ids.ts            # 确定性内容寻址 ID 生成器 key(...parts)
@@ -207,7 +216,7 @@ src/core/
    - **`Decision`**：记录评估决议（`kind: 'direct_reply' | 'accept' | 'would_accept' | 'stop' | 'ignore' | 'unavailable'`）、匹配的主动规则 ID（`matchedRules`）、理由码（`Reason[]`）与派生 `ticketId`。相比 `dsh-superagent` 新增 `'direct_reply'` 路径，允许 `Main` 秒回日常问答并原子结清本轮 `Eval`。
    - **彻底消除双真值源**：主动服务规则、免打扰时段（`quietHours`）、通知偏好、`Main/Executor` 默认 Driver/模型与并发上限等结构化策略**全部存放在 SQLite `Policy` 中**（不在磁盘放 `PROACTIVE_PREFERENCES.md`），每次渲染 Prompt 时从最新快照动态注入。
    - **多版本快照（`Versions`）**：对 `Policy` 或 `Source` 定义的每次修改均生成递增 `revision` 快照，支持 `famlr policy rollback <rev>` 一键回退。
-   - **按源/按规则 `auto | observe` 干跑拦截（*[Builder's Call]*）**：主人明确要求创建的源默认 `auto`；当触发来自 `observe` 模式的源或规则时，内核同时在 `Evals` 与 `Replies` 层拦截 `accept` 建单（记为 `would_accept`）和主动 `proactive` 回复（记为 `would_reply`），不真正拉起 `Executor` 或发飞书消息。全局 `paused: boolean` 开启时，正常收事件入库但暂停一切新派工、输入投递与外发。
+   - **按源/按规则 `auto | observe` 干跑拦截（_[Builder's Call]_）**：主人明确要求创建的源默认 `auto`；当触发来自 `observe` 模式的源或规则时，内核同时在 `Evals` 与 `Replies` 层拦截 `accept` 建单（记为 `would_accept`）和主动 `proactive` 回复（记为 `would_reply`），不真正拉起 `Executor` 或发飞书消息。全局 `paused: boolean` 开启时，正常收事件入库但暂停一切新派工、输入投递与外发。
 
 5. **聚合 ④：`Ticket`、`Subscription`、`Assignment` 与 `TicketInput`**
    - **`Ticket` 聚合结构**：持有 `id`、`slug`、`title`、`scope`、`origin`、`channels`、`follows`（绑定的外部生命周期线程，如 PR，未全部关闭前 `ready` 报告使工单停在 `person/review`）、`inputs: TicketInput[]`、`undelivered: string[]`、`assignments: Assignment[]`、`attention`、`delivery` 与 `ended`。
@@ -227,39 +236,46 @@ src/core/
 ### 4.2 感知与触达层：本地总线协议与三个内置 `Source`（`src/bus/` & `src/sources/`）
 
 所有连接器均作为受 `SourceSupervisor` 管理的外部进程，通过 `FAMLR_SOCKET` 与内核通信：
+
 - `POST /v1/triggers`：幂等提交 `Trigger`。
 - `GET / PUT /v1/sources/:id/cursor`：读写自身持久化游标与健康状态。
 - `POST /v1/outbox/claim` & `POST /v1/outbox/:id/settle`：按渠道认领待发消息/交互卡片并回填结果（`sent` / `retry` / `gone`）。
 
 随仓内置的 3 个基础 `Source` 实现：
+
 1. **`local`（本地 CLI 通道）**：支撑 `famlr send "<text>" [--wait]` 与自动化端到端测试，零外部网络凭证即可完整跑通主从路由与工单闭环。
 2. **`feishu`（飞书长连接与卡片通道）**：
    - **实时入站**：启动 `lark-cli event consume im.message.receive_v1 --as bot` 与 `lark-cli event consume card.action.trigger --as bot`（传入持续打开的 stdin 防意外 EOF，等待 stderr `[event] ready` 标记，停机使用优雅 `SIGTERM` 严禁 `kill -9`）。校验发送者/点击者是否为 `ownerOpenId`。
-   - **断线重启补拉（*[Builder's Call]*）**：启动或重连后，在具备历史读取权限时对最近活跃会话与活跃订阅线程做一次基于游标的轻量增量补拉（24 小时窗口内，靠 `Trigger` 幂等键自动去重）；若飞书应用未开通可选的历史读取 scope，仅在 `sources` 健康状态记录提示，不影响实时长连接收发。
+   - **断线重启补拉（_[Builder's Call]_）**：启动或重连后，在具备历史读取权限时对最近活跃会话与活跃订阅线程做一次基于游标的轻量增量补拉（24 小时窗口内，靠 `Trigger` 幂等键自动去重）；若飞书应用未开通可选的历史读取 scope，仅在 `sources` 健康状态记录提示，不影响实时长连接收发。
    - **出站投递**：消费 `feishu` 渠道 `Outbox`，调用 `lark-cli im +messages-reply --message-id <target> --markdown <text> --reply-in-thread --idempotency-key <id>` 发送话题回复，或发送/原地更新（`messages.patch`）飞书交互卡片（遵循 `lark-im` 卡片构建规范）。
 3. **`cron`（排期、延时与心跳通道）**：
    - 管理一次性触发点（`at`，用于约定提醒或 `defer` 延后重现）、标准 Cron 任务（默认内置每晚 `02:00` 静默记忆归档任务）与周期 `Heartbeat`。
-   - **停机错峰补偿（*[Builder's Call]*）**：持久化记录每项排期的 `lastTriggeredAt`；若开发机休眠或守护进程停机跨越了触发点，重启后对仍在 `catchUpWindowMs` 有效期内的任务合并补发**最多一次**（如错过的 `at` 提醒和当日记忆归档自动补跑一次，过期的早报不连发多份）。
+   - **停机错峰补偿（_[Builder's Call]_）**：持久化记录每项排期的 `lastTriggeredAt`；若开发机休眠或守护进程停机跨越了触发点，重启后对仍在 `catchUpWindowMs` 有效期内的任务合并补发**最多一次**（如错过的 `at` 提醒和当日记忆归档自动补跑一次，过期的早报不连发多份）。
 
 ---
 
 ### 4.3 智能执行面：`TerminalHost` × `AgentDriver` × `CallbackBridge`（`src/agent/` & `src/mcp/`）
 
 #### 1) `TerminalHost`（v0.1 默认实现：`HerdrHost`）
+
 - 独占命名会话 `herdr --session famlr`，不干扰用户日常手工终端；支持 `famlr attach [main|<ticket-id>]` 一键切入现场。
 - **Pane 分配与回收**：
   - `main` 常驻独立 Pane（Agent 名 `famlr-main`，`cwd = ~/.famlr/wiki`）。
-  - 活跃 `Ticket` 受并发槽位控制（*[Builder's Call]*：默认 `maxWorkers = 3`，外加 `1` 个专供主人追问唤醒的优先槽位），每个运行中工单分配独立 Pane（Agent 名 `worker-<shortId>`，`cwd = ~/.famlr/work/<ticket-id>-<slug>`，支持配置可选的 `git worktree` 准备脚本），并通过 `herdr pane report-metadata` 实时刷新工单标题与阶段标签。
+  - 活跃 `Ticket` 受并发槽位控制（_[Builder's Call]_：默认 `maxWorkers = 3`，外加 `1` 个专供主人追问唤醒的优先槽位），每个运行中工单分配独立 Pane（Agent 名 `worker-<shortId>`，`cwd = ~/.famlr/work/<ticket-id>-<slug>`，支持配置可选的 `git worktree` 准备脚本），并通过 `herdr pane report-metadata` 实时刷新工单标题与阶段标签。
   - 进入 `waiting_for_trigger` 或 `ended` 的空闲工单自动释放 Pane 回收内存，SQLite 保留其 `agentSessionId`；后续收到新事件时拉起新 Pane 并以 `--resume` 无损续接原对话。
 - **非阻塞安全输入与状态双保险**：通过 `herdr --session famlr agent prompt <name> "<envelope>"` 投递结构化事件卡片；若目标 Agent 正处于 `working`，输入留在 SQLite 待发队列中，待当前 Turn 结束后合并送达；若检测到 `blocked`（如意外卡在交互确认），立即通过 `Outbox` 告警并附 `famlr attach` 指引。
 
 #### 2) `AgentDriver`（首批支持 `ClaudeDriver` 与 `CodexDriver`）
+
 支持在 `Policy` 中配置全局默认及按角色/按工单选用 `claude` 或 `codex`：
+
 - **`ClaudeDriver`**：启动 `claude --session-id <uuid> --mcp-config <mcp.json> --append-system-prompt-file <prompt.md> --settings <hooks.json> --dangerously-skip-permissions`（恢复时改用 `--resume <uuid>`）；在 `hooks.json` 中注册 `Stop` 与 `Notification` Hook 回调 `famlr internal hook-event`，毫秒级通知守护进程回合结束以推进下一批排队输入。
 - **`CodexDriver`**：启动 `codex`（恢复时 `codex resume <session-id>`），注入 `mcp_servers.famlr`、全自主执行策略与 `notify` Turn 结束回调脚本，确保与 `ClaudeDriver` 具备对等的非阻塞闭环。
 
 #### 3) `CallbackBridge`（极窄内核 MCP 服务 `famlr-mcp`）
+
 仅暴露 **7 个 `famlr_*` 控制面原语**（通过 Pane 环境变量 `FAMLR_SOCKET`、`FAMLR_ROLE`、`FAMLR_TICKET_ID` 自动绑定身份），绝不把业务 API 塞进 MCP：
+
 1. `famlr_route`：批量决策待评候选 `Trigger`（`accept` 建单 / `attach` 挂单 / `stop` 停单 / `ignore` 忽略）。
 2. `famlr_reply`：向 `Outbox` 提交文本回复或飞书交互卡片（`purpose: 'direct_reply' | 'attention' | 'result' | 'proactive'`）。
 3. `famlr_ack`：`Executor` 接手实质追问前发送一句简短具体确认（按 `triggerId` 幂等去重）。
@@ -283,6 +299,7 @@ src/core/
 ## 5. CLI 管理面与 v0.1 端到端验收场景
 
 ### 5.1 `famlr` CLI 命令集
+
 - `famlr init`：初始化 `~/.famlr`、SQLite 库与 Git 化 `wiki/`，探测本机 `herdr`、`claude`、`codex`、`lark-cli` 并生成初始配置。
 - `famlr daemon start | stop | restart | status`：守护进程生命周期管理与全局健康概览。
 - `famlr send "<message>" [--wait]`：通过 `local` 连接器直接对话调试。
@@ -292,6 +309,7 @@ src/core/
 - `famlr attach [main | <ticket-id>]`：一键进入对应 Agent 的 `Herdr` 终端现场。
 
 ### 5.2 v0.1 四个端到端验收场景
+
 1. **秒级对话、飞书联动与记忆沉淀**：通过 `famlr send` 及飞书私聊交代个人偏好与查询飞书日程/云文档，`Main` 秒级调用 `lark-cli` 回答并将偏好写入 `wiki/`。
 2. **后台工程委派与并行追问**：交代代码分析/修改任务，`Main` 建 `Ticket` 拉起独立 `Herdr` Pane 中的 `Executor`；执行期间主会话可继续聊其他话题，在原工单消息话题下追问直达 `Executor`，完成后由 `Main` 汇总交付。
 3. **Agent 自编写监控 `Source` 闭环**：用自然语言让 `famlr` 编写一个 GitHub Release 监控或定时简报探针，`Executor` 在 `~/.famlr/sources/` 写出脚本、试跑验证并通过 `famlr_configure` 注册上线，触发后自动流转推送结果。
@@ -302,6 +320,7 @@ src/core/
 ## 6. 工程默认决策清单（Builder's Calls Summary）
 
 以下细节在架构边界内采用了工程默认取值（审阅时如需调整任一项可直接指出）：
+
 1. **单包 TypeScript 工程**：使用 Node 24 ESM + 内置 `node:sqlite` + `zod` + `vitest`，零 C++ 原生编译依赖，不拆多包 Monorepo。
 2. **本人唯一控制权（`isOwner`）**：初版仅 `ownerOpenId`（及本地 `local` CLI）拥有发起明确指令、线程直投唤醒 `Executor` 和点击交互卡片的权限。
 3. **消除 `PROACTIVE_PREFERENCES.md` 双真值**：打扰偏好、静默时段与主动规则统一存入 SQLite `Policy`，避免与磁盘文件产生同步冲突；`observe | auto` 支持按单个 `Source` / 单条规则独立设置（主人主动要求新建的源默认 `auto`）。

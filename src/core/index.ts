@@ -8,29 +8,29 @@ export {
   type EngineOptions,
 } from './engine.ts'
 export { DomainError, type DomainErrorCode } from './errors.ts'
-export { Evals, type DecisionOutcome } from './evals.ts'
+export { type DecisionOutcome, Evals } from './evals.ts'
 export { isoTime, key, threadKey } from './ids.ts'
 export { Intake } from './intake.ts'
 export { MemoryRepositories } from './memory-repo.ts'
 export {
-  followupOwners,
-  latestAssignment,
-  liveTicket,
-  runningAssignment,
-  waitsForPerson,
   type AcceptMode,
-  type ActorRef,
+  type ActorReference,
   type Assignment,
   type AssignmentState,
-  type ChannelRef,
+  type ChannelReference,
   type Decision,
   type DecisionKind,
   type Evaluation,
   type Follow,
+  followupOwners,
+  isLiveTicket,
+  isWaitingForPerson,
+  latestAssignment,
   type ReportState,
+  runningAssignment,
   type Strength,
   type Thread,
-  type ThreadRef,
+  type ThreadReference,
   type Ticket,
   type TicketAttention,
   type TicketDelivery,
@@ -40,23 +40,23 @@ export {
   type TriggerDisposition,
   type WorkerReport,
 } from './model.ts'
-export type { EngineConfig, PartDeps } from './part.ts'
+export type { EngineConfig, EnqueueForEvalOptions, PartDependencies, UpdateDispositionOptions } from './part.ts'
 export type {
   AssessorPort,
   Candidate,
-  DecisionRepository,
+  DecisionRepo,
   DomainEvent,
-  DomainEventSink,
   DomainEvents,
+  DomainEventSink,
   ExecutorPort,
   GateResult,
   OutboundMessage,
   OutboxPort,
   PolicyView,
   Repositories,
-  ThreadRepository,
-  TicketRepository,
-  TriggerRepository,
+  ThreadRepo,
+  TicketRepo,
+  TriggerRepo,
 } from './ports.ts'
 export type { Reason, ReasonCode } from './reasons.ts'
 export { Replies, type ReplyPurpose, type ReplyRequest, type ReplyResult } from './replies.ts'

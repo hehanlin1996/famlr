@@ -1,3 +1,5 @@
+import type { AssessorPort, ExecutorPort } from '../../src/core/index.ts'
+import type { SourceRecord } from '../../src/store/index.ts'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -5,22 +7,22 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BusClient } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
-import { Engine, type AssessorPort, type ExecutorPort } from '../../src/core/index.ts'
+import { Engine } from '../../src/core/index.ts'
 import {
   buildPolicyView,
   DurableOutbox,
   openSqliteStore,
   PolicyConfigSchema,
-  type SourceRecord,
+
 } from '../../src/store/index.ts'
 import { SourceSupervisor } from '../../src/supervisor/supervisor.ts'
 
-function makeTestEnv() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-bus-test-'))
-  const dbPath = path.join(dir, 'famlr.db')
+function makeTestEnvironment() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-bus-test-'))
+  const databasePath = path.join(directory, 'famlr.db')
   const socketPath = path.join(os.tmpdir(), `famlr-test-${randomUUID().slice(0, 8)}.sock`)
 
-  const store = openSqliteStore(dbPath)
+  const store = openSqliteStore(databasePath)
   const outbox = new DurableOutbox(store)
   const policy = PolicyConfigSchema.parse({ ownerOpenId: 'owner-1' })
   store.policyVersions.save(policy, 'test')
@@ -38,16 +40,16 @@ function makeTestEnv() {
 
   const getPolicyView = () => {
     const currentPolicy = store.policyVersions.current()?.value ?? policy
-    const sources = new Map<string, SourceRecord>(store.sources.list().map((s) => [s.id, s]))
+    const sources = new Map<string, SourceRecord>(store.sources.list().map(s => [s.id, s]))
     return buildPolicyView(currentPolicy, sources)
   }
 
   const engine = new Engine({
     repo: store,
     policy: {
-      sourceMode: (s) => getPolicyView().sourceMode(s),
-      isOwner: (a) => getPolicyView().isOwner(a),
-      gate: (t) => getPolicyView().gate(t),
+      sourceMode: s => getPolicyView().sourceMode(s),
+      isOwner: a => getPolicyView().isOwner(a),
+      gate: t => getPolicyView().gate(t),
       isPaused: () => getPolicyView().isPaused(),
       maxConcurrentExecutors: () => getPolicyView().maxConcurrentExecutors(),
     },
@@ -56,30 +58,31 @@ function makeTestEnv() {
     outbox,
   })
 
-  return { dir, socketPath, store, outbox, engine, getPolicyView }
+  return { directory, socketPath, store, outbox, engine, getPolicyView }
 }
 
-async function waitFor(predicate: () => boolean, timeoutMs = 5000, intervalMs = 30): Promise<void> {
+async function waitFor(isReady: () => boolean, timeoutMs = 5000, intervalMs = 30): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (predicate()) return
-    await new Promise((r) => setTimeout(r, intervalMs))
+    if (isReady())
+      return
+    await new Promise(r => setTimeout(r, intervalMs))
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`)
 }
 
-describe('BusServer, BusClient & SourceSupervisor', () => {
+describe('busServer, BusClient & SourceSupervisor', () => {
   const cleanups: Array<() => Promise<void> | void> = []
 
   afterEach(async () => {
     while (cleanups.length > 0) {
-      const fn = cleanups.pop()!
-      await fn()
+      const function_ = cleanups.pop()!
+      await function_()
     }
   })
 
   it('submits triggers, updates cursor, claims and settles outbox, and handles RPCs via BusClient', async () => {
-    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
     const server = new BusServer({
       store,
       outbox,
@@ -103,14 +106,14 @@ describe('BusServer, BusClient & SourceSupervisor', () => {
     cleanups.push(async () => {
       await server.close()
       store.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(directory, { recursive: true, force: true })
       fs.rmSync(socketPath, { force: true })
     })
 
     const client = new BusClient(socketPath)
 
     // 1. Submit trigger via POST /v1/triggers
-    const res = await client.submitTriggers([
+    const response = await client.submitTriggers([
       {
         id: 'trig-1',
         source: 'test',
@@ -124,7 +127,7 @@ describe('BusServer, BusClient & SourceSupervisor', () => {
         meta: {},
       },
     ])
-    expect(res.results).toEqual([{ id: 'trig-1', status: 'stored' }])
+    expect(response.results).toEqual([{ id: 'trig-1', status: 'stored' }])
 
     // Duplicate check
     const dup = await client.submitTriggers([
@@ -167,7 +170,7 @@ describe('BusServer, BusClient & SourceSupervisor', () => {
     expect(outbox.status('msg-1')?.status).toBe('sent')
 
     // 4. RPC query & daemonStatus
-    const queried = await client.rpc<{ items: unknown[]; total: number }>({
+    const queried = await client.rpc<{ items: unknown[], total: number }>({
       method: 'query',
       target: 'triggers',
       source: 'test',
@@ -178,8 +181,8 @@ describe('BusServer, BusClient & SourceSupervisor', () => {
     expect(status.status).toBe('ok')
   })
 
-  it('SourceSupervisor launches an interval probe script that reads cursor, emits trigger, and updates cursor & health', async () => {
-    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+  it('sourceSupervisor launches an interval probe script that reads cursor, emits trigger, and updates cursor & health', async () => {
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
     const server = new BusServer({
       store,
       outbox,
@@ -189,7 +192,7 @@ describe('BusServer, BusClient & SourceSupervisor', () => {
     })
     await server.listen(socketPath)
 
-    const probePath = path.join(dir, 'probe-ok.mjs')
+    const probePath = path.join(directory, 'probe-ok.mjs')
     fs.writeFileSync(
       probePath,
       `
@@ -249,7 +252,7 @@ await req('PUT', '/v1/sources/' + encodeURIComponent(sourceId) + '/cursor', { cu
 
     const supervisor = new SourceSupervisor({
       store,
-      famlrHome: dir,
+      famlrHome: directory,
       socketPath,
     })
 
@@ -257,27 +260,27 @@ await req('PUT', '/v1/sources/' + encodeURIComponent(sourceId) + '/cursor', { cu
       await supervisor.stop()
       await server.close()
       store.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(directory, { recursive: true, force: true })
       fs.rmSync(socketPath, { force: true })
     })
 
     supervisor.start()
 
     await waitFor(() => {
-      const src = store.sources.get('probe-src')
-      return src?.health?.status === 'ok' && store.query.triggers({ source: 'probe-src' }).total >= 1
+      const source = store.sources.get('probe-src')
+      return source?.health?.status === 'ok' && store.query.triggers({ source: 'probe-src' }).total >= 1
     })
 
-    const src = store.sources.get('probe-src')!
-    expect(src.health?.ok).toBe(true)
-    expect(src.health?.status).toBe('ok')
-    expect(src.health?.consecutiveFailures).toBe(0)
-    expect(src.cursor).toEqual({ seq: 1 })
+    const source = store.sources.get('probe-src')!
+    expect(source.health?.ok).toBe(true)
+    expect(source.health?.status).toBe('ok')
+    expect(source.health?.consecutiveFailures).toBe(0)
+    expect(source.cursor).toEqual({ seq: 1 })
     expect(store.triggers.get('probe-trig-1')?.text).toBe('probe tick 1')
   })
 
-  it('SIGTERM-kills misbehaving interval script past timeoutMs, increments consecutiveFailures, schedules backoff, and leaves BusServer healthy', async () => {
-    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+  it('sIGTERM-kills misbehaving interval script past timeoutMs, increments consecutiveFailures, schedules backoff, and leaves BusServer healthy', async () => {
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
     const server = new BusServer({
       store,
       outbox,
@@ -287,7 +290,7 @@ await req('PUT', '/v1/sources/' + encodeURIComponent(sourceId) + '/cursor', { cu
     })
     await server.listen(socketPath)
 
-    const badProbePath = path.join(dir, 'probe-hang.mjs')
+    const badProbePath = path.join(directory, 'probe-hang.mjs')
     fs.writeFileSync(
       badProbePath,
       `
@@ -312,7 +315,7 @@ setInterval(() => {}, 10000);
 
     const supervisor = new SourceSupervisor({
       store,
-      famlrHome: dir,
+      famlrHome: directory,
       socketPath,
       baseBackoffMs: 250,
     })
@@ -321,26 +324,26 @@ setInterval(() => {}, 10000);
       await supervisor.stop()
       await server.close()
       store.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(directory, { recursive: true, force: true })
       fs.rmSync(socketPath, { force: true })
     })
 
     supervisor.start()
 
     await waitFor(() => {
-      const src = store.sources.get('bad-src')
-      return (src?.health?.consecutiveFailures ?? 0) >= 1
+      const source = store.sources.get('bad-src')
+      return (source?.health?.consecutiveFailures ?? 0) >= 1
     }, 5000)
 
-    const src = store.sources.get('bad-src')!
-    expect(src.health?.ok).toBe(false)
-    expect(src.health?.status).toBe('failing')
-    expect(src.health?.consecutiveFailures).toBeGreaterThanOrEqual(1)
-    expect(src.health?.nextRunAt).toBeTruthy()
-    expect(src.health?.error).toMatch(/timed out/i)
+    const source = store.sources.get('bad-src')!
+    expect(source.health?.ok).toBe(false)
+    expect(source.health?.status).toBe('failing')
+    expect(source.health?.consecutiveFailures).toBeGreaterThanOrEqual(1)
+    expect(source.health?.nextRunAt).toBeTruthy()
+    expect(source.health?.error).toMatch(/timed out/i)
 
     // Log file captured noisy stdout/stderr
-    const logPath = path.join(dir, 'logs', 'sources', 'bad-src.log')
+    const logPath = path.join(directory, 'logs', 'sources', 'bad-src.log')
     expect(fs.existsSync(logPath)).toBe(true)
     const logContent = fs.readFileSync(logPath, 'utf8')
     expect(logContent).toContain('noisy stdout line 0')
@@ -353,8 +356,8 @@ setInterval(() => {}, 10000);
   })
 
   it('handles invalid cwd spawn errors without crashing and records failure health', async () => {
-    const { dir, socketPath, store } = makeTestEnv()
-    const missingCwd = path.join(dir, 'does-not-exist')
+    const { directory, socketPath, store } = makeTestEnvironment()
+    const missingCwd = path.join(directory, 'does-not-exist')
 
     store.sources.save({
       id: 'bad-cwd-src',
@@ -370,7 +373,7 @@ setInterval(() => {}, 10000);
 
     const supervisor = new SourceSupervisor({
       store,
-      famlrHome: dir,
+      famlrHome: directory,
       socketPath,
       baseBackoffMs: 5000,
     })
@@ -378,25 +381,25 @@ setInterval(() => {}, 10000);
     cleanups.push(async () => {
       await supervisor.stop()
       store.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(directory, { recursive: true, force: true })
     })
 
     supervisor.start()
 
     await waitFor(() => {
-      const src = store.sources.get('bad-cwd-src')
-      return (src?.health?.consecutiveFailures ?? 0) >= 1
+      const source = store.sources.get('bad-cwd-src')
+      return (source?.health?.consecutiveFailures ?? 0) >= 1
     })
 
-    const src = store.sources.get('bad-cwd-src')!
-    expect(src.health?.ok).toBe(false)
-    expect(src.health?.status).toBe('failing')
-    expect(src.health?.consecutiveFailures).toBe(1)
-    expect(src.health?.error).toMatch(/spawn error|ENOENT/i)
+    const source = store.sources.get('bad-cwd-src')!
+    expect(source.health?.ok).toBe(false)
+    expect(source.health?.status).toBe('failing')
+    expect(source.health?.consecutiveFailures).toBe(1)
+    expect(source.health?.error).toMatch(/spawn error|ENOENT/i)
   })
 
   it('derives deterministic Trigger.id from externalId and ignores untrusted isOwner for non-local sources', async () => {
-    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
     const server = new BusServer({
       store,
       outbox,
@@ -419,7 +422,7 @@ setInterval(() => {}, 10000);
     cleanups.push(async () => {
       await server.close()
       store.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(directory, { recursive: true, force: true })
     })
 
     const client = new BusClient(socketPath)

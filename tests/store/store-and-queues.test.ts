@@ -1,25 +1,26 @@
+import type { Decision, OutboundMessage, Thread, Ticket, Trigger } from '../../src/core/index.ts'
+import type { PolicyConfig, SourceRecord, SqliteStore } from '../../src/store/index.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { DomainError, key, threadKey } from '../../src/core/index.ts'
-import type { Decision, OutboundMessage, Thread, Ticket, Trigger } from '../../src/core/index.ts'
 import {
   buildPolicyView,
   DurableOutbox,
   EffectsQueue,
   Later,
   openSqliteStore,
+
   PolicyConfigSchema,
+
   SourceRecordSchema,
-  type PolicyConfig,
-  type SourceRecord,
-  type SqliteStore,
+
 } from '../../src/store/index.ts'
 
-function makeTempDb(): { dir: string; dbPath: string } {
-  const dir = mkdtempSync(join(tmpdir(), 'famlr-store-test-'))
-  return { dir, dbPath: join(dir, 'state.db') }
+function makeTemporaryDatabase(): { directory: string, dbPath: string } {
+  const directory = mkdtempSync(path.join(tmpdir(), 'famlr-store-test-'))
+  return { directory, dbPath: path.join(directory, 'state.db') }
 }
 
 function makeTrigger(id: string, overrides: Partial<Trigger> = {}): Trigger {
@@ -54,29 +55,29 @@ function makeTicket(id: string, slug: string): Ticket {
   }
 }
 
-describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
-  let tempDir: string
-  let dbPath: string
+describe('sQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
+  let temporaryDirectory: string
+  let databasePath: string
   let store: SqliteStore
 
   beforeEach(() => {
-    const tmp = makeTempDb()
-    tempDir = tmp.dir
-    dbPath = tmp.dbPath
-    store = openSqliteStore(dbPath)
+    const temporary = makeTemporaryDatabase()
+    temporaryDirectory = temporary.directory
+    databasePath = temporary.dbPath
+    store = openSqliteStore(databasePath)
   })
 
   afterEach(() => {
     store.close()
-    rmSync(tempDir, { recursive: true, force: true })
+    rmSync(temporaryDirectory, { recursive: true, force: true })
   })
 
   it('persists domain entities, sources, and paginated queries across close & reopen', () => {
     const tr = makeTrigger(key('feishu', 'm1'))
-    const threadRef = { source: 'feishu', id: 'chat:1' }
+    const threadReference = { source: 'feishu', id: 'chat:1' }
     const th: Thread = {
-      key: threadKey(threadRef),
-      ref: threadRef,
+      key: threadKey(threadReference),
+      ref: threadReference,
       createdAt: '2026-11-26T10:00:00.000Z',
       subscriptions: ['tkt_1'],
       pending: [],
@@ -93,7 +94,7 @@ describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
       ticketId: 'tkt_1',
       at: '2026-11-26T10:00:01.000Z',
     }
-    const src: SourceRecord = SourceRecordSchema.parse({
+    const source: SourceRecord = SourceRecordSchema.parse({
       id: 'feishu',
       title: 'Feishu Bot',
       kind: 'feishu',
@@ -109,13 +110,13 @@ describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
       store.threads.save(th)
       store.tickets.save(tkt)
       store.decisions.save(dec)
-      store.sources.save(src)
+      store.sources.save(source)
       store.sources.updateCursor('feishu', { seq: 42 })
       store.sources.updateHealth('feishu', { ok: true, lastCheckAt: '2026-11-26T10:00:02.000Z' })
     })
 
     store.close()
-    store = openSqliteStore(dbPath)
+    store = openSqliteStore(databasePath)
 
     expect(store.triggers.get(tr.id)).toEqual(tr)
     expect(store.triggers.getDisposition(tr.id)?.acked).toBe(true)
@@ -123,9 +124,9 @@ describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
     expect(store.tickets.get('tkt_1')).toEqual(tkt)
     expect(store.decisions.get('dec_1')).toEqual(dec)
 
-    const loadedSrc = store.sources.get('feishu')
-    expect(loadedSrc?.cursor).toEqual({ seq: 42 })
-    expect(loadedSrc?.health?.ok).toBe(true)
+    const loadedSource = store.sources.get('feishu')
+    expect(loadedSource?.cursor).toEqual({ seq: 42 })
+    expect(loadedSource?.health?.ok).toBe(true)
 
     const page = store.query.tickets({ limit: 10, offset: 0 })
     expect(page.total).toBe(1)
@@ -140,12 +141,16 @@ describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
     // 1. Nested SAVEPOINT rollback preserves outer writes
     store.atomic(() => {
       store.tickets.save(makeTicket('tkt_outer', 'outer'))
-      store.afterCommit(() => committed.push('outer'))
+      store.afterCommit(() => {
+        committed.push('outer')
+      })
 
       expect(() =>
         store.atomic(() => {
           store.tickets.save(makeTicket('tkt_inner', 'inner'))
-          store.afterCommit(() => committed.push('inner'))
+          store.afterCommit(() => {
+            committed.push('inner')
+          })
           throw new DomainError('invalidReport', 'inner failure')
         }),
       ).toThrow(DomainError)
@@ -169,7 +174,9 @@ describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
           text: 'working on it',
           at: '2026-11-26T10:00:00.000Z',
         })
-        store.afterCommit(() => committed.push('should-not-run'))
+        store.afterCommit(() => {
+          committed.push('should-not-run')
+        })
         throw new Error('boom')
       }),
     ).toThrow('boom')
@@ -230,12 +237,12 @@ describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
     expect(view.gate(makeTrigger('tr_1'))).toEqual({ allow: true, mode: 'auto' })
   })
 
-  it('DurableOutbox preserves strict per-(ticketId, channelKey) FIFO order, deduplicates ids, and unblocks after 3 consecutive failures', () => {
+  it('durableOutbox preserves strict per-(ticketId, channelKey) FIFO order, deduplicates ids, and unblocks after 3 consecutive failures', () => {
     let nowMs = 1_000_000
     const outbox = new DurableOutbox(store, { now: () => nowMs })
     const chat1 = { source: 'feishu', thread: { source: 'feishu', id: 'chat:1' } }
 
-    const ackMsg: OutboundMessage = {
+    const ackMessage: OutboundMessage = {
       idempotencyKey: 't1_ack',
       ticketId: 't1',
       channel: chat1,
@@ -243,7 +250,7 @@ describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
       text: 'ack',
       at: '2026-11-26T10:00:00.000Z',
     }
-    const resultMsg: OutboundMessage = {
+    const resultMessage: OutboundMessage = {
       idempotencyKey: 't1_result',
       ticketId: 't1',
       channel: chat1,
@@ -251,7 +258,7 @@ describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
       text: 'done',
       at: '2026-11-26T10:00:01.000Z',
     }
-    const otherTicketMsg: OutboundMessage = {
+    const otherTicketMessage: OutboundMessage = {
       idempotencyKey: 't2_ack',
       ticketId: 't2',
       channel: chat1,
@@ -260,22 +267,22 @@ describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
       at: '2026-11-26T10:00:02.000Z',
     }
 
-    outbox.send(ackMsg)
-    outbox.send(ackMsg) // duplicate idempotencyKey ignored
-    outbox.send(resultMsg)
-    outbox.send(otherTicketMsg)
+    outbox.send(ackMessage)
+    outbox.send(ackMessage) // duplicate idempotencyKey ignored
+    outbox.send(resultMessage)
+    outbox.send(otherTicketMessage)
 
     // First claim: t1_ack and t2_ack are claimed; t1_result is blocked behind t1_ack
     const batch1 = outbox.claim('feishu', 10)
-    expect(batch1.map((r) => r.id)).toEqual(['t1_ack', 't2_ack'])
+    expect(batch1.map(r => r.id)).toEqual(['t1_ack', 't2_ack'])
 
     // Settle t1_ack as sent -> t1_result becomes claimable
     outbox.settle('t1_ack', { status: 'sent' })
     const batch2 = outbox.claim('feishu', 10)
-    expect(batch2.map((r) => r.id)).toEqual(['t1_result'])
+    expect(batch2.map(r => r.id)).toEqual(['t1_result'])
 
     // Simulate 3 consecutive failures on t1_result -> marks failed and unblocks subsequent messages
-    const followMsg: OutboundMessage = {
+    const followMessage: OutboundMessage = {
       idempotencyKey: 't1_follow',
       ticketId: 't1',
       channel: chat1,
@@ -283,24 +290,24 @@ describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
       text: 'follow up',
       at: '2026-11-26T10:00:03.000Z',
     }
-    outbox.send(followMsg)
+    outbox.send(followMessage)
     expect(outbox.claim('feishu', 10)).toEqual([])
 
     outbox.settle('t1_result', { status: 'retry', error: 'err1' })
     expect(outbox.claim('feishu', 10)).toEqual([]) // backoff 5s
-    nowMs += 5_000
-    expect(outbox.claim('feishu', 10).map((r) => r.id)).toEqual(['t1_result'])
+    nowMs += 5000
+    expect(outbox.claim('feishu', 10).map(r => r.id)).toEqual(['t1_result'])
     outbox.settle('t1_result', { status: 'retry', error: 'err2' })
     expect(outbox.claim('feishu', 10)).toEqual([]) // backoff 10s
     nowMs += 10_000
-    expect(outbox.claim('feishu', 10).map((r) => r.id)).toEqual(['t1_result'])
+    expect(outbox.claim('feishu', 10).map(r => r.id)).toEqual(['t1_result'])
     outbox.settle('t1_result', { status: 'retry', error: 'err3' })
 
     expect(outbox.status('t1_result')?.status).toBe('failed')
-    expect(outbox.claim('feishu', 10).map((r) => r.id)).toEqual(['t1_follow'])
+    expect(outbox.claim('feishu', 10).map(r => r.id)).toEqual(['t1_follow'])
   })
 
-  it('EffectsQueue coalesces waiting (kind, key), retries with backoff, and honors Later without incrementing failure count', async () => {
+  it('effectsQueue coalesces waiting (kind, key), retries with backoff, and honors Later without incrementing failure count', async () => {
     let nowMs = 1_000_000
     const effects = new EffectsQueue(store, { now: () => nowMs })
 
@@ -308,15 +315,15 @@ describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
     effects.enqueue('sync', 'doc:2', { rev: 1 })
     effects.enqueue('sync', 'doc:1', { rev: 2 }) // coalesces into first slot
 
-    const seen: Array<{ key: string; rev: number; attempts: number }> = []
+    const seen: Array<{ key: string, rev: number, attempts: number }> = []
     let mode: 'later' | 'fail' | 'ok' = 'later'
 
     effects.handle(
       'sync',
-      async (payload, ctx) => {
+      async (payload, context) => {
         const p = payload as { rev: number }
-        seen.push({ key: ctx.key, rev: p.rev, attempts: ctx.attempts })
-        if (ctx.key === 'doc:1') {
+        seen.push({ key: context.key, rev: p.rev, attempts: context.attempts })
+        if (context.key === 'doc:1') {
           if (mode === 'later') {
             return new Later(50)
           }

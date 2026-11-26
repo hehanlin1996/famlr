@@ -1,18 +1,19 @@
-import { DatabaseSync } from 'node:sqlite'
-import { z } from 'zod'
 import type {
   Decision,
-  DecisionRepository,
+  DecisionRepo,
   Repositories,
   Thread,
-  ThreadRepository,
+  ThreadRepo,
   Ticket,
-  TicketRepository,
+  TicketRepo,
   Trigger,
   TriggerDisposition,
-  TriggerRepository,
+  TriggerRepo,
 } from '../core/index.ts'
-import { PolicyConfigSchema, SourceRecordSchema, type PolicyConfig, type SourceHealth, type SourceRecord } from './policy.ts'
+import type { PolicyConfig, SourceHealth, SourceRecord } from './policy.ts'
+import { DatabaseSync } from 'node:sqlite'
+import { z } from 'zod'
+import { PolicyConfigSchema, SourceRecordSchema } from './policy.ts'
 import { initializeSchema } from './schema.ts'
 import { Versions } from './versions.ts'
 
@@ -21,45 +22,64 @@ export interface PageResult<T> {
   total: number
 }
 
-export interface SourceRepository {
-  get(id: string): SourceRecord | undefined
-  save(source: SourceRecord): void
-  list(): SourceRecord[]
-  delete(id: string): boolean
-  updateCursor(id: string, cursor: unknown): void
-  updateHealth(id: string, health: SourceHealth): void
+export interface SourceRepo {
+  get: (id: string) => SourceRecord | undefined
+  save: (source: SourceRecord) => void
+  list: () => SourceRecord[]
+  delete: (id: string) => boolean
+  updateCursor: (id: string, cursor: unknown) => void
+  updateHealth: (id: string, health: SourceHealth) => void
 }
 
 export interface StoreQueries {
-  tickets(opts?: { limit?: number; offset?: number; ended?: boolean }): PageResult<Ticket>
-  triggers(opts?: { limit?: number; offset?: number; source?: string }): PageResult<Trigger>
-  decisions(opts?: { limit?: number; offset?: number; threadKey?: string }): PageResult<Decision>
-  threads(opts?: { limit?: number; offset?: number }): PageResult<Thread>
+  tickets: (options?: { limit?: number, offset?: number, ended?: boolean }) => PageResult<Ticket>
+  triggers: (options?: { limit?: number, offset?: number, source?: string }) => PageResult<Trigger>
+  decisions: (options?: { limit?: number, offset?: number, threadKey?: string }) => PageResult<Decision>
+  threads: (options?: { limit?: number, offset?: number }) => PageResult<Thread>
 }
 
 /**
- * SQLite-backed implementation of Repositories, SourceRepository, Versions, and paginated queries.
+ * SQLite-backed implementation of Repositories, SourceRepo, Versions, and paginated queries.
  */
 export class SqliteStore implements Repositories {
-  readonly db: DatabaseSync
-  readonly triggers: TriggerRepository
-  readonly threads: ThreadRepository
-  readonly tickets: TicketRepository
-  readonly decisions: DecisionRepository
-  readonly sources: SourceRepository
-  readonly policyVersions: Versions<PolicyConfig>
-  readonly sourceVersions: Versions<SourceRecord[]>
-  readonly query: StoreQueries
-
   private txDepth = 0
   private savepointSeq = 0
   private afterCommitHooks: Array<() => void> = []
 
-  constructor(dbPath: string) {
-    this.db = new DatabaseSync(dbPath)
+  readonly db: DatabaseSync
+  readonly triggers: TriggerRepo
+  readonly threads: ThreadRepo
+  readonly tickets: TicketRepo
+  readonly decisions: DecisionRepo
+  readonly sources: SourceRepo
+  readonly policyVersions: Versions<PolicyConfig>
+  readonly sourceVersions: Versions<SourceRecord[]>
+  readonly query: StoreQueries
+
+  constructor(databasePath: string) {
+    this.db = new DatabaseSync(databasePath)
     initializeSchema(this.db)
 
-    this.triggers = {
+    this.triggers = this.buildTriggersRepo()
+    this.threads = this.buildThreadsRepo()
+    this.tickets = this.buildTicketsRepo()
+    this.decisions = this.buildDecisionsRepo()
+    this.sources = this.buildSourcesRepo()
+
+    this.policyVersions = new Versions<PolicyConfig>(this.db, 'policy', {
+      atomic: function_ => this.atomic(function_),
+      schema: PolicyConfigSchema,
+    })
+    this.sourceVersions = new Versions<SourceRecord[]>(this.db, 'sources', {
+      atomic: function_ => this.atomic(function_),
+      schema: z.array(SourceRecordSchema),
+    })
+
+    this.query = this.buildQueries()
+  }
+
+  private buildTriggersRepo(): TriggerRepo {
+    return {
       get: (id) => {
         const row = this.db
           .prepare('SELECT payload FROM triggers WHERE id = ?')
@@ -83,7 +103,9 @@ export class SqliteStore implements Repositories {
         const row = this.db
           .prepare('SELECT disposition FROM triggers WHERE id = ?')
           .get(triggerId) as { disposition: string | null } | undefined
-        return row?.disposition ? (JSON.parse(row.disposition) as TriggerDisposition) : undefined
+        return row?.disposition !== undefined && row.disposition !== null && row.disposition !== ''
+          ? (JSON.parse(row.disposition) as TriggerDisposition)
+          : undefined
       },
       saveDisposition: (triggerId, disposition) => {
         const result = this.db
@@ -94,8 +116,10 @@ export class SqliteStore implements Repositories {
         }
       },
     }
+  }
 
-    this.threads = {
+  private buildThreadsRepo(): ThreadRepo {
+    return {
       get: (key) => {
         const row = this.db
           .prepare('SELECT payload FROM threads WHERE key = ?')
@@ -119,11 +143,13 @@ export class SqliteStore implements Repositories {
         const rows = this.db
           .prepare('SELECT payload FROM threads ORDER BY created_at ASC')
           .all() as unknown as Array<{ payload: string }>
-        return rows.map((r) => JSON.parse(r.payload) as Thread)
+        return rows.map(r => JSON.parse(r.payload) as Thread)
       },
     }
+  }
 
-    this.tickets = {
+  private buildTicketsRepo(): TicketRepo {
+    return {
       get: (id) => {
         const row = this.db
           .prepare('SELECT payload FROM tickets WHERE id = ?')
@@ -155,11 +181,13 @@ export class SqliteStore implements Repositories {
         const rows = this.db
           .prepare('SELECT payload FROM tickets ORDER BY created_at ASC')
           .all() as unknown as Array<{ payload: string }>
-        return rows.map((r) => JSON.parse(r.payload) as Ticket)
+        return rows.map(r => JSON.parse(r.payload) as Ticket)
       },
     }
+  }
 
-    this.decisions = {
+  private buildDecisionsRepo(): DecisionRepo {
+    return {
       get: (id) => {
         const row = this.db
           .prepare('SELECT payload FROM decisions WHERE id = ?')
@@ -188,8 +216,10 @@ export class SqliteStore implements Repositories {
           )
       },
     }
+  }
 
-    this.sources = {
+  private buildSourcesRepo(): SourceRepo {
+    return {
       get: (id) => {
         const row = this.db
           .prepare('SELECT payload FROM sources WHERE id = ?')
@@ -222,11 +252,11 @@ export class SqliteStore implements Repositories {
         const rows = this.db
           .prepare('SELECT payload FROM sources ORDER BY id ASC')
           .all() as unknown as Array<{ payload: string }>
-        return rows.map((r) => SourceRecordSchema.parse(JSON.parse(r.payload)))
+        return rows.map(r => SourceRecordSchema.parse(JSON.parse(r.payload)))
       },
       delete: (id) => {
-        const res = this.db.prepare('DELETE FROM sources WHERE id = ?').run(id)
-        return Number(res.changes) > 0
+        const result = this.db.prepare('DELETE FROM sources WHERE id = ?').run(id)
+        return Number(result.changes) > 0
       },
       updateCursor: (id, cursor) => {
         this.atomic(() => {
@@ -247,91 +277,76 @@ export class SqliteStore implements Repositories {
         })
       },
     }
+  }
 
-    this.policyVersions = new Versions<PolicyConfig>(this.db, 'policy', (fn) => this.atomic(fn), {
-      schema: PolicyConfigSchema,
-    })
-    this.sourceVersions = new Versions<SourceRecord[]>(this.db, 'sources', (fn) => this.atomic(fn), {
-      schema: z.array(SourceRecordSchema),
-    })
+  private queryTickets(options: { limit?: number, offset?: number, ended?: boolean } = {}): PageResult<Ticket> {
+    const limit = options.limit ?? 50
+    const offset = options.offset ?? 0
+    const hasEnded = options.ended !== undefined
+    const endedValue = options.ended === true ? 1 : 0
+    const totalRow = hasEnded
+      ? (this.db.prepare('SELECT COUNT(*) AS total FROM tickets WHERE ended = ?').get(endedValue) as { total: number })
+      : (this.db.prepare('SELECT COUNT(*) AS total FROM tickets').get() as { total: number })
+    const rows = hasEnded
+      ? (this.db
+          .prepare('SELECT payload FROM tickets WHERE ended = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?')
+          .all(endedValue, limit, offset) as unknown as Array<{ payload: string }>)
+      : (this.db
+          .prepare('SELECT payload FROM tickets ORDER BY updated_at DESC LIMIT ? OFFSET ?')
+          .all(limit, offset) as unknown as Array<{ payload: string }>)
+    return { items: rows.map(r => JSON.parse(r.payload) as Ticket), total: totalRow.total }
+  }
 
-    this.query = {
-      tickets: (opts = {}) => {
-        const limit = opts.limit ?? 50
-        const offset = opts.offset ?? 0
-        const hasEnded = opts.ended !== undefined
-        const endedVal = opts.ended ? 1 : 0
-        const totalRow = hasEnded
-          ? (this.db.prepare('SELECT COUNT(*) AS total FROM tickets WHERE ended = ?').get(endedVal) as {
-              total: number
-            })
-          : (this.db.prepare('SELECT COUNT(*) AS total FROM tickets').get() as { total: number })
-        const rows = hasEnded
-          ? (this.db
-              .prepare('SELECT payload FROM tickets WHERE ended = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?')
-              .all(endedVal, limit, offset) as unknown as Array<{ payload: string }>)
-          : (this.db
-              .prepare('SELECT payload FROM tickets ORDER BY updated_at DESC LIMIT ? OFFSET ?')
-              .all(limit, offset) as unknown as Array<{ payload: string }>)
-        return {
-          items: rows.map((r) => JSON.parse(r.payload) as Ticket),
-          total: totalRow.total,
-        }
-      },
-      triggers: (opts = {}) => {
-        const limit = opts.limit ?? 50
-        const offset = opts.offset ?? 0
-        const hasSource = opts.source !== undefined
-        const totalRow = hasSource
-          ? (this.db.prepare('SELECT COUNT(*) AS total FROM triggers WHERE source = ?').get(opts.source!) as {
-              total: number
-            })
-          : (this.db.prepare('SELECT COUNT(*) AS total FROM triggers').get() as { total: number })
-        const rows = hasSource
-          ? (this.db
-              .prepare('SELECT payload FROM triggers WHERE source = ? ORDER BY at DESC LIMIT ? OFFSET ?')
-              .all(opts.source!, limit, offset) as unknown as Array<{ payload: string }>)
-          : (this.db
-              .prepare('SELECT payload FROM triggers ORDER BY at DESC LIMIT ? OFFSET ?')
-              .all(limit, offset) as unknown as Array<{ payload: string }>)
-        return {
-          items: rows.map((r) => JSON.parse(r.payload) as Trigger),
-          total: totalRow.total,
-        }
-      },
-      decisions: (opts = {}) => {
-        const limit = opts.limit ?? 50
-        const offset = opts.offset ?? 0
-        const hasThread = opts.threadKey !== undefined
-        const totalRow = hasThread
-          ? (this.db.prepare('SELECT COUNT(*) AS total FROM decisions WHERE thread_key = ?').get(opts.threadKey!) as {
-              total: number
-            })
-          : (this.db.prepare('SELECT COUNT(*) AS total FROM decisions').get() as { total: number })
-        const rows = hasThread
-          ? (this.db
-              .prepare('SELECT payload FROM decisions WHERE thread_key = ? ORDER BY at DESC LIMIT ? OFFSET ?')
-              .all(opts.threadKey!, limit, offset) as unknown as Array<{ payload: string }>)
-          : (this.db
-              .prepare('SELECT payload FROM decisions ORDER BY at DESC LIMIT ? OFFSET ?')
-              .all(limit, offset) as unknown as Array<{ payload: string }>)
-        return {
-          items: rows.map((r) => JSON.parse(r.payload) as Decision),
-          total: totalRow.total,
-        }
-      },
-      threads: (opts = {}) => {
-        const limit = opts.limit ?? 50
-        const offset = opts.offset ?? 0
-        const totalRow = this.db.prepare('SELECT COUNT(*) AS total FROM threads').get() as { total: number }
-        const rows = this.db
-          .prepare('SELECT payload FROM threads ORDER BY created_at DESC LIMIT ? OFFSET ?')
-          .all(limit, offset) as unknown as Array<{ payload: string }>
-        return {
-          items: rows.map((r) => JSON.parse(r.payload) as Thread),
-          total: totalRow.total,
-        }
-      },
+  private queryTriggers(options: { limit?: number, offset?: number, source?: string } = {}): PageResult<Trigger> {
+    const limit = options.limit ?? 50
+    const offset = options.offset ?? 0
+    const hasSource = options.source !== undefined
+    const totalRow = hasSource
+      ? (this.db.prepare('SELECT COUNT(*) AS total FROM triggers WHERE source = ?').get(options.source!) as { total: number })
+      : (this.db.prepare('SELECT COUNT(*) AS total FROM triggers').get() as { total: number })
+    const rows = hasSource
+      ? (this.db
+          .prepare('SELECT payload FROM triggers WHERE source = ? ORDER BY at DESC LIMIT ? OFFSET ?')
+          .all(options.source!, limit, offset) as unknown as Array<{ payload: string }>)
+      : (this.db
+          .prepare('SELECT payload FROM triggers ORDER BY at DESC LIMIT ? OFFSET ?')
+          .all(limit, offset) as unknown as Array<{ payload: string }>)
+    return { items: rows.map(r => JSON.parse(r.payload) as Trigger), total: totalRow.total }
+  }
+
+  private queryDecisions(options: { limit?: number, offset?: number, threadKey?: string } = {}): PageResult<Decision> {
+    const limit = options.limit ?? 50
+    const offset = options.offset ?? 0
+    const hasThread = options.threadKey !== undefined
+    const totalRow = hasThread
+      ? (this.db.prepare('SELECT COUNT(*) AS total FROM decisions WHERE thread_key = ?').get(options.threadKey!) as { total: number })
+      : (this.db.prepare('SELECT COUNT(*) AS total FROM decisions').get() as { total: number })
+    const rows = hasThread
+      ? (this.db
+          .prepare('SELECT payload FROM decisions WHERE thread_key = ? ORDER BY at DESC LIMIT ? OFFSET ?')
+          .all(options.threadKey!, limit, offset) as unknown as Array<{ payload: string }>)
+      : (this.db
+          .prepare('SELECT payload FROM decisions ORDER BY at DESC LIMIT ? OFFSET ?')
+          .all(limit, offset) as unknown as Array<{ payload: string }>)
+    return { items: rows.map(r => JSON.parse(r.payload) as Decision), total: totalRow.total }
+  }
+
+  private queryThreads(options: { limit?: number, offset?: number } = {}): PageResult<Thread> {
+    const limit = options.limit ?? 50
+    const offset = options.offset ?? 0
+    const totalRow = this.db.prepare('SELECT COUNT(*) AS total FROM threads').get() as { total: number }
+    const rows = this.db
+      .prepare('SELECT payload FROM threads ORDER BY created_at DESC LIMIT ? OFFSET ?')
+      .all(limit, offset) as unknown as Array<{ payload: string }>
+    return { items: rows.map(r => JSON.parse(r.payload) as Thread), total: totalRow.total }
+  }
+
+  private buildQueries(): StoreQueries {
+    return {
+      tickets: options => this.queryTickets(options),
+      triggers: options => this.queryTriggers(options),
+      decisions: options => this.queryDecisions(options),
+      threads: options => this.queryThreads(options),
     }
   }
 
@@ -339,18 +354,20 @@ export class SqliteStore implements Repositories {
    * Executes `fn` inside a transaction (`BEGIN IMMEDIATE` at depth 0, `SAVEPOINT` when nested).
    * Rolls back on error and runs `afterCommit` callbacks only after the outermost commit succeeds.
    */
-  atomic<T>(fn: () => T): T {
+  atomic<T>(function_: () => T): T {
     if (this.txDepth === 0) {
       this.db.exec('BEGIN IMMEDIATE')
       this.txDepth = 1
       let result: T
       try {
-        result = fn()
+        result = function_()
         this.db.exec('COMMIT')
-      } catch (error) {
+      }
+      catch (error) {
         try {
           this.db.exec('ROLLBACK')
-        } finally {
+        }
+        finally {
           this.txDepth = 0
           this.afterCommitHooks = []
         }
@@ -370,15 +387,17 @@ export class SqliteStore implements Repositories {
     this.db.exec(`SAVEPOINT ${sp}`)
     this.txDepth += 1
     try {
-      const result = fn()
+      const result = function_()
       this.db.exec(`RELEASE SAVEPOINT ${sp}`)
       this.txDepth -= 1
       return result
-    } catch (error) {
+    }
+    catch (error) {
       try {
         this.db.exec(`ROLLBACK TO SAVEPOINT ${sp}`)
         this.db.exec(`RELEASE SAVEPOINT ${sp}`)
-      } finally {
+      }
+      finally {
         this.afterCommitHooks.length = hookWatermark
         this.txDepth -= 1
       }
@@ -390,12 +409,12 @@ export class SqliteStore implements Repositories {
    * Registers a callback to run after the outermost transaction commits.
    * Runs immediately if no transaction is active.
    */
-  afterCommit(cb: () => void): void {
+  afterCommit(callback: () => void): void {
     if (this.txDepth === 0) {
-      cb()
+      callback()
       return
     }
-    this.afterCommitHooks.push(cb)
+    this.afterCommitHooks.push(callback)
   }
 
   /**
@@ -409,6 +428,6 @@ export class SqliteStore implements Repositories {
 /**
  * Opens (or creates) a SqliteStore at `dbPath` with WAL mode and schema initialized.
  */
-export function openSqliteStore(dbPath: string): SqliteStore {
-  return new SqliteStore(dbPath)
+export function openSqliteStore(databasePath: string): SqliteStore {
+  return new SqliteStore(databasePath)
 }
