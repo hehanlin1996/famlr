@@ -13,6 +13,7 @@ export {
 } from './outbox.ts'
 export {
   buildPolicyView,
+  isInQuietHours,
   PolicyConfigSchema,
   PolicyRuleSchema,
   QuietHoursSchema,
