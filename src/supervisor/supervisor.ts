@@ -96,6 +96,7 @@ export class SourceSupervisor {
   private readonly stopTimeoutMs: number
 
   private readonly managed = new Map<string, ManagedSource>()
+  private readonly pendingTeardowns = new Map<string, Promise<void>>()
   private running = false
 
   constructor(options: SourceSupervisorOptions) {
@@ -129,14 +130,25 @@ export class SourceSupervisor {
     for (const [id, entry] of this.managed.entries()) {
       const next = desired.get(id)
       if (!next || sourceSignature(next) !== entry.signature) {
-        void this.teardownEntry(id, entry)
         this.managed.delete(id)
+        void this.trackTeardown(id, entry)
       }
     }
 
-    // Start newly added or reconfigured sources
+    // Start newly added or reconfigured sources (after any in-flight teardown for that id)
     for (const [id, record] of desired.entries()) {
-      if (!this.managed.has(id)) {
+      if (this.managed.has(id)) continue
+      const pending = this.pendingTeardowns.get(id)
+      if (pending) {
+        void pending.then(() => {
+          if (!this.running || this.managed.has(id)) return
+          const latest = this.store.sources.get(id)
+          if (!latest || !latest.enabled || latest.command.trim() === '') return
+          const entry = this.createEntry(latest)
+          this.managed.set(id, entry)
+          this.launchEntry(entry)
+        })
+      } else {
         const entry = this.createEntry(record)
         this.managed.set(id, entry)
         this.launchEntry(entry)
@@ -149,7 +161,22 @@ export class SourceSupervisor {
     const entries = [...this.managed.entries()]
     this.managed.clear()
 
-    await Promise.all(entries.map(([id, entry]) => this.teardownEntry(id, entry)))
+    const teardowns = entries.map(([id, entry]) => this.trackTeardown(id, entry))
+    await Promise.all([...this.pendingTeardowns.values(), ...teardowns])
+  }
+
+  private trackTeardown(id: string, entry: ManagedSource): Promise<void> {
+    const prev = this.pendingTeardowns.get(id) ?? Promise.resolve()
+    const next = prev
+      .catch(() => {})
+      .then(() => this.teardownEntry(id, entry))
+      .finally(() => {
+        if (this.pendingTeardowns.get(id) === next) {
+          this.pendingTeardowns.delete(id)
+        }
+      })
+    this.pendingTeardowns.set(id, next)
+    return next
   }
 
   private createEntry(record: SourceRecord): ManagedSource {
@@ -185,6 +212,7 @@ export class SourceSupervisor {
           resolve()
         }
         child.once('exit', done)
+        child.once('error', done)
         killProcessGroup(child, 'SIGTERM')
 
         const forceTimer = setTimeout(() => {
@@ -266,7 +294,10 @@ export class SourceSupervisor {
       lastRunAt: nowIso,
     })
 
-    child.once('exit', (code, signal) => {
+    let settled = false
+    const onFailure = (errMsg: string) => {
+      if (settled) return
+      settled = true
       if (entry.activeChild === child) {
         entry.activeChild = undefined
       }
@@ -276,7 +307,6 @@ export class SourceSupervisor {
       const delayMs = this.computeBackoffMs(entry.consecutiveFailures)
       const atIso = new Date().toISOString()
       const nextRunAt = new Date(Date.now() + delayMs).toISOString()
-      const errMsg = `Daemon exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`
 
       this.safeUpdateHealth(entry.record.id, {
         ok: false,
@@ -293,6 +323,17 @@ export class SourceSupervisor {
         entry.timer = undefined
         this.spawnDaemon(entry)
       }, delayMs)
+    }
+
+    child.once('error', (err) => {
+      if (!entry.logStream.writableEnded) {
+        entry.logStream.write(`[spawn error] ${err.message}\n`)
+      }
+      onFailure(`Daemon spawn error: ${err.message}`)
+    })
+
+    child.once('exit', (code, signal) => {
+      onFailure(`Daemon exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`)
     })
   }
 
@@ -343,7 +384,10 @@ export class SourceSupervisor {
       }, 500)
     }, timeoutMs)
 
-    child.once('exit', (code, signal) => {
+    let settled = false
+    const finish = (succeeded: boolean, errMsg?: string) => {
+      if (settled) return
+      settled = true
       clearTimeout(timeoutTimer)
       if (killEscalationTimer) clearTimeout(killEscalationTimer)
       if (entry.activeChild === child) {
@@ -352,7 +396,6 @@ export class SourceSupervisor {
       if (!this.running || entry.stopping) return
 
       const finishedAt = new Date().toISOString()
-      const succeeded = !timedOut && code === 0
 
       if (succeeded) {
         entry.consecutiveFailures = 0
@@ -379,10 +422,8 @@ export class SourceSupervisor {
       } else {
         entry.consecutiveFailures += 1
         const backoffMs = this.computeBackoffMs(entry.consecutiveFailures)
-        const errMsg = timedOut
-          ? `Source run timed out after ${timeoutMs}ms`
-          : `Source run failed (code=${code ?? 'null'}, signal=${signal ?? 'null'})`
         const nextRunAt = new Date(Date.now() + backoffMs).toISOString()
+        const message = errMsg ?? 'Source run failed'
 
         this.safeUpdateHealth(entry.record.id, {
           ok: false,
@@ -390,8 +431,8 @@ export class SourceSupervisor {
           consecutiveFailures: entry.consecutiveFailures,
           lastCheckAt: finishedAt,
           lastRunAt: startedAt,
-          error: errMsg,
-          lastError: errMsg,
+          error: message,
+          lastError: message,
           nextRunAt,
         })
 
@@ -400,6 +441,21 @@ export class SourceSupervisor {
           this.runScheduledOnce(entry)
         }, backoffMs)
       }
+    }
+
+    child.once('error', (err) => {
+      if (!entry.logStream.writableEnded) {
+        entry.logStream.write(`[spawn error] ${err.message}\n`)
+      }
+      finish(false, `Source spawn error: ${err.message}`)
+    })
+
+    child.once('exit', (code, signal) => {
+      const succeeded = !timedOut && code === 0
+      const errMsg = timedOut
+        ? `Source run timed out after ${timeoutMs}ms`
+        : `Source run failed (code=${code ?? 'null'}, signal=${signal ?? 'null'})`
+      finish(succeeded, errMsg)
     })
   }
 }

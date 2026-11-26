@@ -351,4 +351,47 @@ setInterval(() => {}, 10000);
     const status = await client.rpc<{ status: string }>({ method: 'daemonStatus' })
     expect(status.status).toBe('ok')
   })
+
+  it('handles invalid cwd spawn errors without crashing and records failure health', async () => {
+    const { dir, socketPath, store } = makeTestEnv()
+    const missingCwd = path.join(dir, 'does-not-exist')
+
+    store.sources.save({
+      id: 'bad-cwd-src',
+      title: 'Missing CWD Source',
+      kind: 'interval',
+      command: 'echo hello',
+      cwd: missingCwd,
+      schedule: '60000',
+      mode: 'auto',
+      config: { timeoutMs: 2000 },
+      enabled: true,
+    })
+
+    const supervisor = new SourceSupervisor({
+      store,
+      famlrHome: dir,
+      socketPath,
+      baseBackoffMs: 5000,
+    })
+
+    cleanups.push(async () => {
+      await supervisor.stop()
+      store.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    })
+
+    supervisor.start()
+
+    await waitFor(() => {
+      const src = store.sources.get('bad-cwd-src')
+      return (src?.health?.consecutiveFailures ?? 0) >= 1
+    })
+
+    const src = store.sources.get('bad-cwd-src')!
+    expect(src.health?.ok).toBe(false)
+    expect(src.health?.status).toBe('failing')
+    expect(src.health?.consecutiveFailures).toBe(1)
+    expect(src.health?.error).toMatch(/spawn error|ENOENT/i)
+  })
 })
