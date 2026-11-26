@@ -275,9 +275,11 @@ describe('feishu source', () => {
 
   it('normalizeFeishuCardAction rejects non-owner clicks and translates owner actions', () => {
     const config = FeishuSourceConfigSchema.parse({
+      larkCliProfile: 'cli_test_profile_001',
       ownerOpenId: 'ou_owner',
       allowedChats: ['oc_chat_1'],
     })
+    expect(config.larkCliProfile).toBe('cli_test_profile_001')
 
     // Non-owner click rejected
     expect(

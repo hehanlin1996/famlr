@@ -15,6 +15,7 @@ import { isoTime, key } from '../core/index.ts'
 
 export const FeishuSourceConfigSchema = z.object({
   larkCliBin: z.string().min(1).default('lark-cli'),
+  larkCliProfile: z.string().min(1).optional(),
   botOpenId: z.string().optional(),
   botAppId: z.string().optional(),
   ownerOpenId: z.string().default(''),
@@ -114,12 +115,15 @@ export function createDefaultFeishuSourceRecord(): SourceRecord {
 /**
  * Creates the default `LarkRunner` backed by `node:child_process.spawn`.
  */
-export function createDefaultLarkRunner(larkCliBin = 'lark-cli'): LarkRunner {
+export function createDefaultLarkRunner(larkCliBin = 'lark-cli', larkCliProfile?: string): LarkRunner {
   const resolvedBin = resolveCommandPath(larkCliBin)
+  const profilePrefix = larkCliProfile !== undefined && larkCliProfile !== ''
+    ? ['--profile', larkCliProfile]
+    : []
   return {
     async exec(arguments_: string[]): Promise<LarkCommandResult> {
       return new Promise((resolve, reject) => {
-        const child = spawn(resolvedBin, arguments_, {
+        const child = spawn(resolvedBin, [...profilePrefix, ...arguments_], {
           stdio: ['ignore', 'pipe', 'pipe'],
         })
         const stdoutChunks: Buffer[] = []
@@ -141,7 +145,7 @@ export function createDefaultLarkRunner(larkCliBin = 'lark-cli'): LarkRunner {
       })
     },
     spawnConsume(eventKey: string, arguments_: string[]): LarkConsumeHandle {
-      return spawn(resolvedBin, ['event', 'consume', eventKey, ...arguments_], {
+      return spawn(resolvedBin, [...profilePrefix, 'event', 'consume', eventKey, ...arguments_], {
         stdio: ['pipe', 'pipe', 'pipe'],
       })
     },
@@ -689,7 +693,7 @@ export class FeishuSourceDaemon {
   constructor(options: FeishuSourceDaemonOptions) {
     this.client = options.client
     this.config = options.config
-    this.runner = options.runner ?? createDefaultLarkRunner(options.config.larkCliBin)
+    this.runner = options.runner ?? createDefaultLarkRunner(options.config.larkCliBin, options.config.larkCliProfile)
     this.outboxPollMs = options.outboxPollMs ?? 500
     this.readyTimeoutMs = options.readyTimeoutMs ?? 15_000
     this.onFatalError = options.onFatalError
