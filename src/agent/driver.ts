@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import process from 'node:process'
 
 export type DriverKind = 'claude' | 'codex'
 
@@ -84,9 +85,15 @@ function shellQuote(argument: string): string {
   return `'${escaped}'`
 }
 
+function resolveCliInvocation(bin: string): string[] {
+  return bin.endsWith('.js') || bin.endsWith('.mjs') || bin.endsWith('.cjs')
+    ? [process.execPath, bin]
+    : [bin]
+}
+
 function hookCommand(context: DriverLaunchContext, event: string): string {
   const bin = context.famlrBin ?? 'famlr'
-  return [bin, 'internal', 'hook-event', '--agent', context.agentName, '--event', event]
+  return [...resolveCliInvocation(bin), 'internal', 'hook-event', '--agent', context.agentName, '--event', event]
     .map(argument => shellQuote(argument))
     .join(' ')
 }
@@ -169,7 +176,7 @@ export class CodexDriver implements AgentDriver {
 
   prepareLaunch(context: DriverLaunchContext): DriverLaunchSpec {
     const bin = context.famlrBin ?? 'famlr'
-    const notifyTuple = [bin, 'internal', 'hook-event', '--agent', context.agentName, '--event', 'stop']
+    const notifyTuple = [...resolveCliInvocation(bin), 'internal', 'hook-event', '--agent', context.agentName, '--event', 'stop']
     const hooksPayload = {
       notify: notifyTuple,
     }
@@ -191,8 +198,7 @@ export class CodexDriver implements AgentDriver {
       `mcp_servers.famlr.command=${JSON.stringify(mcpCommand)}`,
       '-c',
       `mcp_servers.famlr.args=${JSON.stringify(mcpArguments)}`,
-      '-c',
-      `mcp_servers.famlr.env=${JSON.stringify(env)}`,
+      ...Object.entries(env).flatMap(([k, v]) => ['-c', `mcp_servers.famlr.env.${k}=${JSON.stringify(v)}`]),
       '-c',
       `notify=${JSON.stringify(notifyTuple)}`,
       '-c',

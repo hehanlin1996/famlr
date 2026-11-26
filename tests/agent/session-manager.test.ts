@@ -19,6 +19,7 @@ import {
   formatWorkerEnvelope,
 } from '../../src/agent/prompt-composer.ts'
 import { SessionManager } from '../../src/agent/session-manager.ts'
+import { HerdrHost } from '../../src/agent/terminal-host.ts'
 import { Engine } from '../../src/core/index.ts'
 import {
   buildPolicyView,
@@ -600,5 +601,91 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     await manager.onHookEvent({ agentName: 'famlr-main', event: 'stop' })
     expect(host.submittedPrompts.filter(p => p.agentName === 'famlr-main')).toHaveLength(2)
     expect(host.submittedPrompts[1].text).toContain('Second message')
+  })
+
+  it('drivers prepend process.execPath when famlrBin points to a .js script', () => {
+    const claude = new ClaudeDriver()
+    const codex = new CodexDriver()
+    const socketPath = path.join(temporaryDirectory, 'famlr.sock')
+    const claudeLaunch = claude.prepareLaunch({
+      agentName: 'famlr-main',
+      role: 'main',
+      runtimeDir: path.join(runtimeDirectory, 'js-claude'),
+      socketPath,
+      famlrBin: '/abs/dist/cli/main.js',
+      systemPrompt: 'Prompt',
+      cwd: temporaryDirectory,
+    })
+    const hooksJson = fs.readFileSync(claudeLaunch.hooksPath, 'utf8')
+    expect(hooksJson).toContain(process.execPath)
+    expect(hooksJson).toContain('/abs/dist/cli/main.js')
+
+    const codexLaunch = codex.prepareLaunch({
+      agentName: 'worker-tk3',
+      role: 'executor',
+      ticketId: 'tk_3',
+      runtimeDir: path.join(runtimeDirectory, 'js-codex'),
+      socketPath,
+      famlrBin: '/abs/dist/cli/main.js',
+      systemPrompt: 'Prompt',
+      cwd: temporaryDirectory,
+    })
+    const notifyArgument = codexLaunch.args.find(a => a.startsWith('notify='))
+    expect(notifyArgument).toContain(process.execPath)
+    expect(notifyArgument).toContain('/abs/dist/cli/main.js')
+    expect(codexLaunch.args).toContain(`mcp_servers.famlr.env.FAMLR_SOCKET=${JSON.stringify(socketPath)}`)
+    expect(codexLaunch.args).toContain('mcp_servers.famlr.env.FAMLR_ROLE="executor"')
+  })
+
+  it('herdrHost auto-starts headless server on server_not_running and accepts Claude trust prompt', async () => {
+    let isServerRunning = false
+    let isTrustAccepted = false
+    const calls: string[][] = []
+
+    const handlers: Record<string, (sub: string[]) => { stdout: string, stderr: string, exitCode: number }> = {
+      'workspace list': () => isServerRunning
+        ? { stdout: JSON.stringify({ workspaces: [{ workspace_id: 'w1', label: 'famlr' }] }), stderr: '', exitCode: 0 }
+        : { stdout: '', stderr: '{"error":{"code":"server_not_running"}}', exitCode: 1 },
+      'pane list': () => ({ stdout: JSON.stringify({ panes: [{ pane_id: 'w1:p1' }] }), stderr: '', exitCode: 0 }),
+      'tab create': () => ({ stdout: JSON.stringify({ root_pane: { pane_id: 'w1:p2' } }), stderr: '', exitCode: 0 }),
+      'agent get': () => isTrustAccepted
+        ? { stdout: JSON.stringify({ agent: { name: 'famlr-main', pane_id: 'w1:p2', state: 'idle' } }), stderr: '', exitCode: 0 }
+        : { stdout: '', stderr: 'not found', exitCode: 1 },
+      'agent start': () => ({ stdout: '', stderr: '{"error":{"code":"agent_not_ready","message":"blocked during startup"}}', exitCode: 1 }),
+      'agent read': () => ({ stdout: JSON.stringify({ text: 'Quick safety check:\nYes, I\ntrust this folder' }), stderr: '', exitCode: 0 }),
+      'agent send-keys': (sub) => {
+        if (sub.includes('Enter')) {
+          isTrustAccepted = true
+        }
+        return { stdout: '{"type":"ok"}', stderr: '', exitCode: 0 }
+      },
+    }
+
+    const herdr = new HerdrHost({
+      sessionName: 'famlr',
+      defaultCwd: temporaryDirectory,
+      spawnServer: () => {
+        isServerRunning = true
+      },
+      exec: async (_command, arguments_) => {
+        const sub = arguments_.slice(2)
+        calls.push(sub)
+        const keyName = `${sub[0] ?? ''} ${sub[1] ?? ''}`
+        return handlers[keyName]?.(sub) ?? { stdout: '{}', stderr: '', exitCode: 0 }
+      },
+    })
+
+    const pane = await herdr.ensureAgentPane({
+      agentName: 'famlr-main',
+      kind: 'claude',
+      cwd: temporaryDirectory,
+      args: [],
+    })
+    expect(isServerRunning).toBe(true)
+    expect(isTrustAccepted).toBe(true)
+    expect(pane.paneId).toBe('w1:p2')
+    expect(calls.some(c => c[0] === 'tab' && c[1] === 'create')).toBe(true)
+    expect(calls.some(c => c[0] === 'agent' && c[1] === 'send-keys' && c.includes('Down'))).toBe(true)
+    expect(calls.some(c => c[0] === 'agent' && c[1] === 'send-keys' && c.includes('Enter'))).toBe(true)
   })
 })

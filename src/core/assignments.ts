@@ -71,6 +71,17 @@ export class Assignments {
     }
   }
 
+  private countTrailingInterruptions(ticket: Ticket): number {
+    let count = 0
+    for (let index = ticket.assignments.length - 1; index >= 0; index -= 1) {
+      if (ticket.assignments[index].state !== 'interrupted') {
+        break
+      }
+      count += 1
+    }
+    return count
+  }
+
   assignmentStarted(ticketId: string, assignmentId: string): void {
     const ticket = this.tickets.require(ticketId)
     const assignment = ticket.assignments.find(a => a.id === assignmentId)
@@ -257,6 +268,17 @@ export class Assignments {
         ticket.undelivered.push(input.id)
         undeliveredSet.add(input.id)
       }
+    }
+
+    if (this.countTrailingInterruptions(ticket) >= 3) {
+      ticket.delivery = {
+        error: 'Worker interrupted 3 consecutive times; use retry to resume',
+        at: now,
+      }
+      ticket.updatedAt = now
+      this.deps.repo.tickets.save(ticket)
+      this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+      return
     }
 
     const replacement: Assignment = {

@@ -118,6 +118,22 @@ async function ignoreErrors(promise?: Promise<unknown>): Promise<void> {
   }
 }
 
+function resolveDefaultBinaries(): { famlrBin?: string, mcpCommand?: string, mcpArgs?: string[] } {
+  const entry = process.argv[1]
+  if (!entry || !fs.existsSync(entry)) {
+    return {}
+  }
+  const realEntry = fs.realpathSync(entry)
+  if (!realEntry.endsWith('.js')) {
+    return {}
+  }
+  const mcpBin = path.resolve(path.dirname(realEntry), '../mcp/bin.js')
+  return {
+    famlrBin: realEntry,
+    ...(fs.existsSync(mcpBin) && { mcpCommand: process.execPath, mcpArgs: [mcpBin] }),
+  }
+}
+
 function findEarliestEvalDeadlineMs(store: SqliteStore): number {
   let earliestMs = Infinity
   for (const thread of store.threads.list()) {
@@ -215,6 +231,7 @@ export class FamlrDaemon {
     getPolicy: () => PolicyConfig
   }): SessionManager {
     const host = this.opts.host ?? new HerdrHost({ defaultCwd: this.opts.defaultCwd ?? this.famlrHome })
+    const defaults = resolveDefaultBinaries()
     return new SessionManager({
       engine: arguments_.engineProxy,
       store: arguments_.store,
@@ -231,9 +248,9 @@ export class FamlrDaemon {
       socketPath: this.socketPath,
       defaultCwd: this.opts.defaultCwd ?? this.famlrHome,
       getPolicy: arguments_.getPolicy,
-      mcpCommand: this.opts.mcpCommand,
-      mcpArgs: this.opts.mcpArgs,
-      famlrBin: this.opts.famlrBin,
+      mcpCommand: this.opts.mcpCommand ?? defaults.mcpCommand,
+      mcpArgs: this.opts.mcpArgs ?? defaults.mcpArgs,
+      famlrBin: this.opts.famlrBin ?? defaults.famlrBin,
     })
   }
 
