@@ -884,6 +884,7 @@ export async function runFeishuSourceCli(argv: string[] = process.argv.slice(2))
 
 const isDirectExecution =
   typeof process.argv[1] === 'string' &&
+  path.basename(process.argv[1]) === 'feishu.ts' &&
   import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
 
 if (isDirectExecution) {

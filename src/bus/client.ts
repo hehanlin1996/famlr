@@ -38,6 +38,7 @@ export class BusClient {
           socketPath: this.socketPath,
           path: urlPath,
           method,
+          agent: false,
           headers: payload
             ? {
                 'content-type': 'application/json',
