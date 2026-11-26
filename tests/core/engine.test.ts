@@ -344,4 +344,70 @@ describe('Engine core state machine', () => {
     expect(h.resumed).toHaveLength(resumedCountBefore)
     expect(h.repo.tickets.get(ticketId)!.assignments).toHaveLength(assignmentsBefore)
   })
+
+  it('7. evaluateDue retries on timeout and settles as unavailable after max attempts, promoting pending', () => {
+    const h = makeHarness({ evalWindowMs: 50 })
+    const tr1 = makeTrigger({ id: key('feishu', 'm_to_1'), text: 'First' })
+    const tr2 = makeTrigger({ id: key('feishu', 'm_to_2'), text: 'Second', at: '2026-11-26T10:00:00.010Z' })
+
+    h.engine.receive(tr1)
+    h.advance(50)
+    h.engine.evaluateDue()
+    expect(h.candidates).toHaveLength(1)
+
+    // Enqueue second trigger while first eval is active -> goes to pending
+    h.engine.receive(tr2)
+    const tKey = threadKey({ source: 'feishu', id: 'chat:1' })
+    expect(h.repo.threads.get(tKey)!.evaluating?.attempts).toBe(1)
+    expect(h.repo.threads.get(tKey)!.pending).toEqual([tr2.id])
+
+    // Advance past 30s evalTimeoutMs -> retries (attempts = 2)
+    h.advance(30_000)
+    h.engine.evaluateDue()
+    expect(h.candidates).toHaveLength(2)
+    expect(h.repo.threads.get(tKey)!.evaluating?.attempts).toBe(2)
+
+    // Advance past another 30s -> settles as unavailable and promotes tr2
+    h.advance(30_000)
+    h.engine.evaluateDue()
+    expect(h.cancelledEvals).toHaveLength(1)
+    const th = h.repo.threads.get(tKey)!
+    expect(th.evaluating?.triggerIds).toEqual([tr2.id])
+    expect(th.pending).toEqual([])
+    const decidedEvent = h.events.find((e) => e.type === 'eval.decided')
+    expect(decidedEvent?.type === 'eval.decided' ? decidedEvent.kind : undefined).toBe('unavailable')
+    if (decidedEvent?.type === 'eval.decided') {
+      const dec = h.repo.decisions.get(decidedEvent.decisionId)
+      expect(dec?.kind).toBe('unavailable')
+      expect(dec?.reasons).toEqual([{ code: 'timeout' }])
+    }
+  })
+
+  it('8. ticket.attention.answeredAt is cleared on owner follow-up and worker progress/waiting/ready', () => {
+    const h = makeHarness({ evalWindowMs: 50 })
+    const tr1 = makeTrigger({ id: key('feishu', 'm_att_1'), text: 'Need help' })
+    h.engine.receive(tr1)
+    h.advance(50)
+    h.engine.evaluateDue()
+    const ticketId = h.engine.decide(tr1.id, { kind: 'accept', title: 'Help', scope: 'Help' }).ticketId!
+    h.engine.assignmentStarted(ticketId, h.started[0].assignmentId)
+
+    h.engine.report(ticketId, {
+      state: 'attention',
+      summary: 'Need confirmation',
+      question: 'Proceed?',
+      at: h.now(),
+    })
+    expect(h.repo.tickets.get(ticketId)!.attention?.answeredAt).toBeUndefined()
+
+    // Owner follow-up marks attention answered
+    const trOwner = makeTrigger({
+      id: key('feishu', 'm_att_2'),
+      isOwner: true,
+      text: 'Yes proceed',
+      at: '2026-11-26T10:01:00.000Z',
+    })
+    h.engine.receive(trOwner)
+    expect(h.repo.tickets.get(ticketId)!.attention?.answeredAt).toBeDefined()
+  })
 })

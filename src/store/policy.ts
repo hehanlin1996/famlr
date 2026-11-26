@@ -17,7 +17,20 @@ export const PolicyRuleSchema = z.object({
   actors: z.array(z.string()).optional(),
   ownerOnly: z.boolean().optional(),
   strength: z.enum(['explicit', 'inferred']).optional(),
-  pattern: z.string().optional(),
+  pattern: z
+    .string()
+    .refine(
+      (p) => {
+        try {
+          new RegExp(p, 'i')
+          return true
+        } catch {
+          return false
+        }
+      },
+      { message: 'Invalid regular expression pattern' },
+    )
+    .optional(),
   action: z.enum(['allow', 'deny', 'observe', 'auto']),
   reason: z.string().optional(),
 })
@@ -52,7 +65,7 @@ export const SourceHealthSchema = z.object({
 export type SourceHealth = z.infer<typeof SourceHealthSchema>
 
 export const SourceRecordSchema = z.object({
-  id: z.string().min(1),
+  id: z.string().min(1).regex(/^[a-zA-Z0-9_-]+$/, 'Source id must match ^[a-zA-Z0-9_-]+$'),
   title: z.string().default(''),
   kind: z.string().min(1),
   command: z.string().default(''),

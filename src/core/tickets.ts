@@ -152,6 +152,12 @@ export class Tickets {
     input: Omit<TicketInput, 'id'> & { id?: string },
   ): { ticket: Ticket; input: TicketInput } {
     const ticket = this.require(ticketId)
+    if (input.id) {
+      const existing = ticket.inputs.find((i) => i.id === input.id)
+      if (existing) {
+        return { ticket, input: existing }
+      }
+    }
     const now = isoTime(this.deps.now())
     const created: TicketInput = {
       ...input,
@@ -163,6 +169,19 @@ export class Tickets {
     this.deps.repo.tickets.save(ticket)
     this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
     return { ticket, input: created }
+  }
+
+  markAttentionAnswered(ticketId: string, at?: string): Ticket {
+    const ticket = this.require(ticketId)
+    if (!ticket.attention || ticket.attention.answeredAt) {
+      return ticket
+    }
+    const now = isoTime(at ?? this.deps.now())
+    ticket.attention.answeredAt = now
+    ticket.updatedAt = now
+    this.deps.repo.tickets.save(ticket)
+    this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+    return ticket
   }
 
   appendChannel(ticketId: string, trigger: Trigger): void {
@@ -191,11 +210,12 @@ export class Tickets {
       at: now,
       isOwner: true,
     })
+    const answered = this.markAttentionAnswered(ticketId, now)
 
-    if (runningAssignment(updated)) {
+    if (runningAssignment(answered)) {
       this.deps.executor.deliverInputs(ticketId, [input.id])
     }
-    return updated
+    return answered
   }
 
   requestStatus(ticketId: string): boolean {

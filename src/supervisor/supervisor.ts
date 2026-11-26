@@ -30,7 +30,8 @@ function sourceSignature(s: SourceRecord): string {
     command: s.command,
     cwd: s.cwd ?? null,
     schedule: s.schedule ?? null,
-    timeoutMs: s.config?.timeoutMs ?? null,
+    mode: s.mode,
+    config: s.config ?? {},
     enabled: s.enabled,
   })
 }

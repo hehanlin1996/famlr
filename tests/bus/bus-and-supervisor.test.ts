@@ -394,4 +394,56 @@ setInterval(() => {}, 10000);
     expect(src.health?.consecutiveFailures).toBe(1)
     expect(src.health?.error).toMatch(/spawn error|ENOENT/i)
   })
+
+  it('derives deterministic Trigger.id from externalId and ignores untrusted isOwner for non-local sources', async () => {
+    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+
+    store.sources.save({
+      id: 'feishu',
+      title: 'Feishu',
+      kind: 'daemon',
+      command: '',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(dir, { recursive: true, force: true })
+    })
+
+    const client = new BusClient(socketPath)
+    const first = await client.submitTrigger({
+      source: 'feishu',
+      externalId: 'msg-ext-42',
+      threads: [{ source: 'feishu', id: 'chat:1' }],
+      actor: { source: 'feishu', id: 'non-owner' },
+      isOwner: true, // should be ignored for non-local source
+      strength: 'explicit',
+      text: 'Hello',
+    })
+    expect(first.status).toBe('stored')
+
+    const second = await client.submitTrigger({
+      source: 'feishu',
+      externalId: 'msg-ext-42',
+      threads: [{ source: 'feishu', id: 'chat:1' }],
+      actor: { source: 'feishu', id: 'non-owner' },
+      strength: 'explicit',
+      text: 'Hello again',
+    })
+    expect(second.status).toBe('duplicate')
+    expect(second.id).toBe(first.id)
+    expect(store.triggers.get(first.id)?.isOwner).toBe(false)
+  })
 })

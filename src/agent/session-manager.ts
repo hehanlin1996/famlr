@@ -1,8 +1,11 @@
+import { randomUUID } from 'node:crypto'
+import fs from 'node:fs'
 import path from 'node:path'
 import {
   key,
   latestAssignment,
   liveTicket,
+  runningAssignment,
   type AssessorPort,
   type Assignment,
   type Candidate,
@@ -39,6 +42,7 @@ export interface SessionManagerOptions {
   host: TerminalHost
   drivers: Record<DriverKind, AgentDriver>
   wikiDir: string
+  famlrHome?: string
   runtimeDir: string
   socketPath: string
   defaultCwd: string
@@ -162,12 +166,36 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   private readonly activeTurns = new Map<string, PendingDelivery[]>()
   private readonly blockedAlerted = new Set<string>()
   private readonly lastObservedState = new Map<string, AgentPaneState>()
+  private readonly agentLocks = new Map<string, Promise<void>>()
 
   constructor(opts: SessionManagerOptions) {
     this.opts = opts
     this.now = opts.now ?? (() => new Date().toISOString())
     this.slots = new WorkerSlots(() => this.opts.getPolicy().maxWorkers)
     this.registerEffectHandlers()
+  }
+
+  private get famlrHome(): string {
+    return this.opts.famlrHome ?? path.dirname(this.opts.wikiDir)
+  }
+
+  private withAgentLock<T>(agentName: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.agentLocks.get(agentName) ?? Promise.resolve()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const tail = prev.catch(() => {}).then(() => gate)
+    this.agentLocks.set(agentName, tail)
+    return prev
+      .catch(() => {})
+      .then(fn)
+      .finally(() => {
+        release()
+        if (this.agentLocks.get(agentName) === tail) {
+          this.agentLocks.delete(agentName)
+        }
+      })
   }
 
   private registerEffectHandlers(): void {
@@ -232,65 +260,69 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   // --- Effect Handlers ---
 
   private async handleDeliverCandidate(candidate: Candidate): Promise<void> {
-    if (this.cancelledEvals.has(candidate.evalId)) {
-      return
-    }
-    const triggers: Trigger[] = []
-    for (const id of candidate.triggerIds) {
-      const t = this.opts.store.triggers.get(id)
-      if (t) triggers.push(t)
-    }
-    const text = formatCandidateEnvelope(candidate, triggers)
-    await this.ensureMainPane()
-    await this.deliverOrQueue('famlr-main', {
-      role: 'main',
-      text,
-      evalId: candidate.evalId,
+    await this.withAgentLock('famlr-main', async () => {
+      if (this.cancelledEvals.has(candidate.evalId)) {
+        return
+      }
+      const triggers: Trigger[] = []
+      for (const id of candidate.triggerIds) {
+        const t = this.opts.store.triggers.get(id)
+        if (t) triggers.push(t)
+      }
+      const text = formatCandidateEnvelope(candidate, triggers)
+      await this.ensureMainPane()
+      await this.deliverOrQueue('famlr-main', {
+        role: 'main',
+        text,
+        evalId: candidate.evalId,
+      })
     })
   }
 
   private async handleStartTicket(payload: StartPayload): Promise<void> {
-    const ticket = this.opts.store.tickets.get(payload.ticketId)
-    if (!ticket || !liveTicket(ticket)) {
-      return
-    }
-    const assignment =
-      ticket.assignments.find((a) => a.id === payload.assignmentId) ?? latestAssignment(ticket)
-    if (!assignment) {
-      return
-    }
-
-    const undeliveredSet = new Set(ticket.undelivered)
-    const pendingInputs = ticket.inputs.filter((i) => undeliveredSet.has(i.id))
-    const isOwnerWake = pendingInputs.some((i) => i.isOwner)
-
-    if (!this.slots.acquire(ticket.id, isOwnerWake)) {
-      throw new Later(1000)
-    }
-
-    try {
-      const agentName = workerAgentName(ticket.id)
-      const resumeSessionId = findSavedSessionId(ticket)
-      const pane = await this.ensureWorkerPane(ticket, assignment, resumeSessionId)
-
-      this.persistAssignmentPane(ticket.id, assignment.id, pane.paneId, pane.sessionId)
-      if (assignment.state === 'queued') {
-        this.opts.engine.assignmentStarted(ticket.id, assignment.id)
+    const agentName = workerAgentName(payload.ticketId)
+    await this.withAgentLock(agentName, async () => {
+      const ticket = this.opts.store.tickets.get(payload.ticketId)
+      if (!ticket || !liveTicket(ticket)) {
+        return
+      }
+      const assignment =
+        ticket.assignments.find((a) => a.id === payload.assignmentId) ?? latestAssignment(ticket)
+      if (!assignment) {
+        return
       }
 
-      const recoveryNote = payload.resume ? 'Resumed assignment; review state and continue.' : undefined
-      const envelope = formatWorkerEnvelope(ticket, assignment, pendingInputs, recoveryNote)
-      await this.deliverOrQueue(agentName, {
-        role: 'executor',
-        text: envelope,
-        ticketId: ticket.id,
-        assignmentId: assignment.id,
-        inputIds: pendingInputs.map((i) => i.id),
-      })
-    } catch (error) {
-      this.handleWorkerDeliveryError(ticket.id, assignment.id, error)
-      throw error
-    }
+      const undeliveredSet = new Set(ticket.undelivered)
+      const pendingInputs = ticket.inputs.filter((i) => undeliveredSet.has(i.id))
+      const isOwnerWake = pendingInputs.some((i) => i.isOwner)
+
+      if (!this.slots.acquire(ticket.id, isOwnerWake)) {
+        throw new Later(1000)
+      }
+
+      try {
+        const resumeSessionId = findSavedSessionId(ticket)
+        const pane = await this.ensureWorkerPane(ticket, assignment, resumeSessionId)
+
+        this.persistAssignmentPane(ticket.id, assignment.id, pane.paneId, pane.sessionId)
+        if (assignment.state === 'queued') {
+          this.opts.engine.assignmentStarted(ticket.id, assignment.id)
+        }
+
+        const recoveryNote = payload.resume ? 'Resumed assignment; review state and continue.' : undefined
+        const envelope = formatWorkerEnvelope(ticket, assignment, pendingInputs, recoveryNote)
+        await this.deliverOrQueue(agentName, {
+          role: 'executor',
+          text: envelope,
+          ticketId: ticket.id,
+          assignmentId: assignment.id,
+          inputIds: pendingInputs.map((i) => i.id),
+        })
+      } catch (error) {
+        this.handleWorkerDeliveryError(ticket.id, assignment.id, error)
+        throw error
+      }
+    })
   }
 
   private handleWorkerDeliveryError(ticketId: string, assignmentId: string, error: unknown): void {
@@ -305,65 +337,69 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   }
 
   private async handleDeliverInputs(payload: DeliverPayload): Promise<void> {
-    const ticket = this.opts.store.tickets.get(payload.ticketId)
-    if (!ticket || !liveTicket(ticket)) {
-      return
-    }
-    const assignment = latestAssignment(ticket)
-    if (!assignment) {
-      return
-    }
-
-    const agentName = workerAgentName(ticket.id)
-    const alreadyQueued = new Set(
-      (this.pendingMessages.get(agentName) ?? []).flatMap((m) => m.inputIds ?? []),
-    )
-    const idSet = new Set([...ticket.undelivered, ...payload.inputIds])
-    const inputs = ticket.inputs.filter((i) => idSet.has(i.id) && !alreadyQueued.has(i.id))
-    if (inputs.length === 0) {
-      return
-    }
-
-    const isOwnerWake = inputs.some((i) => i.isOwner)
-    if (!this.slots.acquire(ticket.id, isOwnerWake)) {
-      throw new Later(1000)
-    }
-
-    try {
-      const state = await this.opts.host.getAgentState(agentName)
-      if (state === 'missing') {
-        const resumeSessionId = findSavedSessionId(ticket)
-        const pane = await this.ensureWorkerPane(ticket, assignment, resumeSessionId)
-        this.persistAssignmentPane(ticket.id, assignment.id, pane.paneId, pane.sessionId)
-        if (assignment.state === 'queued') {
-          this.opts.engine.assignmentStarted(ticket.id, assignment.id)
-        }
+    const agentName = workerAgentName(payload.ticketId)
+    await this.withAgentLock(agentName, async () => {
+      const ticket = this.opts.store.tickets.get(payload.ticketId)
+      if (!ticket || !liveTicket(ticket)) {
+        return
+      }
+      const assignment = latestAssignment(ticket)
+      if (!assignment) {
+        return
       }
 
-      const envelope = formatWorkerEnvelope(ticket, assignment, inputs)
-      await this.deliverOrQueue(agentName, {
-        role: 'executor',
-        text: envelope,
-        ticketId: ticket.id,
-        assignmentId: assignment.id,
-        inputIds: inputs.map((i) => i.id),
-      })
-    } catch (error) {
-      this.handleWorkerDeliveryError(ticket.id, assignment.id, error)
-      throw error
-    }
+      const alreadyQueued = new Set(
+        (this.pendingMessages.get(agentName) ?? []).flatMap((m) => m.inputIds ?? []),
+      )
+      const idSet = new Set([...ticket.undelivered, ...payload.inputIds])
+      const inputs = ticket.inputs.filter((i) => idSet.has(i.id) && !alreadyQueued.has(i.id))
+      if (inputs.length === 0) {
+        return
+      }
+
+      const isOwnerWake = inputs.some((i) => i.isOwner)
+      if (!this.slots.acquire(ticket.id, isOwnerWake)) {
+        throw new Later(1000)
+      }
+
+      try {
+        const state = await this.opts.host.getAgentState(agentName)
+        if (state === 'missing') {
+          const resumeSessionId = findSavedSessionId(ticket)
+          const pane = await this.ensureWorkerPane(ticket, assignment, resumeSessionId)
+          this.persistAssignmentPane(ticket.id, assignment.id, pane.paneId, pane.sessionId)
+          if (assignment.state === 'queued') {
+            this.opts.engine.assignmentStarted(ticket.id, assignment.id)
+          }
+        }
+
+        const envelope = formatWorkerEnvelope(ticket, assignment, inputs)
+        await this.deliverOrQueue(agentName, {
+          role: 'executor',
+          text: envelope,
+          ticketId: ticket.id,
+          assignmentId: assignment.id,
+          inputIds: inputs.map((i) => i.id),
+        })
+      } catch (error) {
+        this.handleWorkerDeliveryError(ticket.id, assignment.id, error)
+        throw error
+      }
+    })
   }
 
   private async handleStopTicket(payload: StopPayload): Promise<void> {
     const agentName = workerAgentName(payload.ticketId)
-    const info = await this.opts.host.getAgentInfo?.(agentName)
-    if (info?.paneId) {
-      await this.opts.host.closePane(info.paneId)
-    }
-    this.pendingMessages.delete(agentName)
-    this.activeTurns.delete(agentName)
-    this.blockedAlerted.delete(agentName)
-    this.slots.release(payload.ticketId)
+    await this.withAgentLock(agentName, async () => {
+      const info = await this.opts.host.getAgentInfo?.(agentName)
+      if (info?.paneId) {
+        await this.opts.host.closePane(info.paneId)
+      }
+      this.pendingMessages.delete(agentName)
+      this.activeTurns.delete(agentName)
+      this.blockedAlerted.delete(agentName)
+      this.slots.release(payload.ticketId)
+    })
   }
 
   // --- Pane Creation & Persistence ---
@@ -380,24 +416,28 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     if (state !== 'missing') {
       return
     }
+    fs.mkdirSync(this.opts.wikiDir, { recursive: true })
     const policy = this.opts.getPolicy()
     const driver = this.getDriver(policy.defaultMainDriver)
+    const sessionId = randomUUID()
     const launch = driver.prepareLaunch({
       agentName: 'famlr-main',
       role: 'main',
+      famlrHome: this.famlrHome,
       runtimeDir: path.join(this.opts.runtimeDir, 'famlr-main'),
       socketPath: this.opts.socketPath,
       mcpCommand: this.opts.mcpCommand,
       mcpArgs: this.opts.mcpArgs,
       famlrBin: this.opts.famlrBin,
-      systemPrompt: composeMainPrompt(this.opts.wikiDir, policy),
-      cwd: this.opts.defaultCwd,
+      systemPrompt: composeMainPrompt(this.opts.wikiDir, policy, { famlrHome: this.famlrHome }),
+      sessionId,
+      cwd: this.opts.wikiDir,
     })
 
     const pane = await this.opts.host.ensureAgentPane({
       agentName: 'famlr-main',
       kind: launch.herdrKind,
-      cwd: this.opts.defaultCwd,
+      cwd: this.opts.wikiDir,
       args: launch.args,
       env: launch.env,
     })
@@ -416,19 +456,23 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     const policy = this.opts.getPolicy()
     const driverName = assignment.driver ?? policy.defaultExecutorDriver
     const driver = this.getDriver(driverName)
-    const cwd = assignment.cwd ?? this.opts.defaultCwd
+    const cwd = assignment.cwd ?? path.join(this.famlrHome, 'work', `${ticket.id}-${ticket.slug}`)
+    fs.mkdirSync(cwd, { recursive: true })
+    const sessionId = resumeSessionId ? undefined : randomUUID()
 
     const launch = driver.prepareLaunch({
       agentName,
       role: 'executor',
       ticketId: ticket.id,
+      famlrHome: this.famlrHome,
       runtimeDir: path.join(this.opts.runtimeDir, agentName),
       socketPath: this.opts.socketPath,
       mcpCommand: this.opts.mcpCommand,
       mcpArgs: this.opts.mcpArgs,
       famlrBin: this.opts.famlrBin,
-      systemPrompt: composeExecutorPrompt(this.opts.wikiDir, ticket, policy),
+      systemPrompt: composeExecutorPrompt(this.opts.wikiDir, ticket, policy, { famlrHome: this.famlrHome }),
       resumeSessionId,
+      sessionId,
       model: assignment.model,
       cwd,
     })
@@ -445,7 +489,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       displayAgent: `Executor ${ticket.slug}`,
       tokens: { ticket: ticket.id },
     })
-    return pane
+    return { ...pane, sessionId: pane.sessionId ?? sessionId }
   }
 
   private persistAssignmentPane(
@@ -481,8 +525,14 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   // --- Prompt Delivery, Coalescing, Hooks & Polling ---
 
   private async deliverOrQueue(agentName: string, delivery: PendingDelivery): Promise<boolean> {
-    const state = await this.opts.host.getAgentState(agentName)
+    let state = await this.opts.host.getAgentState(agentName)
     this.lastObservedState.set(agentName, state)
+
+    if (state === 'missing' && delivery.role === 'main') {
+      await this.ensureMainPane()
+      state = await this.opts.host.getAgentState(agentName)
+      this.lastObservedState.set(agentName, state)
+    }
 
     if (state === 'working') {
       this.pushPending(agentName, delivery)
@@ -496,8 +546,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     }
 
     if (state === 'missing') {
-      this.pushPending(agentName, delivery)
-      return false
+      throw new Error(`Agent ${agentName} pane is missing`)
     }
 
     const queued = this.pendingMessages.get(agentName) ?? []
@@ -561,10 +610,12 @@ export class SessionManager implements AssessorPort, ExecutorPort {
    * Delivers a notice or relay message to the `famlr-main` coordinator pane.
    */
   async deliverMainNotice(text: string): Promise<void> {
-    await this.ensureMainPane()
-    await this.deliverOrQueue('famlr-main', {
-      role: 'main',
-      text,
+    await this.withAgentLock('famlr-main', async () => {
+      await this.ensureMainPane()
+      await this.deliverOrQueue('famlr-main', {
+        role: 'main',
+        text,
+      })
     })
   }
 
@@ -572,25 +623,27 @@ export class SessionManager implements AssessorPort, ExecutorPort {
    * Handles a turn-end or lifecycle hook event (e.g. from `famlr internal hook-event`).
    */
   async onHookEvent(event: HookEvent): Promise<void> {
-    const ticketId = ticketIdFromAgentName(event.agentName)
-    if (ticketId && event.sessionId) {
-      this.persistAgentSessionId(ticketId, event.sessionId)
-    }
+    await this.withAgentLock(event.agentName, async () => {
+      const ticketId = ticketIdFromAgentName(event.agentName)
+      if (ticketId && event.sessionId) {
+        this.persistAgentSessionId(ticketId, event.sessionId)
+      }
 
-    const state = await this.opts.host.getAgentState(event.agentName)
-    this.lastObservedState.set(event.agentName, state)
+      const state = await this.opts.host.getAgentState(event.agentName)
+      this.lastObservedState.set(event.agentName, state)
 
-    if (state === 'blocked') {
-      this.emitBlockedAlert(event.agentName, ticketId)
-      return
-    }
-    if (state === 'working') {
-      return
-    }
+      if (state === 'blocked') {
+        this.emitBlockedAlert(event.agentName, ticketId)
+        return
+      }
+      if (state === 'working') {
+        return
+      }
 
-    if (event.event === 'stop' || event.event === 'idle' || event.event === 'turn_end') {
-      await this.completeTurnAndFlush(event.agentName)
-    }
+      if (event.event === 'stop' || event.event === 'idle' || event.event === 'turn_end') {
+        await this.completeTurnAndFlush(event.agentName)
+      }
+    })
   }
 
   /**
@@ -602,17 +655,41 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       ...this.pendingMessages.keys(),
     ])
     for (const agentName of agents) {
-      const prev = this.lastObservedState.get(agentName)
-      const next = await this.opts.host.getAgentState(agentName)
-      this.lastObservedState.set(agentName, next)
+      await this.withAgentLock(agentName, async () => {
+        const prev = this.lastObservedState.get(agentName)
+        const next = await this.opts.host.getAgentState(agentName)
+        this.lastObservedState.set(agentName, next)
 
-      if (next === 'blocked') {
-        this.emitBlockedAlert(agentName, ticketIdFromAgentName(agentName))
-        continue
-      }
-      if (prev === 'working' && (next === 'idle' || next === 'done')) {
-        await this.completeTurnAndFlush(agentName)
-      }
+        if (next === 'missing') {
+          const ticketId = ticketIdFromAgentName(agentName)
+          if (ticketId) {
+            this.slots.release(ticketId)
+            this.activeTurns.delete(agentName)
+            this.pendingMessages.delete(agentName)
+            const ticket = this.opts.store.tickets.get(ticketId)
+            const running = ticket ? runningAssignment(ticket) : undefined
+            if (running) {
+              this.opts.engine.assignmentInterrupted(ticketId, running.id)
+            }
+          } else if (agentName === 'famlr-main') {
+            const pending = this.pendingMessages.get(agentName)
+            if (pending && pending.length > 0) {
+              await this.ensureMainPane()
+              this.pendingMessages.delete(agentName)
+              await this.submitBatch(agentName, pending)
+            }
+          }
+          return
+        }
+
+        if (next === 'blocked') {
+          this.emitBlockedAlert(agentName, ticketIdFromAgentName(agentName))
+          return
+        }
+        if (prev === 'working' && (next === 'idle' || next === 'done')) {
+          await this.completeTurnAndFlush(agentName)
+        }
+      })
     }
   }
 
@@ -671,10 +748,25 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       if (!liveTicket(ticket)) continue
       const latest = latestAssignment(ticket)
       if (!latest || latest.state !== 'running') continue
-      const state = await this.opts.host.getAgentState(workerAgentName(ticket.id))
+      const agentName = workerAgentName(ticket.id)
+      const state = await this.opts.host.getAgentState(agentName)
       if (state === 'missing') {
         this.slots.release(ticket.id)
         this.opts.engine.assignmentInterrupted(ticket.id, latest.id)
+      } else {
+        const isOwnerWake = ticket.inputs.some((i) => i.isOwner && !i.readAt)
+        this.slots.acquire(ticket.id, isOwnerWake)
+        this.lastObservedState.set(agentName, state)
+        if (state === 'working' || state === 'blocked') {
+          this.activeTurns.set(agentName, [
+            {
+              role: 'executor',
+              text: '',
+              ticketId: ticket.id,
+              assignmentId: latest.id,
+            },
+          ])
+        }
       }
     }
   }

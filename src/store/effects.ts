@@ -206,6 +206,16 @@ export class EffectsQueue {
   }
 
   /**
+   * Waits for all currently in-flight effect handlers to settle without claiming new ones.
+   */
+  async waitForInflight(): Promise<void> {
+    if (this.inflight.size === 0) {
+      return
+    }
+    await Promise.allSettled([...this.inflight])
+  }
+
+  /**
    * Waits for all in-flight effects (and any newly ready effects) to complete.
    */
   async drain(): Promise<void> {

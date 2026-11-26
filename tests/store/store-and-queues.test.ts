@@ -231,7 +231,8 @@ describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
   })
 
   it('DurableOutbox preserves strict per-(ticketId, channelKey) FIFO order, deduplicates ids, and unblocks after 3 consecutive failures', () => {
-    const outbox = new DurableOutbox(store)
+    let nowMs = 1_000_000
+    const outbox = new DurableOutbox(store, { now: () => nowMs })
     const chat1 = { source: 'feishu', thread: { source: 'feishu', id: 'chat:1' } }
 
     const ackMsg: OutboundMessage = {
@@ -286,8 +287,12 @@ describe('SQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
     expect(outbox.claim('feishu', 10)).toEqual([])
 
     outbox.settle('t1_result', { status: 'retry', error: 'err1' })
+    expect(outbox.claim('feishu', 10)).toEqual([]) // backoff 5s
+    nowMs += 5_000
     expect(outbox.claim('feishu', 10).map((r) => r.id)).toEqual(['t1_result'])
     outbox.settle('t1_result', { status: 'retry', error: 'err2' })
+    expect(outbox.claim('feishu', 10)).toEqual([]) // backoff 10s
+    nowMs += 10_000
     expect(outbox.claim('feishu', 10).map((r) => r.id)).toEqual(['t1_result'])
     outbox.settle('t1_result', { status: 'retry', error: 'err3' })
 

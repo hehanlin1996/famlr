@@ -53,18 +53,44 @@ function renderWikiIdentity(wikiDir: string): string {
   return sections.join('\n\n')
 }
 
+function findPromptsDir(): string | undefined {
+  let dir = import.meta.dirname
+  for (let i = 0; i < 5; i += 1) {
+    const candidate = path.join(dir, 'prompts')
+    if (fs.existsSync(candidate)) {
+      return candidate
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  const cwdCandidate = path.resolve(process.cwd(), 'prompts')
+  return fs.existsSync(cwdCandidate) ? cwdCandidate : undefined
+}
+
 function resolveDefaultPrompt(filename: string, fallback: string, overridePath?: string): string {
   if (overridePath) {
     const custom = readOptionalFile(overridePath)
     if (custom) return custom
   }
-  const repoPrompt = readOptionalFile(path.resolve(process.cwd(), 'prompts', filename))
+  const promptsDir = findPromptsDir()
+  const repoPrompt = promptsDir ? readOptionalFile(path.join(promptsDir, filename)) : ''
   return repoPrompt || fallback
+}
+
+function renderWorkspacePaths(wikiDir: string, famlrHome?: string): string {
+  const home = famlrHome ?? path.dirname(wikiDir)
+  return [
+    '## Workspace Paths',
+    `- wikiDir: ${wikiDir}`,
+    `- sourcesDir: ${path.join(home, 'sources')}`,
+    `- workflowsDir: ${path.join(home, 'workflows')}`,
+  ].join('\n')
 }
 
 const DEFAULT_MAIN_FALLBACK = [
   'You are `famlr-main`, the single Assessor & Chief-of-Staff for Famlr.',
-  'Evaluate incoming trigger candidates, route via `famlr_route` / `famlr_attach` / `famlr_reply`, and keep decisions concise.',
+  'Evaluate incoming trigger candidates, route via `famlr_route` (with `outcome` or `attachTicketId`) / `famlr_reply`, and keep decisions concise.',
 ].join('\n')
 
 const DEFAULT_EXECUTOR_FALLBACK = [
@@ -79,12 +105,13 @@ const DEFAULT_EXECUTOR_FALLBACK = [
 export function composeMainPrompt(
   wikiDir: string,
   policy: PolicyConfig,
-  opts?: { basePromptPath?: string },
+  opts?: { basePromptPath?: string; famlrHome?: string },
 ): string {
   const base = resolveDefaultPrompt('main.md', DEFAULT_MAIN_FALLBACK, opts?.basePromptPath)
+  const paths = renderWorkspacePaths(wikiDir, opts?.famlrHome)
   const wiki = renderWikiIdentity(wikiDir)
   const policyText = renderPolicySection(policy)
-  return [base, wiki, policyText].filter(Boolean).join('\n\n')
+  return [base, paths, wiki, policyText].filter(Boolean).join('\n\n')
 }
 
 /**
@@ -95,9 +122,10 @@ export function composeExecutorPrompt(
   wikiDir: string,
   ticket: Ticket,
   policy: PolicyConfig,
-  opts?: { basePromptPath?: string },
+  opts?: { basePromptPath?: string; famlrHome?: string },
 ): string {
   const base = resolveDefaultPrompt('executor.md', DEFAULT_EXECUTOR_FALLBACK, opts?.basePromptPath)
+  const paths = renderWorkspacePaths(wikiDir, opts?.famlrHome)
   const wiki = renderWikiIdentity(wikiDir)
   const policyText = renderPolicySection(policy)
   const ticketSection = [
@@ -107,7 +135,7 @@ export function composeExecutorPrompt(
     `- title: ${ticket.title}`,
     `- scope: ${ticket.scope}`,
   ].join('\n')
-  return [base, ticketSection, wiki, policyText].filter(Boolean).join('\n\n')
+  return [base, ticketSection, paths, wiki, policyText].filter(Boolean).join('\n\n')
 }
 
 /**

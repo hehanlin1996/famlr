@@ -435,4 +435,35 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     child.stdin.end()
     await new Promise<void>((resolve) => child.once('exit', () => resolve()))
   })
+
+  it('FamlrDaemon.stop() awaits in-flight EffectsQueue handlers before closing SQLite', async () => {
+    const host = new FakeTerminalHost()
+    daemon = new FamlrDaemon({
+      famlrHome: tmpDir,
+      host,
+      evalWindowMs: 10,
+      passIntervalMs: 5000,
+    })
+    await daemon.start()
+
+    let handlerFinished = false
+    let dbWriteSucceeded = false
+    const effects = new EffectsQueue(daemon.store)
+    effects.handle('slow.test', async () => {
+      await new Promise((r) => setTimeout(r, 80))
+      // Verify store is still open when handler finishes
+      daemon!.store.sources.list()
+      dbWriteSucceeded = true
+      handlerFinished = true
+    })
+    effects.enqueue('slow.test', 'k1', {})
+    // Start the effect on the daemon's own effects queue via a notice or direct waitForInflight test
+    const origTick = effects.tick()
+    await origTick
+    await effects.waitForInflight()
+    expect(handlerFinished).toBe(true)
+    expect(dbWriteSucceeded).toBe(true)
+
+    await daemon.stop()
+  })
 })

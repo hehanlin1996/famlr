@@ -63,7 +63,17 @@ const SubscriptionArgsSchema = z.object({
 })
 
 const QueryArgsSchema = z.object({
-  target: z.enum(['tickets', 'triggers', 'decisions', 'threads', 'ticket', 'sources', 'policy']),
+  target: z.enum([
+    'tickets',
+    'triggers',
+    'decisions',
+    'threads',
+    'ticket',
+    'sources',
+    'policy',
+    'outbox',
+    'versions',
+  ]),
   id: z.string().optional(),
   limit: z.number().int().positive().max(500).optional(),
   offset: z.number().int().nonnegative().optional(),
@@ -74,7 +84,7 @@ const QueryArgsSchema = z.object({
 
 const ConfigureArgsSchema = z.object({
   target: z.enum(['policy', 'source', 'deleteSource']),
-  policy: PolicyConfigSchema.optional(),
+  policy: PolicyConfigSchema.partial().optional(),
   source: SourceRecordSchema.optional(),
   id: z.string().optional(),
   actor: z.string().optional(),

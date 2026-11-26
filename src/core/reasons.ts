@@ -16,6 +16,7 @@ export type ReasonCode =
   | 'context_only'
   | 'handback'
   | 'paused'
+  | 'timeout'
   | 'other'
 
 export interface Reason {

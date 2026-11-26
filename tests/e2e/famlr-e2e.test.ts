@@ -200,6 +200,7 @@ describe('famlr E2E acceptance loops', () => {
 
     const host = new ScriptedTerminalHost(async (agentName, text, spec) => {
       if (agentName === 'famlr-main') {
+        expect(spec.cwd).toBe(path.join(home, 'wiki'))
         const triggerId = extractCandidateId(text)
         if (!triggerId) return
         if (text.includes('分析仓库架构')) {
@@ -228,14 +229,16 @@ describe('famlr E2E acceptance loops', () => {
       }
 
       if (agentName.startsWith('worker-')) {
-        expect(spec.cwd).toBeTruthy()
+        const ticketId = agentName.slice('worker-'.length)
+        const expectedWorkDir = path.join(home, 'work', `${ticketId}-arch-analysis`)
+        expect(spec.cwd).toBe(expectedWorkDir)
+        expect(fs.existsSync(expectedWorkDir)).toBe(true)
         workerTurnCount += 1
         if (workerTurnCount === 1) {
           // Initial assignment turn: keep working/waiting for follow-up
           return
         }
         // Follow-up turn: report ready + deliver final result
-        const ticketId = agentName.slice('worker-'.length)
         await client.rpc({
           method: 'report',
           ticketId,
