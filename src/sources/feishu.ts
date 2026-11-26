@@ -470,13 +470,20 @@ export class FeishuSourceDaemon {
     this.stopped = false
     await this.runStartupBackfill()
 
-    const messageConsumer = await this.spawnAndAwaitReady('im.message.receive_v1', (payload) =>
-      this.handleMessageEvent(payload),
-    )
-    const cardConsumer = await this.spawnAndAwaitReady('card.action.trigger', (payload) =>
-      this.handleCardActionEvent(payload),
-    )
-    this.consumers.push(messageConsumer, cardConsumer)
+    try {
+      const messageConsumer = await this.spawnAndAwaitReady('im.message.receive_v1', (payload) =>
+        this.handleMessageEvent(payload),
+      )
+      this.consumers.push(messageConsumer)
+
+      const cardConsumer = await this.spawnAndAwaitReady('card.action.trigger', (payload) =>
+        this.handleCardActionEvent(payload),
+      )
+      this.consumers.push(cardConsumer)
+    } catch (err) {
+      await this.stop()
+      throw err
+    }
 
     this.scheduleOutboxPoll()
   }
@@ -496,10 +503,14 @@ export class FeishuSourceDaemon {
         consumer.stdinKeepAlive.end()
       }
       const stdin = consumer.handle.stdin as
-        | (NodeJS.WritableStream & { writableEnded?: boolean; writableFinished?: boolean })
+        | (NodeJS.WritableStream & {
+            destroyed?: boolean
+            writableEnded?: boolean
+            writableFinished?: boolean
+          })
         | null
         | undefined
-      if (stdin && !stdin.writableEnded) {
+      if (stdin && !stdin.destroyed && !stdin.writableEnded) {
         stdin.end()
       }
       consumer.handle.kill('SIGTERM')
@@ -509,13 +520,18 @@ export class FeishuSourceDaemon {
       active.map(async (c) => {
         await c.exited
         const stdin = c.handle.stdin as
-          | (NodeJS.WritableStream & { writableFinished?: boolean })
+          | (NodeJS.WritableStream & { destroyed?: boolean; writableFinished?: boolean })
           | null
           | undefined
-        if (stdin && !stdin.writableFinished) {
+        if (stdin && !stdin.destroyed && !stdin.writableFinished) {
           await new Promise<void>((resolve) => {
-            stdin.once('finish', resolve)
-            stdin.once('close', resolve)
+            const done = () => {
+              clearTimeout(timer)
+              resolve()
+            }
+            const timer = setTimeout(done, 250)
+            stdin.once('finish', done)
+            stdin.once('close', done)
           })
         }
       }),
