@@ -36,15 +36,8 @@ export async function runLocalOutboxDrainer(
   const replies: string[] = []
 
   while (true) {
-    const claimed: OutboxRow[] = await client.claimOutbox('local', 20)
+    const claimed: OutboxRow[] = await client.claimOutbox('local', 20, opts.threadId)
     for (const row of claimed) {
-      if (opts.threadId && row.message.channel.thread.id !== opts.threadId) {
-        await client.settleOutbox(row.id, {
-          status: 'retry',
-          error: `Unmatched local thread ${row.message.channel.thread.id}`,
-        })
-        continue
-      }
       replies.push(row.message.text)
       await client.settleOutbox(row.id, { status: 'sent' })
     }
