@@ -88,7 +88,7 @@ function minutesInTimeZone(isoAt: string, timeZone?: string): number {
   return (hour % 24) * 60 + minute
 }
 
-function isInQuietHours(isoAt: string, quietHours: QuietHours): boolean {
+export function isInQuietHours(isoAt: string, quietHours: QuietHours): boolean {
   const current = minutesInTimeZone(isoAt, quietHours.timezone)
   const start = parseMinutes(quietHours.start)
   const end = parseMinutes(quietHours.end)
