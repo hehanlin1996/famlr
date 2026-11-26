@@ -11,7 +11,7 @@ import {
   type TicketInput,
   type Trigger,
 } from './model.ts'
-import { enqueueForEval, getOrCreateThread, type PartDeps } from './part.ts'
+import { enqueueForEval, getOrCreateThread, isHandedBackFromTicket, type PartDeps } from './part.ts'
 import type { Replies } from './replies.ts'
 
 function slugify(title: string): string {
@@ -332,7 +332,8 @@ export class Tickets {
         input.isOwner &&
         !input.readAt &&
         input.triggerId &&
-        !originSet.has(input.triggerId)
+        !originSet.has(input.triggerId) &&
+        !isHandedBackFromTicket(this.deps, ticketId, input.triggerId)
       ) {
         returnedTriggerIds.push(input.triggerId)
         returnedInputIds.add(input.id)

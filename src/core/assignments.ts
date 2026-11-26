@@ -8,7 +8,7 @@ import {
   type Ticket,
   type WorkerReport,
 } from './model.ts'
-import { enqueueForEval, updateDisposition, type PartDeps } from './part.ts'
+import { enqueueForEval, isHandedBackFromTicket, updateDisposition, type PartDeps } from './part.ts'
 import type { Replies } from './replies.ts'
 import { canRetry } from './stage.ts'
 import type { Tickets } from './tickets.ts'
@@ -207,6 +207,9 @@ export class Assignments {
 
   assignmentInterrupted(ticketId: string, assignmentId: string): void {
     const ticket = this.tickets.require(ticketId)
+    if (!liveTicket(ticket)) {
+      return
+    }
     const assignment = ticket.assignments.find((a) => a.id === assignmentId)
     if (!assignment) {
       throw new DomainError('invalidReport', `Unknown assignment ${assignmentId} on ticket ${ticketId}`)
@@ -218,7 +221,7 @@ export class Assignments {
 
     const undeliveredSet = new Set(ticket.undelivered)
     for (const input of ticket.inputs) {
-      if (!input.readAt) {
+      if (!input.readAt && !isHandedBackFromTicket(this.deps, ticketId, input.triggerId)) {
         input.deliveredAt = undefined
         if (!undeliveredSet.has(input.id)) {
           ticket.undelivered.push(input.id)
