@@ -19,7 +19,7 @@ export interface PaneInfo {
 
 export interface EnsureAgentPaneSpec {
   agentName: string
-  kind: 'claude' | 'codex'
+  kind: 'claude' | 'codex' | 'agy'
   cwd: string
   args: string[]
   env?: Record<string, string>
@@ -297,11 +297,11 @@ export class HerdrHost implements TerminalHost {
     return this.splitPane(spec)
   }
 
-  private async maybeAcceptClaudeTrustPrompt(
+  private async maybeAcceptTrustPrompt(
     spec: EnsureAgentPaneSpec,
     startResult: { stdout: string, stderr: string, exitCode: number },
   ): Promise<boolean> {
-    if (spec.kind !== 'claude') {
+    if (spec.kind !== 'claude' && spec.kind !== 'agy') {
       return false
     }
     const detail = `${startResult.stderr}\n${startResult.stdout}`
@@ -310,11 +310,13 @@ export class HerdrHost implements TerminalHost {
     }
     const rawOutput = await this.readOutput(spec.agentName, 40)
     const output = rawOutput.replaceAll(/\s+/g, ' ')
-    if (!/trust this folder|Quick safety check/i.test(output)) {
+    if (!/trust this folder|trust the contents of this project|Quick safety check/i.test(output)) {
       return false
     }
-    await this.sendKeys(spec.agentName, ['Down'])
-    await delay(150)
+    if (spec.kind === 'claude') {
+      await this.sendKeys(spec.agentName, ['Down'])
+      await delay(150)
+    }
     await this.sendKeys(spec.agentName, ['Enter'])
     for (let attempt = 0; attempt < 50; attempt += 1) {
       await delay(300)
@@ -381,7 +383,7 @@ export class HerdrHost implements TerminalHost {
       startArguments.push('--', ...spec.args)
     }
     const startResult = await this.runHerdr(startArguments, true)
-    if (startResult.exitCode !== 0 && !(await this.maybeAcceptClaudeTrustPrompt(spec, startResult))) {
+    if (startResult.exitCode !== 0 && !(await this.maybeAcceptTrustPrompt(spec, startResult))) {
       await this.closePane(paneId)
       const detail = startResult.stderr.trim() || startResult.stdout.trim() || `exit code ${startResult.exitCode}`
       throw new Error(`herdr --session ${this.sessionName} agent failed: ${detail}`)

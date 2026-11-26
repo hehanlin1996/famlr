@@ -133,6 +133,7 @@ function probeBinaries(shouldProbe: boolean): Record<string, boolean> {
     'herdr': hasBinary('herdr'),
     'claude': hasBinary('claude'),
     'codex': hasBinary('codex'),
+    'agy': hasBinary('agy'),
     'lark-cli': hasBinary('lark-cli'),
   }
 }
