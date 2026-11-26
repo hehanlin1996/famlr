@@ -1,0 +1,220 @@
+import type { SqliteStore } from './store.ts'
+
+/**
+ * Deferral token returned or thrown by an effect handler to reschedule without counting a failure.
+ */
+export class Later {
+  readonly delayMs?: number
+
+  constructor(delayMs?: number) {
+    this.delayMs = delayMs
+  }
+}
+
+export interface EffectContext {
+  id: number
+  kind: string
+  key: string
+  attempts: number
+}
+
+export type EffectRunner = (payload: unknown, ctx: EffectContext) => Promise<unknown> | unknown
+
+export interface EffectHandlerOptions {
+  concurrency?: number
+  baseDelayMs?: number
+  maxDelayMs?: number
+  maxAttempts?: number
+}
+
+interface RegisteredHandler {
+  runner: EffectRunner
+  concurrency: number
+  baseDelayMs: number
+  maxDelayMs: number
+  maxAttempts: number
+}
+
+interface EffectRow {
+  id: number
+  kind: string
+  key: string
+  payload: string
+  state: 'waiting' | 'running' | 'done' | 'dead'
+  attempts: number
+  available_at: number
+  last_error: string | null
+  created_at: number
+  updated_at: number
+}
+
+/**
+ * SQLite-backed durable effects queue with waiting-key coalescing, exponential backoff, and `Later` deferral.
+ */
+export class EffectsQueue {
+  private readonly store: SqliteStore
+  private readonly now: () => number
+  private readonly handlers = new Map<string, RegisteredHandler>()
+  private readonly runningCounts = new Map<string, number>()
+  private readonly inflight = new Set<Promise<void>>()
+
+  constructor(store: SqliteStore, opts?: { now?: () => number }) {
+    this.store = store
+    this.now = opts?.now ?? (() => Date.now())
+  }
+
+  /**
+   * Enqueues an effect. If a `'waiting'` row with the same `(kind, key)` already exists,
+   * updates its payload in place without changing its queue position.
+   */
+  enqueue(kind: string, key: string, payload: unknown, opts?: { delayMs?: number }): number {
+    const ts = this.now()
+    const availableAt = ts + (opts?.delayMs ?? 0)
+    const json = JSON.stringify(payload ?? null)
+
+    return this.store.atomic(() => {
+      const existing = this.store.db
+        .prepare("SELECT id FROM effects WHERE kind = ? AND key = ? AND state = 'waiting' ORDER BY id ASC LIMIT 1")
+        .get(kind, key) as { id: number } | undefined
+
+      if (existing) {
+        this.store.db
+          .prepare('UPDATE effects SET payload = ?, available_at = MIN(available_at, ?), updated_at = ? WHERE id = ?')
+          .run(json, availableAt, ts, existing.id)
+        return existing.id
+      }
+
+      const res = this.store.db
+        .prepare(
+          `INSERT INTO effects (kind, key, payload, state, attempts, available_at, created_at, updated_at)
+           VALUES (?, ?, ?, 'waiting', 0, ?, ?, ?)`,
+        )
+        .run(kind, key, json, availableAt, ts, ts)
+      return Number(res.lastInsertRowid)
+    })
+  }
+
+  /**
+   * Registers a handler for `kind`.
+   */
+  handle(kind: string, runner: EffectRunner, opts: EffectHandlerOptions = {}): void {
+    this.handlers.set(kind, {
+      runner,
+      concurrency: opts.concurrency ?? 1,
+      baseDelayMs: opts.baseDelayMs ?? 1000,
+      maxDelayMs: opts.maxDelayMs ?? 60_000,
+      maxAttempts: opts.maxAttempts ?? 5,
+    })
+  }
+
+  /**
+   * Claims and starts all currently eligible `'waiting'` effects up to each handler's concurrency limit.
+   * Returns the number of effects started.
+   */
+  async tick(): Promise<number> {
+    const ts = this.now()
+    let started = 0
+
+    for (const [kind, handler] of this.handlers) {
+      const active = this.runningCounts.get(kind) ?? 0
+      const capacity = handler.concurrency - active
+      if (capacity <= 0) {
+        continue
+      }
+
+      const claimed = this.store.atomic(() => {
+        const rows = this.store.db
+          .prepare(
+            `SELECT * FROM effects
+             WHERE state = 'waiting' AND kind = ? AND available_at <= ?
+             ORDER BY available_at ASC, id ASC
+             LIMIT ?`,
+          )
+          .all(kind, ts, capacity) as unknown as EffectRow[]
+
+        for (const row of rows) {
+          this.store.db
+            .prepare("UPDATE effects SET state = 'running', updated_at = ? WHERE id = ?")
+            .run(ts, row.id)
+        }
+        return rows
+      })
+
+      for (const row of claimed) {
+        started += 1
+        this.runningCounts.set(kind, (this.runningCounts.get(kind) ?? 0) + 1)
+        const task = this.runRow(row, handler).finally(() => {
+          this.runningCounts.set(kind, Math.max(0, (this.runningCounts.get(kind) ?? 1) - 1))
+          this.inflight.delete(task)
+        })
+        this.inflight.add(task)
+      }
+    }
+
+    return started
+  }
+
+  private async runRow(row: EffectRow, handler: RegisteredHandler): Promise<void> {
+    const payload = JSON.parse(row.payload) as unknown
+    try {
+      const result = await handler.runner(payload, {
+        id: row.id,
+        kind: row.kind,
+        key: row.key,
+        attempts: row.attempts,
+      })
+
+      if (result instanceof Later || result === Later) {
+        const delayMs = result instanceof Later ? (result.delayMs ?? handler.baseDelayMs) : handler.baseDelayMs
+        const ts = this.now()
+        this.store.db
+          .prepare("UPDATE effects SET state = 'waiting', available_at = ?, updated_at = ? WHERE id = ?")
+          .run(ts + delayMs, ts, row.id)
+        return
+      }
+
+      const ts = this.now()
+      this.store.db
+        .prepare("UPDATE effects SET state = 'done', last_error = NULL, updated_at = ? WHERE id = ?")
+        .run(ts, row.id)
+    } catch (error) {
+      if (error instanceof Later) {
+        const delayMs = error.delayMs ?? handler.baseDelayMs
+        const ts = this.now()
+        this.store.db
+          .prepare("UPDATE effects SET state = 'waiting', available_at = ?, updated_at = ? WHERE id = ?")
+          .run(ts + delayMs, ts, row.id)
+        return
+      }
+
+      const nextAttempts = row.attempts + 1
+      const ts = this.now()
+      const message = error instanceof Error ? error.message : String(error)
+      if (nextAttempts >= handler.maxAttempts) {
+        this.store.db
+          .prepare("UPDATE effects SET state = 'dead', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?")
+          .run(nextAttempts, message, ts, row.id)
+      } else {
+        const backoff = Math.min(handler.maxDelayMs, handler.baseDelayMs * 2 ** (nextAttempts - 1))
+        this.store.db
+          .prepare(
+            "UPDATE effects SET state = 'waiting', attempts = ?, available_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
+          )
+          .run(nextAttempts, ts + backoff, message, ts, row.id)
+      }
+    }
+  }
+
+  /**
+   * Waits for all in-flight effects (and any newly ready effects) to complete.
+   */
+  async drain(): Promise<void> {
+    while (true) {
+      await this.tick()
+      if (this.inflight.size === 0) {
+        break
+      }
+      await Promise.all([...this.inflight])
+    }
+  }
+}
