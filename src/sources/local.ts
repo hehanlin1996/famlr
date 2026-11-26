@@ -1,6 +1,6 @@
-import { randomUUID } from 'node:crypto'
 import type { BusClient } from '../bus/client.ts'
 import type { OutboxRow } from '../store/index.ts'
+import { randomUUID } from 'node:crypto'
 
 export interface SendLocalMessageOptions {
   threadId?: string
@@ -17,8 +17,8 @@ export interface LocalOutboxDrainerOptions {
   stopOnFirstReply?: boolean
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+async function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
 }
 
 /**
@@ -27,22 +27,22 @@ function sleep(ms: number): Promise<void> {
  */
 export async function runLocalOutboxDrainer(
   client: BusClient,
-  opts: LocalOutboxDrainerOptions = {},
+  options: LocalOutboxDrainerOptions = {},
 ): Promise<string[]> {
-  const timeoutMs = opts.timeoutMs ?? 5_000
-  const pollIntervalMs = opts.pollIntervalMs ?? 50
-  const stopOnFirstReply = opts.stopOnFirstReply ?? true
+  const timeoutMs = options.timeoutMs ?? 5000
+  const pollIntervalMs = options.pollIntervalMs ?? 50
+  const isStopOnFirstReply = options.stopOnFirstReply ?? true
   const deadline = Date.now() + timeoutMs
   const replies: string[] = []
 
   while (true) {
-    const claimed: OutboxRow[] = await client.claimOutbox('local', 20, opts.threadId)
+    const claimed: OutboxRow[] = await client.claimOutbox('local', 20, options.threadId)
     for (const row of claimed) {
       replies.push(row.message.text)
       await client.settleOutbox(row.id, { status: 'sent' })
     }
 
-    if (stopOnFirstReply && replies.length > 0) {
+    if (isStopOnFirstReply && replies.length > 0) {
       return replies
     }
 
@@ -62,20 +62,20 @@ export async function runLocalOutboxDrainer(
 export async function sendLocalMessage(
   client: BusClient,
   text: string,
-  opts: SendLocalMessageOptions = {},
-): Promise<{ triggerId: string; replies: string[] }> {
-  const threadId = opts.threadId ?? `local-${randomUUID()}`
+  options: SendLocalMessageOptions = {},
+): Promise<{ triggerId: string, replies: string[] }> {
+  const threadId = options.threadId ?? `local-${randomUUID()}`
   const triggerId = `local-${randomUUID()}`
   const thread = { source: 'local', id: threadId }
 
-  const res = await client.submitTrigger({
+  const result = await client.submitTrigger({
     id: triggerId,
     source: 'local',
     threads: [thread],
     actor: {
       source: 'local',
-      id: opts.actorId ?? 'owner',
-      name: opts.actorName ?? 'Owner',
+      id: options.actorId ?? 'owner',
+      name: options.actorName ?? 'Owner',
     },
     isOwner: true,
     strength: 'explicit',
@@ -89,15 +89,15 @@ export async function sendLocalMessage(
     meta: {},
   })
 
-  if (opts.waitTimeoutMs === 0) {
-    return { triggerId: res.id, replies: [] }
+  if (options.waitTimeoutMs === 0) {
+    return { triggerId: result.id, replies: [] }
   }
 
   const replies = await runLocalOutboxDrainer(client, {
     threadId,
-    timeoutMs: opts.waitTimeoutMs ?? 5_000,
-    pollIntervalMs: opts.pollIntervalMs,
+    timeoutMs: options.waitTimeoutMs ?? 5000,
+    pollIntervalMs: options.pollIntervalMs,
   })
 
-  return { triggerId: res.id, replies }
+  return { triggerId: result.id, replies }
 }

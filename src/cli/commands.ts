@@ -1,102 +1,124 @@
+import type { Ticket } from '../core/index.ts'
+import type { PageResult, PolicyConfig, SourceRecord, VersionEntry } from '../store/index.ts'
+import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 import { BusClient } from '../bus/client.ts'
-import type { Ticket } from '../core/index.ts'
 import { FamlrDaemon } from '../daemon/daemon.ts'
 import { runCronSourceCli } from '../sources/cron.ts'
 import { runFeishuSourceCli } from '../sources/feishu.ts'
 import { sendLocalMessage } from '../sources/local.ts'
 import {
   openSqliteStore,
-  type PageResult,
-  type PolicyConfig,
-  type SourceRecord,
-  type VersionEntry,
+
 } from '../store/index.ts'
 
-export function resolveFamlrHome(homeDir?: string): string {
-  return path.resolve(homeDir ?? process.env.FAMLR_HOME ?? path.join(os.homedir(), '.famlr'))
+export function resolveFamlrHome(homeDirectory?: string): string {
+  return path.resolve(homeDirectory ?? process.env.FAMLR_HOME ?? path.join(os.homedir(), '.famlr'))
 }
 
 export function resolveSocketPath(famlrHome: string): string {
   return process.env.FAMLR_SOCKET ?? path.join(famlrHome, 'famlr.sock')
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
+async function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
 }
 
 function isProcessAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false
+  if (!Number.isSafeInteger(pid) || pid <= 0)
+    return false
   try {
     process.kill(pid, 0)
     return true
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+  catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
   }
 }
 
-async function tryBusRpc<T>(famlrHome: string, req: Parameters<BusClient['rpc']>[0]): Promise<T | undefined> {
+function resolveExecutable(command: string): string | undefined {
+  const pathValue = process.env.PATH ?? ''
+  for (const directory of pathValue.split(path.delimiter)) {
+    if (directory === '') {
+      continue
+    }
+    const candidate = path.join(directory, command)
+    if (fs.existsSync(candidate)) {
+      return candidate
+    }
+  }
+  return undefined
+}
+
+async function tryBusRpc<T>(famlrHome: string, request: Parameters<BusClient['rpc']>[0]): Promise<T | undefined> {
   const socketPath = resolveSocketPath(famlrHome)
-  if (!fs.existsSync(socketPath)) return undefined
+  if (!fs.existsSync(socketPath))
+    return undefined
   const client = new BusClient(socketPath)
   try {
-    return await client.rpc<T>(req)
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code
+    return await client.rpc<T>(request)
+  }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
     if (code === 'ENOENT' || code === 'ECONNREFUSED') {
       return undefined
     }
-    throw err
+    throw error
   }
 }
 
-function withStore<T>(famlrHome: string, fn: (store: ReturnType<typeof openSqliteStore>) => T): T {
-  const dbPath = path.join(famlrHome, 'state.db')
-  const store = openSqliteStore(dbPath)
+function withStore<T>(famlrHome: string, function_: (store: ReturnType<typeof openSqliteStore>) => T): T {
+  const databasePath = path.join(famlrHome, 'state.db')
+  const store = openSqliteStore(databasePath)
   try {
-    return fn(store)
-  } finally {
+    return function_(store)
+  }
+  finally {
     store.close()
   }
 }
 
-export async function runSendCommand(opts: {
+export async function runSendCommand(options: {
   famlrHome: string
   text: string
   threadId?: string
   wait?: boolean
   timeoutMs?: number
-}): Promise<{ triggerId: string; replies: string[] }> {
-  const client = new BusClient(resolveSocketPath(opts.famlrHome))
-  return sendLocalMessage(client, opts.text, {
-    threadId: opts.threadId,
-    waitTimeoutMs: opts.wait === false ? 0 : (opts.timeoutMs ?? 15_000),
+}): Promise<{ triggerId: string, replies: string[] }> {
+  const client = new BusClient(resolveSocketPath(options.famlrHome))
+  return sendLocalMessage(client, options.text, {
+    threadId: options.threadId,
+    waitTimeoutMs: options.wait === false ? 0 : (options.timeoutMs ?? 15_000),
   })
 }
 
-export async function ticketsList(famlrHome: string, ended?: boolean): Promise<PageResult<Ticket>> {
-  const rpcRes = await tryBusRpc<PageResult<Ticket>>(famlrHome, {
+export async function ticketsList(famlrHome: string, isEnded?: boolean): Promise<PageResult<Ticket>> {
+  const rpcResponse = await tryBusRpc<PageResult<Ticket>>(famlrHome, {
     method: 'query',
     target: 'tickets',
-    ...(ended !== undefined ? { ended } : {}),
+    ...((isEnded !== undefined) && { ended: isEnded }),
   })
-  if (rpcRes) return rpcRes
-  return withStore(famlrHome, (store) => store.query.tickets({ ended }))
+  if (rpcResponse)
+    return rpcResponse
+  return withStore(famlrHome, store => store.query.tickets({ ended: isEnded }))
 }
 
 export async function ticketsShow(famlrHome: string, id: string): Promise<Ticket> {
-  const rpcRes = await tryBusRpc<Ticket>(famlrHome, {
+  const rpcResponse = await tryBusRpc<Ticket>(famlrHome, {
     method: 'query',
     target: 'ticket',
     id,
   })
-  if (rpcRes) return rpcRes
+  if (rpcResponse)
+    return rpcResponse
   return withStore(famlrHome, (store) => {
     const ticket = store.tickets.get(id)
-    if (!ticket) throw new Error(`Unknown ticket: ${id}`)
+    if (!ticket)
+      throw new Error(`Unknown ticket: ${id}`)
     return ticket
   })
 }
@@ -121,18 +143,20 @@ export async function ticketsRetry(famlrHome: string, id: string): Promise<unkno
 }
 
 export async function sourcesList(famlrHome: string): Promise<SourceRecord[]> {
-  const rpcRes = await tryBusRpc<{ items: SourceRecord[] }>(famlrHome, {
+  const rpcResponse = await tryBusRpc<{ items: SourceRecord[] }>(famlrHome, {
     method: 'query',
     target: 'sources',
   })
-  if (rpcRes) return rpcRes.items
-  return withStore(famlrHome, (store) => store.sources.list())
+  if (rpcResponse)
+    return rpcResponse.items
+  return withStore(famlrHome, store => store.sources.list())
 }
 
 export async function sourcesShow(famlrHome: string, id: string): Promise<SourceRecord> {
   const items = await sourcesList(famlrHome)
-  const found = items.find((s) => s.id === id)
-  if (!found) throw new Error(`Unknown source: ${id}`)
+  const found = items.find(s => s.id === id)
+  if (!found)
+    throw new Error(`Unknown source: ${id}`)
   return found
 }
 
@@ -147,15 +171,16 @@ export function sourcesLogs(famlrHome: string, id: string, lines = 100): string 
   return split.slice(-safeLines).join('\n')
 }
 
-async function setSourceEnabled(famlrHome: string, id: string, enabled: boolean): Promise<SourceRecord> {
+async function setSourceEnabled(famlrHome: string, id: string, isEnabled: boolean): Promise<SourceRecord> {
   const existing = await sourcesShow(famlrHome, id)
-  const updated: SourceRecord = { ...existing, enabled }
-  const rpcRes = await tryBusRpc<{ ok: true; source: SourceRecord }>(famlrHome, {
+  const updated: SourceRecord = { ...existing, enabled: isEnabled }
+  const rpcResponse = await tryBusRpc<{ ok: true, source: SourceRecord }>(famlrHome, {
     method: 'configure',
     target: 'source',
     source: updated,
   })
-  if (rpcRes) return rpcRes.source
+  if (rpcResponse)
+    return rpcResponse.source
   return withStore(famlrHome, (store) => {
     store.sources.save(updated)
     return updated
@@ -171,72 +196,78 @@ export async function sourcesDisable(famlrHome: string, id: string): Promise<Sou
 }
 
 export async function policyShow(famlrHome: string): Promise<VersionEntry<PolicyConfig>> {
-  const rpcRes = await tryBusRpc<VersionEntry<PolicyConfig> | null>(famlrHome, {
+  const rpcResponse = await tryBusRpc<VersionEntry<PolicyConfig> | null>(famlrHome, {
     method: 'query',
     target: 'policy',
   })
-  if (rpcRes) return rpcRes
+  if (rpcResponse)
+    return rpcResponse
   return withStore(famlrHome, (store) => {
     const current = store.policyVersions.current()
-    if (!current) throw new Error('Policy has not been initialized; run `famlr init` first.')
+    if (!current)
+      throw new Error('Policy has not been initialized; run `famlr init` first.')
     return current
   })
 }
 
 export function policyHistory(famlrHome: string, limit = 20): VersionEntry<PolicyConfig>[] {
-  return withStore(famlrHome, (store) => store.policyVersions.history(limit))
+  return withStore(famlrHome, store => store.policyVersions.history(limit))
 }
 
 async function updatePolicy(
   famlrHome: string,
-  updater: (prev: PolicyConfig) => PolicyConfig,
+  updater: (previous: PolicyConfig) => PolicyConfig,
   actor: string,
 ): Promise<VersionEntry<PolicyConfig>> {
   const current = await policyShow(famlrHome)
   const next = updater(current.value)
-  const rpcRes = await tryBusRpc<VersionEntry<PolicyConfig>>(famlrHome, {
+  const rpcResponse = await tryBusRpc<VersionEntry<PolicyConfig>>(famlrHome, {
     method: 'configure',
     target: 'policy',
     policy: next,
     actor,
   })
-  if (rpcRes) return rpcRes
-  return withStore(famlrHome, (store) => store.policyVersions.save(next, actor))
+  if (rpcResponse)
+    return rpcResponse
+  return withStore(famlrHome, store => store.policyVersions.save(next, actor))
 }
 
 export async function policyPause(famlrHome: string): Promise<VersionEntry<PolicyConfig>> {
-  return updatePolicy(famlrHome, (prev) => ({ ...prev, paused: true }), 'cli:pause')
+  return updatePolicy(famlrHome, previous => ({ ...previous, paused: true }), 'cli:pause')
 }
 
 export async function policyResume(famlrHome: string): Promise<VersionEntry<PolicyConfig>> {
-  return updatePolicy(famlrHome, (prev) => ({ ...prev, paused: false }), 'cli:resume')
+  return updatePolicy(famlrHome, previous => ({ ...previous, paused: false }), 'cli:resume')
 }
 
 export async function policyRollback(famlrHome: string, revision: number): Promise<VersionEntry<PolicyConfig>> {
   const history = policyHistory(famlrHome, 500)
-  const target = history.find((entry) => entry.revision === revision)
+  const target = history.find(entry => entry.revision === revision)
   if (!target) {
     throw new Error(`Unknown policy revision: ${revision}`)
   }
-  const rpcRes = await tryBusRpc<VersionEntry<PolicyConfig>>(famlrHome, {
+  const rpcResponse = await tryBusRpc<VersionEntry<PolicyConfig>>(famlrHome, {
     method: 'configure',
     target: 'policy',
     policy: target.value,
     actor: `cli:rollback:${revision}`,
   })
-  if (rpcRes) return rpcRes
-  return withStore(famlrHome, (store) => store.policyVersions.rollback(revision, `cli:rollback:${revision}`))
+  if (rpcResponse)
+    return rpcResponse
+  return withStore(famlrHome, store => store.policyVersions.rollback(revision, `cli:rollback:${revision}`))
 }
 
 export async function daemonStatus(famlrHome: string): Promise<Record<string, unknown>> {
-  const rpcRes = await tryBusRpc<Record<string, unknown>>(famlrHome, { method: 'daemonStatus' })
-  if (rpcRes) return { running: true, ...rpcRes }
+  const rpcResponse = await tryBusRpc<Record<string, unknown>>(famlrHome, { method: 'daemonStatus' })
+  if (rpcResponse)
+    return { running: true, ...rpcResponse }
 
   const lockPath = path.join(famlrHome, 'famlr.lock')
   let pid: number | undefined
   if (fs.existsSync(lockPath)) {
     const raw = Number(fs.readFileSync(lockPath, 'utf8').trim())
-    if (isProcessAlive(raw)) pid = raw
+    if (isProcessAlive(raw))
+      pid = raw
   }
   return {
     running: false,
@@ -250,10 +281,11 @@ export async function daemonStartForeground(famlrHome: string): Promise<void> {
   const daemon = new FamlrDaemon({ famlrHome })
   await daemon.start()
   await new Promise<void>((resolve) => {
-    let stopping = false
-    const shutdown = () => {
-      if (stopping) return
-      stopping = true
+    let isStopping = false
+    const shutdown = (): void => {
+      if (isStopping)
+        return
+      isStopping = true
       void daemon.stop().finally(resolve)
     }
     process.once('SIGINT', shutdown)
@@ -263,7 +295,7 @@ export async function daemonStartForeground(famlrHome: string): Promise<void> {
 
 export async function daemonStartBackground(famlrHome: string, cliEntryPath: string): Promise<Record<string, unknown>> {
   const current = await daemonStatus(famlrHome)
-  if (current.running) {
+  if (current.running === true) {
     return current
   }
 
@@ -280,14 +312,15 @@ export async function daemonStartBackground(famlrHome: string, cliEntryPath: str
       },
     )
     child.unref()
-  } finally {
+  }
+  finally {
     fs.closeSync(logFd)
   }
 
-  const deadline = Date.now() + 5_000
+  const deadline = Date.now() + 5000
   while (Date.now() < deadline) {
     const status = await daemonStatus(famlrHome)
-    if (status.running) {
+    if (status.running === true) {
       return status
     }
     await sleep(50)
@@ -295,7 +328,7 @@ export async function daemonStartBackground(famlrHome: string, cliEntryPath: str
   throw new Error('Timed out waiting for famlr daemon to start')
 }
 
-export async function daemonStop(famlrHome: string): Promise<{ stopped: boolean; pid?: number }> {
+export async function daemonStop(famlrHome: string): Promise<{ stopped: boolean, pid?: number }> {
   const lockPath = path.join(famlrHome, 'famlr.lock')
   if (!fs.existsSync(lockPath)) {
     return { stopped: false }
@@ -304,13 +337,14 @@ export async function daemonStop(famlrHome: string): Promise<{ stopped: boolean;
   if (!isProcessAlive(pid)) {
     try {
       fs.unlinkSync(lockPath)
-    } catch {
+    }
+    catch {
       // ignore
     }
     return { stopped: false }
   }
   process.kill(pid, 'SIGTERM')
-  const deadline = Date.now() + 5_000
+  const deadline = Date.now() + 5000
   while (Date.now() < deadline) {
     if (!isProcessAlive(pid)) {
       return { stopped: true, pid }
@@ -321,109 +355,163 @@ export async function daemonStop(famlrHome: string): Promise<{ stopped: boolean;
 }
 
 export async function attachAgent(target = 'main', sessionName = 'famlr'): Promise<number> {
-  const agentName =
-    target === 'main' ? 'famlr-main' : target.startsWith('worker-') ? target : `worker-${target}`
+  let agentName = `worker-${target}`
+  if (target === 'main') {
+    agentName = 'famlr-main'
+  }
+  else if (target.startsWith('worker-')) {
+    agentName = target
+  }
+  const herdrBin = resolveExecutable('herdr')
+  if (herdrBin === undefined) {
+    throw new Error('herdr executable not found in PATH')
+  }
   return new Promise<number>((resolve, reject) => {
-    const child = spawn('herdr', ['--session', sessionName, 'agent', 'attach', agentName], {
+    const child = spawn(herdrBin, ['--session', sessionName, 'agent', 'attach', agentName], {
       stdio: 'inherit',
     })
     child.once('error', reject)
-    child.once('exit', (code) => resolve(code ?? 0))
+    child.once('exit', code => resolve(code ?? 0))
   })
 }
 
 function extractSessionIdFromJson(raw: string): string | undefined {
   const trimmed = raw.trim()
-  if (!trimmed.startsWith('{')) return undefined
+  if (!trimmed.startsWith('{'))
+    return undefined
   try {
     const parsed = JSON.parse(trimmed) as Record<string, unknown>
     const candidate = parsed.session_id ?? parsed.sessionId ?? parsed['thread-id'] ?? parsed.threadId
     return typeof candidate === 'string' && candidate.length > 0 ? candidate : undefined
-  } catch {
+  }
+  catch {
     return undefined
   }
 }
 
 async function readOptionalStdin(timeoutMs = 50): Promise<string> {
-  if (process.stdin.isTTY) return ''
+  if (process.stdin.isTTY)
+    return ''
   return new Promise((resolve) => {
     const chunks: Buffer[] = []
-    let settled = false
-    const finish = () => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      process.stdin.off('data', onData)
-      process.stdin.off('end', onEnd)
-      process.stdin.off('error', onEnd)
-      resolve(Buffer.concat(chunks).toString('utf8'))
-    }
-    const onData = (chunk: Buffer | string) => {
+    let isSettled = false
+    let timer: NodeJS.Timeout | undefined
+
+    const onData = (chunk: Buffer | string): void => {
       chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
     }
-    const onEnd = () => finish()
-    const timer = setTimeout(finish, timeoutMs)
+
+    const finish = (): void => {
+      if (isSettled)
+        return
+      isSettled = true
+      if (timer) {
+        clearTimeout(timer)
+      }
+      process.stdin.off('data', onData)
+      process.stdin.off('end', finish)
+      process.stdin.off('error', finish)
+      resolve(Buffer.concat(chunks).toString('utf8'))
+    }
+
+    timer = setTimeout(finish, timeoutMs)
     process.stdin.on('data', onData)
-    process.stdin.once('end', onEnd)
-    process.stdin.once('error', onEnd)
+    process.stdin.once('end', finish)
+    process.stdin.once('error', finish)
     process.stdin.resume()
   })
+}
+
+const HOOK_EVENT_FLAGS = new Map<string, 'agentName' | 'event' | 'sessionId'>([
+  ['--agent', 'agentName'],
+  ['--event', 'event'],
+  ['--session-id', 'sessionId'],
+])
+
+function parseHookEventArguments(arguments_: string[]): {
+  agentName: string
+  event: string
+  sessionId?: string
+  positional: string[]
+} {
+  const result: {
+    agentName: string
+    event: string
+    sessionId?: string
+    positional: string[]
+  } = {
+    agentName: 'famlr-main',
+    event: 'stop',
+    positional: [],
+  }
+  for (let index = 0; index < arguments_.length; index += 1) {
+    const argument = arguments_[index]
+    const field = HOOK_EVENT_FLAGS.get(argument)
+    const nextArgument = arguments_.at(index + 1)
+    if (field !== undefined && nextArgument !== undefined && nextArgument !== '') {
+      result[field] = nextArgument
+      index += 1
+    }
+    else {
+      result.positional.push(argument)
+    }
+  }
+  return result
+}
+
+async function resolveHookSessionId(
+  explicitSessionId: string | undefined,
+  positional: string[],
+): Promise<string | undefined> {
+  if (explicitSessionId !== undefined && explicitSessionId !== '') {
+    return explicitSessionId
+  }
+  for (const argument of positional) {
+    const extracted = extractSessionIdFromJson(argument)
+    if (extracted !== undefined && extracted !== '') {
+      return extracted
+    }
+  }
+  const stdinText = await readOptionalStdin()
+  if (stdinText !== '') {
+    return extractSessionIdFromJson(stdinText)
+  }
+  return undefined
+}
+
+async function runHookEventCommand(famlrHome: string, arguments_: string[]): Promise<number> {
+  const parsed = parseHookEventArguments(arguments_)
+  const sessionId = await resolveHookSessionId(parsed.sessionId, parsed.positional)
+  const client = new BusClient(resolveSocketPath(famlrHome))
+  await client.rpc({
+    method: 'hookEvent',
+    event: {
+      agentName: parsed.agentName,
+      event: parsed.event,
+      ...(sessionId !== undefined && sessionId !== '' && { sessionId }),
+      at: new Date().toISOString(),
+    },
+  })
+  return 0
 }
 
 export async function runInternalCommand(
   famlrHome: string,
   subcommand: string,
-  args: string[],
+  arguments_: string[],
 ): Promise<number> {
   switch (subcommand) {
     case 'hook-event': {
-      let agentName = 'famlr-main'
-      let event = 'stop'
-      let sessionId: string | undefined
-      const positional: string[] = []
-      for (let i = 0; i < args.length; i += 1) {
-        if (args[i] === '--agent' && args[i + 1]) {
-          agentName = args[i + 1]
-          i += 1
-        } else if (args[i] === '--event' && args[i + 1]) {
-          event = args[i + 1]
-          i += 1
-        } else if (args[i] === '--session-id' && args[i + 1]) {
-          sessionId = args[i + 1]
-          i += 1
-        } else {
-          positional.push(args[i])
-        }
-      }
-      if (!sessionId) {
-        for (const arg of positional) {
-          sessionId = extractSessionIdFromJson(arg)
-          if (sessionId) break
-        }
-      }
-      if (!sessionId) {
-        const stdinText = await readOptionalStdin()
-        if (stdinText) {
-          sessionId = extractSessionIdFromJson(stdinText)
-        }
-      }
-      const client = new BusClient(resolveSocketPath(famlrHome))
-      await client.rpc({
-        method: 'hookEvent',
-        event: {
-          agentName,
-          event,
-          ...(sessionId ? { sessionId } : {}),
-          at: new Date().toISOString(),
-        },
-      })
-      return 0
+      return runHookEventCommand(famlrHome, arguments_)
     }
-    case 'source-cron':
-      return runCronSourceCli(args)
-    case 'source-feishu':
-      return runFeishuSourceCli(args)
-    default:
+    case 'source-cron': {
+      return runCronSourceCli(arguments_)
+    }
+    case 'source-feishu': {
+      return runFeishuSourceCli(arguments_)
+    }
+    default: {
       throw new Error(`Unknown internal command: ${subcommand}`)
+    }
   }
 }

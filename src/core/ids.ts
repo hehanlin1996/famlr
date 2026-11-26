@@ -1,5 +1,5 @@
+import type { ThreadReference } from './model.ts'
 import { createHash } from 'node:crypto'
-import type { ThreadRef } from './model.ts'
 
 /**
  * Computes a deterministic, URL- and filename-safe ID from the given parts.
@@ -10,7 +10,7 @@ export function key(...parts: string[]): string {
     digest.update(`${part.length}:${part}\0`)
   }
   const hash = digest.digest('hex').slice(0, 16)
-  const prefix = parts[0]?.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16)
+  const prefix = parts[0]?.replaceAll(/[^\w-]/g, '').slice(0, 16)
   return prefix ? `${prefix}_${hash}` : hash
 }
 
@@ -28,6 +28,6 @@ export function isoTime(value: string): string {
 /**
  * Computes the canonical storage key for a thread reference.
  */
-export function threadKey(ref: ThreadRef): string {
-  return key('thread', ref.source, ref.id)
+export function threadKey(reference: ThreadReference): string {
+  return key('thread', reference.source, reference.id)
 }

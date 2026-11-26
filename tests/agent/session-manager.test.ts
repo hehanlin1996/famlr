@@ -1,3 +1,12 @@
+import type {
+  AgentPaneState,
+  EnsureAgentPaneSpec,
+  PaneInfo,
+  PaneMetadata,
+  TerminalHost,
+} from '../../src/agent/terminal-host.ts'
+import type { ChannelReference, Trigger } from '../../src/core/index.ts'
+import type { PolicyConfig, SqliteStore } from '../../src/store/index.ts'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -10,22 +19,15 @@ import {
   formatWorkerEnvelope,
 } from '../../src/agent/prompt-composer.ts'
 import { SessionManager } from '../../src/agent/session-manager.ts'
-import type {
-  AgentPaneState,
-  EnsureAgentPaneSpec,
-  PaneInfo,
-  PaneMetadata,
-  TerminalHost,
-} from '../../src/agent/terminal-host.ts'
-import { Engine, type ChannelRef, type Trigger } from '../../src/core/index.ts'
+import { Engine } from '../../src/core/index.ts'
 import {
   buildPolicyView,
   DurableOutbox,
   EffectsQueue,
   openSqliteStore,
+
   PolicyConfigSchema,
-  type PolicyConfig,
-  type SqliteStore,
+
 } from '../../src/store/index.ts'
 
 interface RecordedPrompt {
@@ -34,14 +36,14 @@ interface RecordedPrompt {
 }
 
 class FakeTerminalHost implements TerminalHost {
+  private paneSeq = 0
   sessionEnsured = false
   panes = new Map<string, PaneInfo>()
   specs = new Map<string, EnsureAgentPaneSpec>()
   submittedPrompts: RecordedPrompt[] = []
-  sentKeys: Array<{ agentName: string; keys: string[] }> = []
+  sentKeys: Array<{ agentName: string, keys: string[] }> = []
   closedPanes: string[] = []
-  metadataUpdates: Array<{ paneId: string; meta: PaneMetadata }> = []
-  private paneSeq = 0
+  metadataUpdates: Array<{ paneId: string, meta: PaneMetadata }> = []
 
   async ensureSession(): Promise<void> {
     this.sessionEnsured = true
@@ -101,7 +103,7 @@ class FakeTerminalHost implements TerminalHost {
 
   async closePane(paneId: string): Promise<void> {
     this.closedPanes.push(paneId)
-    for (const [agentName, pane] of this.panes.entries()) {
+    for (const [agentName, pane] of this.panes) {
       if (pane.paneId === paneId) {
         this.panes.delete(agentName)
       }
@@ -120,11 +122,11 @@ class FakeTerminalHost implements TerminalHost {
   }
 }
 
-describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
-  let tmpDir: string
-  let wikiDir: string
-  let runtimeDir: string
-  let dbPath: string
+describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
+  let temporaryDirectory: string
+  let wikiDirectory: string
+  let runtimeDirectory: string
+  let databasePath: string
   let store: SqliteStore
   let effects: EffectsQueue
   let outbox: DurableOutbox
@@ -132,25 +134,25 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
   let policy: PolicyConfig
   let nowMs: number
 
-  const ownerChannel: ChannelRef = {
+  const ownerChannel: ChannelReference = {
     source: 'feishu',
     thread: { source: 'feishu', id: 'oc_owner_chat' },
   }
 
   beforeEach(() => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-agent-test-'))
-    wikiDir = path.join(tmpDir, 'wiki')
-    runtimeDir = path.join(tmpDir, 'runtime')
-    dbPath = path.join(tmpDir, 'famlr.db')
-    fs.mkdirSync(wikiDir, { recursive: true })
-    fs.mkdirSync(runtimeDir, { recursive: true })
+    temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-agent-test-'))
+    wikiDirectory = path.join(temporaryDirectory, 'wiki')
+    runtimeDirectory = path.join(temporaryDirectory, 'runtime')
+    databasePath = path.join(temporaryDirectory, 'famlr.db')
+    fs.mkdirSync(wikiDirectory, { recursive: true })
+    fs.mkdirSync(runtimeDirectory, { recursive: true })
 
-    fs.writeFileSync(path.join(wikiDir, 'IDENTITY.md'), '# Famlr\nPersonal chief-of-staff.', 'utf8')
-    fs.writeFileSync(path.join(wikiDir, 'USER.md'), '# Owner\nPrefers concise Chinese updates.', 'utf8')
-    fs.writeFileSync(path.join(wikiDir, 'MEMORY.md'), '# Memory\nRepo is /srv/app.', 'utf8')
+    fs.writeFileSync(path.join(wikiDirectory, 'IDENTITY.md'), '# Famlr\nPersonal chief-of-staff.', 'utf8')
+    fs.writeFileSync(path.join(wikiDirectory, 'USER.md'), '# Owner\nPrefers concise Chinese updates.', 'utf8')
+    fs.writeFileSync(path.join(wikiDirectory, 'MEMORY.md'), '# Memory\nRepo is /srv/app.', 'utf8')
 
     nowMs = Date.parse('2026-11-26T10:00:00.000Z')
-    store = openSqliteStore(dbPath)
+    store = openSqliteStore(databasePath)
     effects = new EffectsQueue(store, { now: () => nowMs })
     outbox = new DurableOutbox(store, { now: () => nowMs })
     host = new FakeTerminalHost()
@@ -182,25 +184,26 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
 
   afterEach(() => {
     store.close()
-    fs.rmSync(tmpDir, { recursive: true, force: true })
+    fs.rmSync(temporaryDirectory, { recursive: true, force: true })
   })
 
   function createHarness() {
-    let engine!: Engine
+    const managerReference: { current?: SessionManager } = {}
     const lazyAssessor = {
-      enqueue: (candidate: Parameters<SessionManager['enqueue']>[0]) => manager.enqueue(candidate),
-      cancel: (evalId: string) => manager.cancel(evalId),
+      enqueue: (candidate: Parameters<SessionManager['enqueue']>[0]) => managerReference.current!.enqueue(candidate),
+      cancel: (evalId: string) => managerReference.current!.cancel(evalId),
     }
     const lazyExecutor = {
-      startTicket: (ticketId: string, assignmentId: string) => manager.startTicket(ticketId, assignmentId),
-      deliverInputs: (ticketId: string, inputIds: string[]) => manager.deliverInputs(ticketId, inputIds),
-      stopTicket: (ticketId: string, reason?: string) => manager.stopTicket(ticketId, reason),
-      resumeTicket: (ticketId: string, assignmentId: string) => manager.resumeTicket(ticketId, assignmentId),
+      startTicket: (ticketId: string, assignmentId: string) => managerReference.current!.startTicket(ticketId, assignmentId),
+      deliverInputs: (ticketId: string, inputIds: string[]) => managerReference.current!.deliverInputs(ticketId, inputIds),
+      stopTicket: (ticketId: string, reason?: string) => managerReference.current!.stopTicket(ticketId, reason),
+      resumeTicket: (ticketId: string, assignmentId: string) => managerReference.current!.resumeTicket(ticketId, assignmentId),
     }
 
-    engine = new Engine({
+    const sourceMap = new Map(store.sources.list().map(s => [s.id, s]))
+    const engine = new Engine({
       repo: store,
-      policy: buildPolicyView(policy, new Map(store.sources.list().map((s) => [s.id, s]))),
+      policy: buildPolicyView(policy, sourceMap),
       assessor: lazyAssessor,
       executor: lazyExecutor,
       outbox,
@@ -217,47 +220,49 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
         claude: new ClaudeDriver(),
         codex: new CodexDriver(),
       },
-      wikiDir,
-      runtimeDir,
-      socketPath: path.join(tmpDir, 'famlr.sock'),
-      defaultCwd: tmpDir,
+      wikiDir: wikiDirectory,
+      runtimeDir: runtimeDirectory,
+      socketPath: path.join(temporaryDirectory, 'famlr.sock'),
+      defaultCwd: temporaryDirectory,
       getPolicy: () => policy,
       now: () => new Date(nowMs).toISOString(),
       blockedAlertChannel: () => ownerChannel,
     })
+    managerReference.current = manager
 
     return { engine, manager }
   }
 
-  function makeTrigger(id: string, text: string, opts?: { isOwner?: boolean; threadId?: string }): Trigger {
+  function makeTrigger(id: string, text: string, options?: { isOwner?: boolean, threadId?: string }): Trigger {
     return {
       id,
       source: 'feishu',
-      threads: [{ source: 'feishu', id: opts?.threadId ?? `oc_thread_${id}` }],
-      actor: { source: 'feishu', id: opts?.isOwner === false ? 'ou_other' : 'ou_owner' },
-      isOwner: opts?.isOwner ?? true,
+      threads: [{ source: 'feishu', id: options?.threadId ?? `oc_thread_${id}` }],
+      actor: { source: 'feishu', id: options?.isOwner === false ? 'ou_other' : 'ou_owner' },
+      isOwner: options?.isOwner ?? true,
       strength: 'explicit',
       at: new Date(nowMs).toISOString(),
       text,
       channel: {
         source: 'feishu',
-        thread: { source: 'feishu', id: opts?.threadId ?? `oc_thread_${id}` },
+        thread: { source: 'feishu', id: options?.threadId ?? `oc_thread_${id}` },
       },
       meta: {},
     }
   }
 
-  it('ClaudeDriver and CodexDriver generate fresh vs resume args, write mcp.json, and configure stop hooks', () => {
+  it('claudeDriver and CodexDriver generate fresh vs resume args, write mcp.json, and configure stop hooks', () => {
     const claude = new ClaudeDriver()
     const codex = new CodexDriver()
+    const testSocketPath = path.join(os.tmpdir(), 'famlr.sock')
 
     const claudeFresh = claude.prepareLaunch({
       agentName: 'famlr-main',
       role: 'main',
-      runtimeDir: path.join(runtimeDir, 'famlr-main'),
-      socketPath: '/tmp/famlr.sock',
+      runtimeDir: path.join(runtimeDirectory, 'famlr-main'),
+      socketPath: testSocketPath,
       systemPrompt: 'Main system prompt',
-      cwd: tmpDir,
+      cwd: temporaryDirectory,
     })
 
     expect(claudeFresh.herdrKind).toBe('claude')
@@ -265,29 +270,36 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(claudeFresh.args).toContain('--settings')
     expect(claudeFresh.args).toContain('--append-system-prompt-file')
     expect(claudeFresh.args).not.toContain('--resume')
-    expect(claudeFresh.env.FAMLR_SOCKET).toBe('/tmp/famlr.sock')
+    expect(claudeFresh.env.FAMLR_SOCKET).toBe(testSocketPath)
     expect(claudeFresh.env.FAMLR_ROLE).toBe('main')
     expect(claudeFresh.env.FAMLR_TICKET_ID).toBeUndefined()
 
-    const claudeMcp = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'famlr-main', 'mcp.json'), 'utf8'))
+    const claudeMcp = JSON.parse(fs.readFileSync(path.join(runtimeDirectory, 'famlr-main', 'mcp.json'), 'utf8')) as {
+      mcpServers: { famlr: { command: string, env: Record<string, string> } }
+    }
     expect(claudeMcp.mcpServers.famlr.command).toBe('famlr-mcp')
-    expect(claudeMcp.mcpServers.famlr.env.FAMLR_SOCKET).toBe('/tmp/famlr.sock')
+    expect(claudeMcp.mcpServers.famlr.env.FAMLR_SOCKET).toBe(testSocketPath)
     expect(claudeMcp.mcpServers.famlr.env.FAMLR_ROLE).toBe('main')
 
-    const claudeHooks = JSON.parse(fs.readFileSync(path.join(runtimeDir, 'famlr-main', 'hooks.json'), 'utf8'))
-    expect(claudeHooks.hooks.Stop[0].hooks[0].command).toContain("'hook-event'")
-    expect(claudeHooks.hooks.Stop[0].hooks[0].command).toContain("'famlr-main'")
-    expect(claudeHooks.hooks.Notification[0].hooks[0].command).toContain("'notification'")
+    const claudeHooks = JSON.parse(fs.readFileSync(path.join(runtimeDirectory, 'famlr-main', 'hooks.json'), 'utf8')) as {
+      hooks: {
+        Stop: Array<{ hooks: Array<{ command: string }> }>
+        Notification: Array<{ hooks: Array<{ command: string }> }>
+      }
+    }
+    expect(claudeHooks.hooks.Stop[0].hooks[0].command).toContain('\'hook-event\'')
+    expect(claudeHooks.hooks.Stop[0].hooks[0].command).toContain('\'famlr-main\'')
+    expect(claudeHooks.hooks.Notification[0].hooks[0].command).toContain('\'notification\'')
 
     const claudeResume = claude.prepareLaunch({
       agentName: 'worker-tk1',
       role: 'executor',
       ticketId: 'tk_1',
-      runtimeDir: path.join(runtimeDir, 'worker-tk1'),
-      socketPath: '/tmp/famlr.sock',
+      runtimeDir: path.join(runtimeDirectory, 'worker-tk1'),
+      socketPath: testSocketPath,
       systemPrompt: 'Executor prompt',
       resumeSessionId: 'sess-prev-123',
-      cwd: tmpDir,
+      cwd: temporaryDirectory,
     })
     expect(claudeResume.args).toContain('--resume')
     expect(claudeResume.args).toContain('sess-prev-123')
@@ -297,10 +309,10 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       agentName: 'worker-tk2',
       role: 'executor',
       ticketId: 'tk_2',
-      runtimeDir: path.join(runtimeDir, 'worker-tk2'),
-      socketPath: '/tmp/famlr.sock',
+      runtimeDir: path.join(runtimeDirectory, 'worker-tk2'),
+      socketPath: testSocketPath,
       systemPrompt: 'Codex executor prompt',
-      cwd: tmpDir,
+      cwd: temporaryDirectory,
     })
     expect(codexFresh.herdrKind).toBe('codex')
     expect(codexFresh.args[0]).not.toBe('resume')
@@ -313,17 +325,17 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       agentName: 'worker-tk2',
       role: 'executor',
       ticketId: 'tk_2',
-      runtimeDir: path.join(runtimeDir, 'worker-tk2'),
-      socketPath: '/tmp/famlr.sock',
+      runtimeDir: path.join(runtimeDirectory, 'worker-tk2'),
+      socketPath: testSocketPath,
       systemPrompt: 'Codex executor prompt',
       resumeSessionId: 'codex-sess-999',
-      cwd: tmpDir,
+      cwd: temporaryDirectory,
     })
     expect(codexResume.args.slice(0, 2)).toEqual(['resume', 'codex-sess-999'])
   })
 
-  it('PromptComposer uses wikiDir markdown and SQLite PolicyConfig as single source of truth', () => {
-    const mainPrompt = composeMainPrompt(wikiDir, policy)
+  it('promptComposer uses wikiDir markdown and SQLite PolicyConfig as single source of truth', () => {
+    const mainPrompt = composeMainPrompt(wikiDirectory, policy)
     expect(mainPrompt).toContain('Personal chief-of-staff.')
     expect(mainPrompt).toContain('Prefers concise Chinese updates.')
     expect(mainPrompt).toContain('23:00')
@@ -353,25 +365,25 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       createdAt: '2026-11-26T10:00:00.000Z',
       updatedAt: '2026-11-26T10:00:00.000Z',
     }
-    const execPrompt = composeExecutorPrompt(wikiDir, ticket, policy)
+    const execPrompt = composeExecutorPrompt(wikiDirectory, ticket, policy)
     expect(execPrompt).toContain('tk_1')
     expect(execPrompt).toContain('Fix login crash')
-    const workerEnv = formatWorkerEnvelope(ticket, ticket.assignments[0], ticket.inputs, 'Recovered from restart')
-    expect(workerEnv).toContain('in_1')
-    expect(workerEnv).toContain('Recovered from restart')
+    const workerEnvironment = formatWorkerEnvelope(ticket, ticket.assignments[0], ticket.inputs, 'Recovered from restart')
+    expect(workerEnvironment).toContain('in_1')
+    expect(workerEnvironment).toContain('Recovered from restart')
   })
 
-  it('WorkerSlots enforces maxWorkers=3 while owner wake on idle 4th ticket uses reserved priority slot', async () => {
+  it('workerSlots enforces maxWorkers=3 while owner wake on idle 4th ticket uses reserved priority slot', async () => {
     const { engine } = createHarness()
 
     const ticketIds: string[] = []
-    for (let i = 1; i <= 4; i += 1) {
-      const trig = makeTrigger(`trg_${i}`, `Task ${i}`, { isOwner: false })
+    for (let index = 1; index <= 4; index += 1) {
+      const trig = makeTrigger(`trg_${index}`, `Task ${index}`, { isOwner: false })
       engine.receive(trig)
       const dec = engine.decide(trig.id, {
         kind: 'accept',
-        title: `Task ${i}`,
-        scope: `Scope ${i}`,
+        title: `Task ${index}`,
+        scope: `Scope ${index}`,
       })
       ticketIds.push(dec.ticketId!)
     }
@@ -412,7 +424,7 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     await effects.drain()
 
     const workerName = `worker-${ticketId}`
-    expect(host.submittedPrompts.filter((p) => p.agentName === workerName)).toHaveLength(1)
+    expect(host.submittedPrompts.filter(p => p.agentName === workerName)).toHaveLength(1)
     expect(await host.getAgentState(workerName)).toBe('working')
 
     // While worker is working, queue another input -> NOT sent via submitPrompt yet
@@ -420,7 +432,7 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     engine.receive(trig2)
     await effects.drain()
 
-    expect(host.submittedPrompts.filter((p) => p.agentName === workerName)).toHaveLength(1)
+    expect(host.submittedPrompts.filter(p => p.agentName === workerName)).toHaveLength(1)
 
     // Hook event fires: worker stopped (state becomes idle)
     host.setAgentState(workerName, 'idle')
@@ -430,7 +442,7 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     const updatedTicket = store.tickets.get(ticketId)!
     expect(updatedTicket.inputs[0].readAt).toBeDefined()
     expect(updatedTicket.assignments[0].sessionId).toBe('claude-sess-tk1')
-    expect(host.submittedPrompts.filter((p) => p.agentName === workerName)).toHaveLength(2)
+    expect(host.submittedPrompts.filter(p => p.agentName === workerName)).toHaveLength(2)
     expect(host.submittedPrompts[1].text).toContain('Second instruction')
 
     // Now simulate worker becoming blocked while another input arrives
@@ -440,9 +452,9 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     await effects.drain()
 
     // submitPrompt withheld, and alert with attachCommand queued to Outbox
-    expect(host.submittedPrompts.filter((p) => p.agentName === workerName)).toHaveLength(2)
+    expect(host.submittedPrompts.filter(p => p.agentName === workerName)).toHaveLength(2)
     const claimed = outbox.claim('feishu', 10)
-    expect(claimed.some((m) => m.kind === 'attention' && m.message.text.includes('herdr --session famlr agent attach'))).toBe(true)
+    expect(claimed.some(m => m.kind === 'attention' && m.message.text.includes('herdr --session famlr agent attach'))).toBe(true)
   })
 
   it('closes idle/ended worker pane while persisting sessionId, and resumes with --resume on owner follow-up', async () => {
@@ -531,7 +543,7 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     host.setAgentState(`worker-${ticketId}`, 'idle')
     await manager.onHookEvent({ agentName: `worker-${ticketId}`, event: 'stop' })
 
-    const prompts = host.submittedPrompts.filter((p) => p.agentName === `worker-${ticketId}`)
+    const prompts = host.submittedPrompts.filter(p => p.agentName === `worker-${ticketId}`)
     expect(prompts).toHaveLength(2)
     expect(prompts[1].text).toContain('Follow-up A')
     expect(prompts[1].text).toContain('Follow-up B')
@@ -572,7 +584,7 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     engine.evaluateDue()
     await effects.drain()
 
-    expect(host.submittedPrompts.filter((p) => p.agentName === 'famlr-main')).toHaveLength(1)
+    expect(host.submittedPrompts.filter(p => p.agentName === 'famlr-main')).toHaveLength(1)
 
     // Second candidate arrives while famlr-main is working -> queued, not submitted yet
     const trig2 = makeTrigger('trg_2', 'Second message')
@@ -581,12 +593,12 @@ describe('Agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     engine.evaluateDue()
     await effects.drain()
 
-    expect(host.submittedPrompts.filter((p) => p.agentName === 'famlr-main')).toHaveLength(1)
+    expect(host.submittedPrompts.filter(p => p.agentName === 'famlr-main')).toHaveLength(1)
 
     // famlr-main becomes idle -> second candidate is submitted and candidateDelivered recorded
     host.setAgentState('famlr-main', 'idle')
     await manager.onHookEvent({ agentName: 'famlr-main', event: 'stop' })
-    expect(host.submittedPrompts.filter((p) => p.agentName === 'famlr-main')).toHaveLength(2)
+    expect(host.submittedPrompts.filter(p => p.agentName === 'famlr-main')).toHaveLength(2)
     expect(host.submittedPrompts[1].text).toContain('Second message')
   })
 })

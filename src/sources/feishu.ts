@@ -1,13 +1,17 @@
+import type { Writable } from 'node:stream'
+import type { Thread, ThreadReference, Trigger } from '../core/index.ts'
+import type { OutboxRow, PolicyConfig, SourceRecord } from '../store/index.ts'
+import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import path from 'node:path'
+import process from 'node:process'
 import readline from 'node:readline'
 import { PassThrough } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
 import { BusClient } from '../bus/client.ts'
-import { isoTime, key, type ThreadRef, type Trigger } from '../core/index.ts'
-import type { OutboxRow, PolicyConfig, SourceRecord } from '../store/index.ts'
-import type { Thread } from '../core/index.ts'
+import { isoTime, key } from '../core/index.ts'
 
 export const FeishuSourceConfigSchema = z.object({
   larkCliBin: z.string().min(1).default('lark-cli'),
@@ -29,22 +33,22 @@ export interface LarkCommandResult {
 export interface LarkConsumeHandle {
   stdout: NodeJS.ReadableStream
   stderr: NodeJS.ReadableStream
-  stdin?: NodeJS.WritableStream | null
+  stdin?: Writable | null
   readonly pid?: number
-  kill(signal?: NodeJS.Signals): boolean
-  once(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this
-  once(event: 'error', listener: (err: Error) => void): this
+  kill: (signal?: NodeJS.Signals) => boolean
+  once: ((event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void) => this)
+    & ((event: 'error', listener: (error: Error) => void) => this)
 }
 
 export interface LarkRunner {
-  exec(args: string[]): Promise<LarkCommandResult>
-  spawnConsume(eventKey: string, args: string[]): LarkConsumeHandle
+  exec: (arguments_: string[]) => Promise<LarkCommandResult>
+  spawnConsume: (eventKey: string, arguments_: string[]) => LarkConsumeHandle
 }
 
-export type NormalizedFeishuCardAction =
-  | { kind: 'stop_ticket'; ticketId: string }
-  | { kind: 'retry_ticket'; ticketId: string }
-  | { kind: 'trigger'; trigger: Trigger }
+export type NormalizedFeishuCardAction
+  = | { kind: 'stop_ticket', ticketId: string }
+    | { kind: 'retry_ticket', ticketId: string }
+    | { kind: 'trigger', trigger: Trigger }
 
 interface FeishuNotice {
   at: string
@@ -75,6 +79,23 @@ export interface FeishuSourceDaemonOptions {
   onFatalError?: (error: Error) => void
 }
 
+function resolveCommandPath(command: string): string {
+  if (path.isAbsolute(command) || command.includes(path.sep)) {
+    return command
+  }
+  const pathEnvironment = process.env.PATH ?? ''
+  for (const directory of pathEnvironment.split(path.delimiter)) {
+    if (directory === '') {
+      continue
+    }
+    const candidate = path.join(directory, command)
+    if (existsSync(candidate)) {
+      return candidate
+    }
+  }
+  return command
+}
+
 /**
  * Returns a default `SourceRecord` for the built-in `feishu` daemon source.
  */
@@ -94,16 +115,21 @@ export function createDefaultFeishuSourceRecord(): SourceRecord {
  * Creates the default `LarkRunner` backed by `node:child_process.spawn`.
  */
 export function createDefaultLarkRunner(larkCliBin = 'lark-cli'): LarkRunner {
+  const resolvedBin = resolveCommandPath(larkCliBin)
   return {
-    exec(args: string[]): Promise<LarkCommandResult> {
+    async exec(arguments_: string[]): Promise<LarkCommandResult> {
       return new Promise((resolve, reject) => {
-        const child = spawn(larkCliBin, args, {
+        const child = spawn(resolvedBin, arguments_, {
           stdio: ['ignore', 'pipe', 'pipe'],
         })
         const stdoutChunks: Buffer[] = []
         const stderrChunks: Buffer[] = []
-        child.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk))
-        child.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk))
+        child.stdout.on('data', (chunk: Buffer) => {
+          stdoutChunks.push(chunk)
+        })
+        child.stderr.on('data', (chunk: Buffer) => {
+          stderrChunks.push(chunk)
+        })
         child.once('error', reject)
         child.once('exit', (code) => {
           resolve({
@@ -114,8 +140,8 @@ export function createDefaultLarkRunner(larkCliBin = 'lark-cli'): LarkRunner {
         })
       })
     },
-    spawnConsume(eventKey: string, args: string[]): LarkConsumeHandle {
-      return spawn(larkCliBin, ['event', 'consume', eventKey, ...args], {
+    spawnConsume(eventKey: string, arguments_: string[]): LarkConsumeHandle {
+      return spawn(resolvedBin, ['event', 'consume', eventKey, ...arguments_], {
         stdio: ['pipe', 'pipe', 'pipe'],
       })
     },
@@ -133,48 +159,97 @@ function asString(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-function parseFeishuTimestamp(rawTime: unknown): string {
-  if (typeof rawTime === 'number' && Number.isFinite(rawTime)) {
-    const ms = rawTime < 1e12 ? rawTime * 1000 : rawTime
-    return new Date(ms).toISOString()
-  }
-  if (typeof rawTime === 'string' && rawTime.trim() !== '') {
-    const trimmed = rawTime.trim()
-    if (/^\d+$/.test(trimmed)) {
-      const num = Number(trimmed)
-      const ms = num < 1e12 ? num * 1000 : num
-      return new Date(ms).toISOString()
-    }
-    try {
-      return isoTime(trimmed)
-    } catch {
-      return new Date().toISOString()
-    }
-  }
-  return new Date().toISOString()
+function parseNumericTimestamp(rawNumber: number): string {
+  const ms = rawNumber < 1e12 ? rawNumber * 1000 : rawNumber
+  return new Date(ms).toISOString()
 }
 
-function extractPostText(postObj: Record<string, unknown>): string {
-  const localeObj =
-    asRecord(postObj.zh_cn) ?? asRecord(postObj.en_us) ?? asRecord(postObj.ja_jp) ?? postObj
-  const parts: string[] = []
-  const title = asString(localeObj.title)
-  if (title) parts.push(title)
+function parseFeishuTimestamp(rawTime: unknown): string {
+  if (typeof rawTime === 'number' && Number.isFinite(rawTime)) {
+    return parseNumericTimestamp(rawTime)
+  }
+  if (typeof rawTime !== 'string' || rawTime.trim() === '') {
+    return new Date().toISOString()
+  }
+  const trimmed = rawTime.trim()
+  if (/^\d+$/.test(trimmed)) {
+    return parseNumericTimestamp(Number(trimmed))
+  }
+  try {
+    return isoTime(trimmed)
+  }
+  catch {
+    return new Date().toISOString()
+  }
+}
 
-  const content = localeObj.content
+function extractPostLineText(line: unknown): string {
+  if (!Array.isArray(line)) {
+    return ''
+  }
+  const lineParts: string[] = []
+  for (const element of line) {
+    const rec = asRecord(element)
+    const text = asString(rec?.text)
+    if (text !== undefined) {
+      lineParts.push(text)
+    }
+  }
+  return lineParts.join('')
+}
+
+function extractPostText(postObject: Record<string, unknown>): string {
+  const localeObject
+    = asRecord(postObject.zh_cn) ?? asRecord(postObject.en_us) ?? asRecord(postObject.ja_jp) ?? postObject
+  const parts: string[] = []
+  const title = asString(localeObject.title)
+  if (title !== undefined) {
+    parts.push(title)
+  }
+
+  const content = localeObject.content
   if (Array.isArray(content)) {
     for (const line of content) {
-      if (!Array.isArray(line)) continue
-      const lineParts: string[] = []
-      for (const elem of line) {
-        const rec = asRecord(elem)
-        const text = asString(rec?.text)
-        if (text) lineParts.push(text)
+      const lineText = extractPostLineText(line)
+      if (lineText !== '') {
+        parts.push(lineText)
       }
-      if (lineParts.length > 0) parts.push(lineParts.join(''))
     }
   }
   return parts.join('\n').trim()
+}
+
+function parseJsonRecord(raw: string): Record<string, unknown> | undefined {
+  const trimmed = raw.trim()
+  if (!trimmed.startsWith('{')) {
+    return undefined
+  }
+  try {
+    return asRecord(JSON.parse(trimmed) as unknown)
+  }
+  catch {
+    return undefined
+  }
+}
+
+function extractTextFromContentRecord(
+  record: Record<string, unknown>,
+  messageType?: string,
+): string | undefined {
+  const text = asString(record.text)
+  if (text !== undefined) {
+    return text
+  }
+  const hasPostFields
+    = messageType === 'post'
+      || record.zh_cn !== undefined
+      || record.en_us !== undefined
+      || record.content !== undefined
+  if (!hasPostFields) {
+    return undefined
+  }
+  const postText = extractPostText(record)
+  return postText === '' ? undefined : postText
 }
 
 function extractMessageText(message: Record<string, unknown>, messageType?: string): string {
@@ -186,34 +261,144 @@ function extractMessageText(message: Record<string, unknown>, messageType?: stri
   const body = asRecord(message.body)
   const rawContent = body?.content ?? message.content
   if (typeof rawContent === 'string') {
-    const trimmed = rawContent.trim()
-    if (trimmed.startsWith('{')) {
-      try {
-        const parsed = JSON.parse(trimmed) as unknown
-        const rec = asRecord(parsed)
-        if (rec) {
-          const text = asString(rec.text)
-          if (text !== undefined) return text
-          if (messageType === 'post' || rec.zh_cn || rec.en_us || rec.content) {
-            const postText = extractPostText(rec)
-            if (postText) return postText
-          }
-        }
-      } catch {
-        // fall through to raw string
+    const parsed = parseJsonRecord(rawContent)
+    if (parsed !== undefined) {
+      const extracted = extractTextFromContentRecord(parsed, messageType)
+      if (extracted !== undefined) {
+        return extracted
       }
     }
     return rawContent
   }
 
   const contentRec = asRecord(rawContent)
-  if (contentRec) {
-    const text = asString(contentRec.text)
-    if (text !== undefined) return text
-    return extractPostText(contentRec)
+  if (contentRec !== undefined) {
+    return asString(contentRec.text) ?? extractPostText(contentRec)
   }
 
   return ''
+}
+
+function pickFirstString(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    const string_ = asString(value)
+    if (string_ !== undefined) {
+      return string_
+    }
+  }
+  return undefined
+}
+
+function isBotIdentity(
+  senderId: string,
+  senderAppId: string | undefined,
+  config: FeishuSourceConfig,
+): boolean {
+  if (config.botOpenId !== undefined && config.botOpenId !== '' && senderId === config.botOpenId) {
+    return true
+  }
+  if (config.botAppId === undefined || config.botAppId === '') {
+    return false
+  }
+  return senderId === config.botAppId || senderAppId === config.botAppId
+}
+
+function resolveValidSenderId(
+  sender: Record<string, unknown> | undefined,
+  root: Record<string, unknown>,
+  config: FeishuSourceConfig,
+): string | undefined {
+  const senderRec = sender ?? {}
+  const senderType = pickFirstString(senderRec.sender_type, root.sender_type)
+  if (senderType === 'bot' || senderType === 'app') {
+    return undefined
+  }
+
+  const senderIdObject = asRecord(senderRec.sender_id) ?? {}
+  const senderId = pickFirstString(
+    senderIdObject.open_id,
+    senderRec.id,
+    senderIdObject.user_id,
+    root.sender_id,
+  )
+  if (senderId === undefined) {
+    return undefined
+  }
+
+  const senderAppId = asString(senderIdObject.app_id)
+  return isBotIdentity(senderId, senderAppId, config) ? undefined : senderId
+}
+
+interface MessageTriggerParameters {
+  messageId: string
+  chatId: string
+  senderId: string
+  senderName?: string
+  rootId?: string
+  chatType?: string
+  feishuThreadId?: string
+  at: string
+  text: string
+  isOwner: boolean
+}
+
+function buildMessageTrigger(parameters: MessageTriggerParameters): Trigger {
+  const thread: ThreadReference = {
+    source: 'feishu',
+    id: `${parameters.chatId}:${parameters.rootId ?? parameters.messageId}`,
+  }
+  return {
+    id: key('feishu', parameters.messageId),
+    source: 'feishu',
+    externalId: parameters.messageId,
+    threads: [thread],
+    actor: {
+      source: 'feishu',
+      id: parameters.senderId,
+      ...(parameters.senderName !== undefined && { name: parameters.senderName }),
+    },
+    isOwner: parameters.isOwner,
+    strength: 'explicit',
+    at: parameters.at,
+    text: parameters.text,
+    channel: {
+      source: 'feishu',
+      thread,
+      replyTo: parameters.messageId,
+      meta: {
+        chatId: parameters.chatId,
+        ...(parameters.rootId !== undefined && { rootId: parameters.rootId }),
+        ...(parameters.chatType !== undefined && { chatType: parameters.chatType }),
+      },
+    },
+    meta: {
+      chatId: parameters.chatId,
+      messageId: parameters.messageId,
+      ...(parameters.rootId !== undefined && { rootId: parameters.rootId }),
+      ...(parameters.feishuThreadId !== undefined && { feishuThreadId: parameters.feishuThreadId }),
+    },
+  }
+}
+
+function isAllowedFeishuChat(chatId: string, config: FeishuSourceConfig): boolean {
+  return config.allowedChats.length === 0 || config.allowedChats.includes(chatId)
+}
+
+function unwrapMessagePayload(raw: unknown): {
+  root: Record<string, unknown>
+  header: Record<string, unknown>
+  message: Record<string, unknown>
+  sender: Record<string, unknown> | undefined
+} | undefined {
+  const root = asRecord(raw)
+  if (!root) {
+    return undefined
+  }
+  const header = asRecord(root.header) ?? {}
+  const event = asRecord(root.event) ?? root
+  const message = asRecord(event.message) ?? event
+  const sender = asRecord(event.sender) ?? asRecord(message.sender)
+  return { root, header, message, sender }
 }
 
 /**
@@ -224,88 +409,155 @@ export function normalizeFeishuMessageEvent(
   raw: unknown,
   config: FeishuSourceConfig,
 ): Trigger | undefined {
-  const root = asRecord(raw)
-  if (!root) return undefined
-
-  const header = asRecord(root.header)
-  const event = asRecord(root.event) ?? root
-  const message = asRecord(event.message) ?? event
-  const sender = asRecord(event.sender) ?? asRecord(message.sender)
-  const senderIdObj = asRecord(sender?.sender_id)
-
-  const senderType = asString(sender?.sender_type ?? root.sender_type)
-  if (senderType === 'bot' || senderType === 'app') {
+  const unwrapped = unwrapMessagePayload(raw)
+  if (!unwrapped) {
     return undefined
   }
 
-  const senderId = asString(
-    senderIdObj?.open_id ?? sender?.id ?? senderIdObj?.user_id ?? root.sender_id,
-  )
-  if (!senderId) {
-    return undefined
-  }
-  if (config.botOpenId && senderId === config.botOpenId) {
-    return undefined
-  }
-  const senderAppId = asString(senderIdObj?.app_id)
-  if (config.botAppId && (senderId === config.botAppId || senderAppId === config.botAppId)) {
-    return undefined
-  }
-
+  const { root, header, message, sender } = unwrapped
+  const senderId = resolveValidSenderId(sender, root, config)
   const messageId = asString(message.message_id)
   const chatId = asString(message.chat_id)
-  if (!messageId || !chatId) {
+  if (senderId === undefined || messageId === undefined || chatId === undefined) {
+    return undefined
+  }
+  if (!isAllowedFeishuChat(chatId, config)) {
     return undefined
   }
 
-  if (config.allowedChats.length > 0 && !config.allowedChats.includes(chatId)) {
-    return undefined
-  }
+  const messageType = pickFirstString(message.message_type, message.msg_type)
+  const senderRec = sender ?? {}
+  return buildMessageTrigger({
+    messageId,
+    chatId,
+    senderId,
+    senderName: asString(senderRec.name),
+    rootId: asString(message.root_id),
+    chatType: asString(message.chat_type),
+    feishuThreadId: asString(message.thread_id),
+    at: parseFeishuTimestamp(message.create_time ?? header.create_time),
+    text: extractMessageText(message, messageType),
+    isOwner: config.ownerOpenId !== '' && senderId === config.ownerOpenId,
+  })
+}
 
-  const rootId = asString(message.root_id)
-  const chatType = asString(message.chat_type)
-  const feishuThreadId = asString(message.thread_id)
-  const messageType = asString(message.message_type ?? message.msg_type)
-  const senderName = asString(sender?.name)
-  const thread: ThreadRef = {
+interface CardActionTriggerParameters {
+  eventId?: string
+  operatorId: string
+  chatId: string
+  messageId: string
+  rootId?: string
+  at: string
+  text: string
+  value: Record<string, unknown>
+}
+
+function buildCardActionTrigger(parameters: CardActionTriggerParameters): Trigger {
+  const thread: ThreadReference = {
     source: 'feishu',
-    id: `${chatId}:${rootId ?? messageId}`,
+    id: `${parameters.chatId}:${parameters.rootId ?? parameters.messageId}`,
   }
-  const isOwner = Boolean(config.ownerOpenId && senderId === config.ownerOpenId)
-  const text = extractMessageText(message, messageType)
-  const at = parseFeishuTimestamp(message.create_time ?? header?.create_time)
-
   return {
-    id: key('feishu', messageId),
+    id: key('feishu-card', parameters.eventId ?? `${parameters.chatId}:${parameters.messageId}:${parameters.at}`),
     source: 'feishu',
-    externalId: messageId,
+    ...(parameters.eventId !== undefined && { externalId: parameters.eventId }),
     threads: [thread],
     actor: {
       source: 'feishu',
-      id: senderId,
-      ...(senderName ? { name: senderName } : {}),
+      id: parameters.operatorId,
     },
-    isOwner,
+    isOwner: true,
     strength: 'explicit',
-    at,
-    text,
+    at: parameters.at,
+    text: parameters.text,
     channel: {
       source: 'feishu',
       thread,
-      replyTo: messageId,
+      replyTo: parameters.messageId,
       meta: {
-        chatId,
-        ...(rootId ? { rootId } : {}),
-        ...(chatType ? { chatType } : {}),
+        chatId: parameters.chatId,
+        ...(parameters.rootId !== undefined && { rootId: parameters.rootId }),
       },
     },
     meta: {
-      chatId,
-      messageId,
-      ...(rootId ? { rootId } : {}),
-      ...(feishuThreadId ? { feishuThreadId } : {}),
+      cardAction: parameters.value,
+      chatId: parameters.chatId,
+      messageId: parameters.messageId,
     },
   }
+}
+
+function matchCardTicketAction(
+  actionKind: string | undefined,
+  ticketId: string | undefined,
+): NormalizedFeishuCardAction | undefined {
+  if (ticketId === undefined) {
+    return undefined
+  }
+  if (actionKind === 'stop_ticket' || actionKind === 'stopTicket') {
+    return { kind: 'stop_ticket', ticketId }
+  }
+  if (actionKind === 'retry_ticket' || actionKind === 'retryTicket') {
+    return { kind: 'retry_ticket', ticketId }
+  }
+  return undefined
+}
+
+interface NormalizedCardTriggerInput {
+  event: Record<string, unknown>
+  root: Record<string, unknown>
+  operatorId: string
+  action: Record<string, unknown>
+  value: Record<string, unknown>
+  actionKind: string | undefined
+}
+
+function buildNormalizedCardTrigger(input: NormalizedCardTriggerInput): NormalizedFeishuCardAction {
+  const { event, root, operatorId, action, value, actionKind } = input
+  const header = asRecord(root.header) ?? {}
+  const context = asRecord(event.context) ?? asRecord(root.context) ?? {}
+  const chatId = pickFirstString(context.open_chat_id, context.chat_id, value.chatId) ?? 'card'
+  const messageId
+    = pickFirstString(context.open_message_id, context.message_id, value.messageId) ?? 'card'
+  const text = pickFirstString(value.text, value.prompt, action.input_value, actionKind) ?? ''
+
+  return {
+    kind: 'trigger',
+    trigger: buildCardActionTrigger({
+      eventId: pickFirstString(header.event_id, root.event_id),
+      operatorId,
+      chatId,
+      messageId,
+      rootId: pickFirstString(context.root_id, value.rootId),
+      at: parseFeishuTimestamp(header.create_time ?? event.create_time),
+      text,
+      value,
+    }),
+  }
+}
+
+function unwrapOwnerCardAction(
+  raw: unknown,
+  config: FeishuSourceConfig,
+): { event: Record<string, unknown>, root: Record<string, unknown>, operatorId: string } | undefined {
+  const root = asRecord(raw)
+  if (!root || config.ownerOpenId === '') {
+    return undefined
+  }
+
+  const event = asRecord(root.event) ?? root
+  const operator = asRecord(event.operator) ?? {}
+  const operatorId = pickFirstString(
+    operator.open_id,
+    operator.user_id,
+    event.operator_id,
+    root.operator_id,
+  )
+  if (operatorId !== config.ownerOpenId) {
+    return undefined
+  }
+
+  return { event, root, operatorId }
 }
 
 /**
@@ -316,133 +568,105 @@ export function normalizeFeishuCardAction(
   raw: unknown,
   config: FeishuSourceConfig,
 ): NormalizedFeishuCardAction | undefined {
-  const root = asRecord(raw)
-  if (!root) return undefined
-
-  const header = asRecord(root.header)
-  const event = asRecord(root.event) ?? root
-  const operator = asRecord(event.operator)
-  const operatorId = asString(
-    operator?.open_id ?? operator?.user_id ?? event.operator_id ?? root.operator_id,
-  )
-
-  if (!config.ownerOpenId || operatorId !== config.ownerOpenId) {
+  const unwrapped = unwrapOwnerCardAction(raw, config)
+  if (!unwrapped) {
     return undefined
   }
 
-  const action = asRecord(event.action) ?? asRecord(root.action)
-  const value = asRecord(action?.value) ?? asRecord(root.value) ?? {}
-  const actionKind = asString(value.kind ?? value.action ?? value.type)
-  const ticketId = asString(value.ticketId ?? value.ticket_id)
-
-  if ((actionKind === 'stop_ticket' || actionKind === 'stopTicket') && ticketId) {
-    return { kind: 'stop_ticket', ticketId }
-  }
-  if ((actionKind === 'retry_ticket' || actionKind === 'retryTicket') && ticketId) {
-    return { kind: 'retry_ticket', ticketId }
+  const { event, root, operatorId } = unwrapped
+  const action = asRecord(event.action) ?? asRecord(root.action) ?? {}
+  const value = asRecord(action.value) ?? asRecord(root.value) ?? {}
+  const actionKind = pickFirstString(value.kind, value.action, value.type)
+  const ticketId = pickFirstString(value.ticketId, value.ticket_id)
+  const ticketAction = matchCardTicketAction(actionKind, ticketId)
+  if (ticketAction) {
+    return ticketAction
   }
 
-  const context = asRecord(event.context) ?? asRecord(root.context)
-  const chatId = asString(context?.open_chat_id ?? context?.chat_id ?? value.chatId) ?? 'card'
-  const messageId =
-    asString(context?.open_message_id ?? context?.message_id ?? value.messageId) ?? 'card'
-  const rootId = asString(context?.root_id ?? value.rootId)
-  const eventId = asString(header?.event_id ?? root.event_id)
-  const at = parseFeishuTimestamp(header?.create_time ?? event.create_time)
-  const thread: ThreadRef = {
-    source: 'feishu',
-    id: `${chatId}:${rootId ?? messageId}`,
-  }
-  const text =
-    asString(value.text) ??
-    asString(value.prompt) ??
-    asString(action?.input_value) ??
-    actionKind ??
-    ''
+  return buildNormalizedCardTrigger({ event, root, operatorId, action, value, actionKind })
+}
 
+interface ParsedLarkError {
+  subtype?: string
+  code?: number
+  message: string
+  missingScopes?: string[]
+}
+
+function parseNestedLarkError(errorObject: Record<string, unknown>, fallback: string): ParsedLarkError {
+  const missingScopes = Array.isArray(errorObject.missing_scopes)
+    ? errorObject.missing_scopes.filter((s): s is string => typeof s === 'string')
+    : undefined
   return {
-    kind: 'trigger',
-    trigger: {
-      id: key('feishu-card', eventId ?? `${chatId}:${messageId}:${at}`),
-      source: 'feishu',
-      ...(eventId ? { externalId: eventId } : {}),
-      threads: [thread],
-      actor: {
-        source: 'feishu',
-        id: operatorId,
-      },
-      isOwner: true,
-      strength: 'explicit',
-      at,
-      text,
-      channel: {
-        source: 'feishu',
-        thread,
-        replyTo: messageId,
-        meta: {
-          chatId,
-          ...(rootId ? { rootId } : {}),
-        },
-      },
-      meta: {
-        cardAction: value,
-        chatId,
-        messageId,
-      },
-    },
+    subtype: pickFirstString(errorObject.subtype, errorObject.type),
+    message: asString(errorObject.message) ?? fallback,
+    missingScopes,
   }
 }
 
-function parseLarkErrorEnvelope(
-  result: LarkCommandResult,
-): { subtype?: string; code?: number; message: string; missingScopes?: string[] } {
+function parseErrorLine(line: string, fallback: string): ParsedLarkError | undefined {
+  const parsed = parseJsonRecord(line)
+  if (!parsed) {
+    return undefined
+  }
+  const errorObject = asRecord(parsed.error)
+  if (errorObject) {
+    return parseNestedLarkError(errorObject, fallback)
+  }
+  const code = typeof parsed.code === 'number' ? parsed.code : undefined
+  const message = pickFirstString(parsed.msg, parsed.message)
+  if (code !== undefined || message !== undefined) {
+    return { code, message: message ?? fallback }
+  }
+  return undefined
+}
+
+function parseLarkErrorEnvelope(result: LarkCommandResult): ParsedLarkError {
   const combined = `${result.stderr}\n${result.stdout}`.trim()
   for (const line of combined.split(/\r?\n/)) {
-    const trimmed = line.trim()
-    if (!trimmed.startsWith('{')) continue
-    try {
-      const parsed = JSON.parse(trimmed) as Record<string, unknown>
-      const errObj = asRecord(parsed.error)
-      if (errObj) {
-        const subtype = asString(errObj.subtype ?? errObj.type)
-        const message = asString(errObj.message) ?? combined
-        const missingScopes = Array.isArray(errObj.missing_scopes)
-          ? errObj.missing_scopes.filter((s): s is string => typeof s === 'string')
-          : undefined
-        return { subtype, message, missingScopes }
-      }
-      const code = typeof parsed.code === 'number' ? parsed.code : undefined
-      const msg = asString(parsed.msg ?? parsed.message)
-      if (code !== undefined || msg) {
-        return { code, message: msg ?? combined }
-      }
-    } catch {
-      // ignore non-JSON lines
+    const parsed = parseErrorLine(line, combined)
+    if (parsed !== undefined) {
+      return parsed
     }
   }
   return { message: combined || `lark-cli exited with code ${result.exitCode}` }
 }
 
-function isWithdrawnReplyError(result: LarkCommandResult): { withdrawn: boolean; message: string } {
+function checkWithdrawnReplyError(result: LarkCommandResult): { withdrawn: boolean, message: string } {
   const parsed = parseLarkErrorEnvelope(result)
   const combined = `${result.stderr}\n${result.stdout}\n${parsed.message}`
-  const withdrawn =
-    parsed.code === 230011 ||
-    /\b230011\b/.test(combined) ||
-    /withdrawn/i.test(combined)
-  return { withdrawn, message: parsed.message }
+  const isWithdrawn
+    = parsed.code === 230_011
+      || /\b230011\b/.test(combined)
+      || /withdrawn/i.test(combined)
+  return { withdrawn: isWithdrawn, message: parsed.message }
 }
 
 function extractReplyTarget(row: OutboxRow): string | undefined {
-  if (row.message.channel.replyTo) {
-    return row.message.channel.replyTo
+  const replyTo = row.message.channel.replyTo
+  if (replyTo !== undefined && replyTo !== '') {
+    return replyTo
   }
   const threadId = row.message.channel.thread.id
-  const colonIdx = threadId.indexOf(':')
-  if (colonIdx >= 0 && colonIdx + 1 < threadId.length) {
-    return threadId.slice(colonIdx + 1)
+  const colonIndex = threadId.indexOf(':')
+  if (colonIndex !== -1 && colonIndex + 1 < threadId.length) {
+    return threadId.slice(colonIndex + 1)
   }
   return undefined
+}
+
+function extractBackfillItems(parsed: Record<string, unknown>): unknown[] {
+  if (Array.isArray(parsed.messages)) {
+    return parsed.messages
+  }
+  if (Array.isArray(parsed.items)) {
+    return parsed.items
+  }
+  const dataRecord = asRecord(parsed.data)
+  if (dataRecord && Array.isArray(dataRecord.items)) {
+    return dataRecord.items
+  }
+  return []
 }
 
 /**
@@ -471,101 +695,122 @@ export class FeishuSourceDaemon {
     this.onFatalError = options.onFatalError
   }
 
-  async start(): Promise<void> {
-    this.stopped = false
-    await this.runStartupBackfill()
-
-    try {
-      const messageConsumer = await this.spawnAndAwaitReady('im.message.receive_v1', (payload) =>
-        this.handleMessageEvent(payload),
-      )
-      this.consumers.push(messageConsumer)
-
-      const cardConsumer = await this.spawnAndAwaitReady('card.action.trigger', (payload) =>
-        this.handleCardActionEvent(payload),
-      )
-      this.consumers.push(cardConsumer)
-    } catch (err) {
-      await this.stop()
-      throw err
+  private async discoverBackfillChats(): Promise<string[]> {
+    if (this.config.allowedChats.length > 0) {
+      return [...this.config.allowedChats]
     }
-
-    this.scheduleOutboxPoll()
+    try {
+      const result = await this.client.rpc<{ items: Thread[] }>({
+        method: 'query',
+        target: 'threads',
+        limit: 200,
+      })
+      const discovered = new Set<string>()
+      for (const thread of result.items) {
+        if (thread.ref.source !== 'feishu') {
+          continue
+        }
+        const colonIndex = thread.ref.id.indexOf(':')
+        const chatId = colonIndex > 0 ? thread.ref.id.slice(0, colonIndex) : thread.ref.id
+        if (chatId !== '' && chatId !== 'card') {
+          discovered.add(chatId)
+        }
+      }
+      return [...discovered]
+    }
+    catch {
+      return []
+    }
   }
 
-  async stop(): Promise<void> {
-    this.stopped = true
-    if (this.outboxTimer) {
-      clearTimeout(this.outboxTimer)
-      this.outboxTimer = undefined
+  private buildBackfillErrorNotice(result: LarkCommandResult, endIso: string): FeishuNotice {
+    const errorInfo = parseLarkErrorEnvelope(result)
+    const isMissingScope
+      = errorInfo.subtype === 'missing_scope' || /missing_scope/i.test(errorInfo.message)
+    return {
+      at: endIso,
+      phase: 'backfill',
+      subtype: isMissingScope ? 'missing_scope' : (errorInfo.subtype ?? 'backfill_error'),
+      message: errorInfo.message,
+      ...(isMissingScope && { missingScopes: errorInfo.missingScopes }),
     }
+  }
 
-    const active = [...this.consumers]
-    this.consumers.length = 0
-
-    for (const consumer of active) {
-      if (!consumer.stdinKeepAlive.writableEnded) {
-        consumer.stdinKeepAlive.end()
+  private normalizeBackfillItems(stdout: string, chatId: string): Trigger[] {
+    const parsed = JSON.parse(stdout || '{}') as Record<string, unknown>
+    const triggers: Trigger[] = []
+    for (const item of extractBackfillItems(parsed)) {
+      const itemRec = asRecord(item)
+      const payload = itemRec && itemRec.chat_id === undefined ? { ...itemRec, chat_id: chatId } : item
+      const normalized = normalizeFeishuMessageEvent(payload, this.config)
+      if (normalized) {
+        triggers.push(normalized)
       }
-      const stdin = consumer.handle.stdin as
-        | (NodeJS.WritableStream & {
-            destroyed?: boolean
-            writableEnded?: boolean
-            writableFinished?: boolean
-          })
-        | null
-        | undefined
-      if (stdin && !stdin.destroyed && !stdin.writableEnded) {
-        stdin.end()
-      }
-      consumer.handle.kill('SIGTERM')
     }
+    return triggers
+  }
 
-    await Promise.all(
-      active.map(async (c) => {
-        await c.exited
-        const stdin = c.handle.stdin as
-          | (NodeJS.WritableStream & { destroyed?: boolean; writableFinished?: boolean })
-          | null
-          | undefined
-        if (stdin && !stdin.destroyed && !stdin.writableFinished) {
-          await new Promise<void>((resolve) => {
-            const done = () => {
-              clearTimeout(timer)
-              resolve()
-            }
-            const timer = setTimeout(done, 250)
-            stdin.once('finish', done)
-            stdin.once('close', done)
-          })
-        }
-      }),
-    )
+  private async backfillChat(
+    chatId: string,
+    startIso: string,
+    endIso: string,
+  ): Promise<FeishuNotice | undefined> {
+    try {
+      const result = await this.runner.exec([
+        'im',
+        '+chat-messages-list',
+        '--as',
+        'bot',
+        '--chat-id',
+        chatId,
+        '--start',
+        startIso,
+        '--end',
+        endIso,
+        '--order',
+        'asc',
+        '--page-all',
+        '--format',
+        'json',
+      ])
+
+      if (result.exitCode !== 0) {
+        return this.buildBackfillErrorNotice(result, endIso)
+      }
+
+      const triggers = this.normalizeBackfillItems(result.stdout, chatId)
+      if (triggers.length > 0) {
+        await this.client.submitTriggers(triggers)
+      }
+      return undefined
+    }
+    catch (error) {
+      return {
+        at: endIso,
+        phase: 'backfill',
+        subtype: 'backfill_exception',
+        message: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
+  private async updateBackfillCursor(endIso: string, notices: FeishuNotice[]): Promise<void> {
+    try {
+      const existing = ((await this.client.getCursor('feishu')) as FeishuCursor | null) ?? {}
+      const nextCursor: FeishuCursor = {
+        ...existing,
+        lastBackfillAt: endIso,
+        ...(notices.length > 0 && { notices: [...(existing.notices ?? []).slice(-9), ...notices] }),
+      }
+      await this.client.setCursor('feishu', nextCursor)
+    }
+    catch {
+      // non-fatal cursor update failure
+    }
   }
 
   private async runStartupBackfill(): Promise<void> {
-    let chatIds = [...this.config.allowedChats]
-    if (chatIds.length === 0) {
-      try {
-        const res = await this.client.rpc<{ items: Thread[] }>({
-          method: 'query',
-          target: 'threads',
-          limit: 200,
-        })
-        const discovered = new Set<string>()
-        for (const thread of res.items) {
-          if (thread.ref.source !== 'feishu') continue
-          const colonIdx = thread.ref.id.indexOf(':')
-          const chatId = colonIdx > 0 ? thread.ref.id.slice(0, colonIdx) : thread.ref.id
-          if (chatId && chatId !== 'card') {
-            discovered.add(chatId)
-          }
-        }
-        chatIds = [...discovered]
-      } catch {
-        // skip gracefully if thread query fails
-      }
-    }
+    const chatIds = await this.discoverBackfillChats()
     if (chatIds.length === 0) {
       return
     }
@@ -577,171 +822,102 @@ export class FeishuSourceDaemon {
     const notices: FeishuNotice[] = []
 
     for (const chatId of chatIds) {
-      try {
-        const result = await this.runner.exec([
-          'im',
-          '+chat-messages-list',
-          '--as',
-          'bot',
-          '--chat-id',
-          chatId,
-          '--start',
-          startIso,
-          '--end',
-          endIso,
-          '--order',
-          'asc',
-          '--page-all',
-          '--format',
-          'json',
-        ])
-
-        if (result.exitCode !== 0) {
-          const errInfo = parseLarkErrorEnvelope(result)
-          if (errInfo.subtype === 'missing_scope' || /missing_scope/i.test(errInfo.message)) {
-            notices.push({
-              at: endIso,
-              phase: 'backfill',
-              subtype: 'missing_scope',
-              message: errInfo.message,
-              missingScopes: errInfo.missingScopes,
-            })
-            continue
-          }
-          notices.push({
-            at: endIso,
-            phase: 'backfill',
-            subtype: errInfo.subtype ?? 'backfill_error',
-            message: errInfo.message,
-          })
-          continue
-        }
-
-        const parsed = JSON.parse(result.stdout || '{}') as Record<string, unknown>
-        const rawItems = Array.isArray(parsed.messages)
-          ? parsed.messages
-          : Array.isArray(parsed.items)
-            ? parsed.items
-            : Array.isArray(asRecord(parsed.data)?.items)
-              ? (asRecord(parsed.data)!.items as unknown[])
-              : []
-
-        const triggers: Trigger[] = []
-        for (const item of rawItems) {
-          const itemRec = asRecord(item)
-          const normalized = normalizeFeishuMessageEvent(
-            itemRec && !itemRec.chat_id ? { ...itemRec, chat_id: chatId } : item,
-            this.config,
-          )
-          if (normalized) {
-            triggers.push(normalized)
-          }
-        }
-
-        if (triggers.length > 0) {
-          await this.client.submitTriggers(triggers)
-        }
-      } catch (err) {
-        notices.push({
-          at: endIso,
-          phase: 'backfill',
-          subtype: 'backfill_exception',
-          message: err instanceof Error ? err.message : String(err),
-        })
+      const notice = await this.backfillChat(chatId, startIso, endIso)
+      if (notice) {
+        notices.push(notice)
       }
     }
 
-    try {
-      const existing = ((await this.client.getCursor('feishu')) as FeishuCursor | null) ?? {}
-      const nextCursor: FeishuCursor = {
-        ...existing,
-        lastBackfillAt: endIso,
-        ...(notices.length > 0
-          ? { notices: [...(existing.notices ?? []).slice(-9), ...notices] }
-          : {}),
-      }
-      await this.client.setCursor('feishu', nextCursor)
-    } catch {
-      // non-fatal cursor update failure
-    }
+    await this.updateBackfillCursor(endIso, notices)
   }
 
-  private spawnAndAwaitReady(
+  private attachStdoutHandler(
+    handle: LarkConsumeHandle,
     eventKey: string,
     onEvent: (payload: unknown) => Promise<void>,
-  ): Promise<ActiveConsumer> {
-    const handle = this.runner.spawnConsume(eventKey, ['--as', 'bot'])
-    const stdinKeepAlive = new PassThrough()
-    if (handle.stdin) {
-      stdinKeepAlive.pipe(handle.stdin)
-    }
+  ): void {
+    const stdoutRl = readline.createInterface({ input: handle.stdout, crlfDelay: Infinity })
+    stdoutRl.on('line', (line) => {
+      const trimmed = line.trim()
+      if (trimmed === '') {
+        return
+      }
+      try {
+        const payload = JSON.parse(trimmed) as unknown
+        void onEvent(payload).catch((error) => {
+          console.error(`[feishu] failed to handle ${eventKey}:`, error)
+        })
+      }
+      catch {
+        // ignore non-JSON stdout line
+      }
+    })
+  }
 
-    const exited = new Promise<void>((resolve) => {
-      let settled = false
-      const done = () => {
-        if (settled) return
-        settled = true
+  private async createConsumerExitPromise(handle: LarkConsumeHandle): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let isSettled = false
+      const done = (): void => {
+        if (isSettled) {
+          return
+        }
+        isSettled = true
         resolve()
       }
       handle.once('exit', done)
       handle.once('error', done)
     })
+  }
 
-    const stdoutRl = readline.createInterface({ input: handle.stdout, crlfDelay: Infinity })
-    stdoutRl.on('line', (line) => {
-      const trimmed = line.trim()
-      if (!trimmed) return
-      try {
-        const payload = JSON.parse(trimmed) as unknown
-        void onEvent(payload).catch((err) => {
-          console.error(`[feishu] failed to handle ${eventKey}:`, err)
-        })
-      } catch {
-        // ignore non-JSON stdout line
-      }
-    })
-
+  private async awaitReadyOrFailure(
+    consumer: ActiveConsumer,
+  ): Promise<ActiveConsumer> {
+    const { eventKey, handle, stdinKeepAlive } = consumer
     return new Promise<ActiveConsumer>((resolve, reject) => {
-      let settled = false
+      let isSettled = false
       const stderrLines: string[] = []
       const stderrRl = readline.createInterface({ input: handle.stderr, crlfDelay: Infinity })
 
       const timer = setTimeout(() => {
-        if (settled) return
-        settled = true
+        if (isSettled) {
+          return
+        }
+        isSettled = true
         stdinKeepAlive.end()
         handle.kill('SIGTERM')
         reject(new Error(`Timed out waiting for [event] ready on ${eventKey}`))
       }, this.readyTimeoutMs)
 
-      const failBeforeReady = (reason: string) => {
-        if (settled) return
-        settled = true
+      const failBeforeReady = (reason: string): void => {
+        if (isSettled) {
+          return
+        }
+        isSettled = true
         clearTimeout(timer)
         reject(new Error(`lark-cli event consume ${eventKey} failed before ready: ${reason}`))
       }
 
       stderrRl.on('line', (line) => {
         stderrLines.push(line)
-        if (!settled && line.includes('[event] ready')) {
-          settled = true
+        if (!isSettled && line.includes('[event] ready')) {
+          isSettled = true
           clearTimeout(timer)
-          resolve({ eventKey, handle, stdinKeepAlive, exited })
+          resolve(consumer)
         }
       })
 
-      handle.once('error', (err) => {
-        if (!settled) {
-          failBeforeReady(err.message)
+      handle.once('error', (error) => {
+        if (!isSettled) {
+          failBeforeReady(error.message)
           return
         }
         if (!this.stopped) {
-          const fatal = new Error(`lark-cli event consume ${eventKey} errored: ${err.message}`)
+          const fatal = new Error(`lark-cli event consume ${eventKey} errored: ${error.message}`)
           void this.stop().finally(() => this.onFatalError?.(fatal))
         }
       })
       handle.once('exit', (code) => {
-        if (!settled) {
+        if (!isSettled) {
           failBeforeReady(`exit=${code ?? 'null'} ${stderrLines.join(' | ')}`)
           return
         }
@@ -753,15 +929,34 @@ export class FeishuSourceDaemon {
     })
   }
 
+  private async spawnAndAwaitReady(
+    eventKey: string,
+    onEvent: (payload: unknown) => Promise<void>,
+  ): Promise<ActiveConsumer> {
+    const handle = this.runner.spawnConsume(eventKey, ['--as', 'bot'])
+    const stdinKeepAlive = new PassThrough()
+    if (handle.stdin) {
+      stdinKeepAlive.pipe(handle.stdin)
+    }
+
+    const exited = this.createConsumerExitPromise(handle)
+    this.attachStdoutHandler(handle, eventKey, onEvent)
+    return this.awaitReadyOrFailure({ eventKey, handle, stdinKeepAlive, exited })
+  }
+
   private async handleMessageEvent(payload: unknown): Promise<void> {
     const trigger = normalizeFeishuMessageEvent(payload, this.config)
-    if (!trigger) return
+    if (!trigger) {
+      return
+    }
     await this.client.submitTrigger(trigger)
   }
 
   private async handleCardActionEvent(payload: unknown): Promise<void> {
     const action = normalizeFeishuCardAction(payload, this.config)
-    if (!action) return
+    if (!action) {
+      return
+    }
 
     if (action.kind === 'stop_ticket') {
       await this.client.rpc({
@@ -786,7 +981,9 @@ export class FeishuSourceDaemon {
   }
 
   private scheduleOutboxPoll(): void {
-    if (this.stopped) return
+    if (this.stopped) {
+      return
+    }
     this.outboxTimer = setTimeout(() => {
       void this.drainOutboxOnce().finally(() => {
         this.scheduleOutboxPoll()
@@ -794,27 +991,9 @@ export class FeishuSourceDaemon {
     }, this.outboxPollMs)
   }
 
-  async drainOutboxOnce(): Promise<void> {
-    if (this.stopped || this.outboxInFlight) return
-    this.outboxInFlight = true
-    try {
-      const items = await this.client.claimOutbox('feishu', 10)
-      for (const row of items) {
-        if (this.stopped) break
-        await this.deliverOutboxRow(row)
-      }
-    } catch (err) {
-      if (!this.stopped) {
-        console.error('[feishu] outbox poll failed:', err)
-      }
-    } finally {
-      this.outboxInFlight = false
-    }
-  }
-
   private async deliverOutboxRow(row: OutboxRow): Promise<void> {
     const messageId = extractReplyTarget(row)
-    if (!messageId) {
+    if (messageId === undefined) {
       await this.client.settleOutbox(row.id, {
         status: 'gone',
         reason: 'Missing Feishu replyTo message_id',
@@ -824,8 +1003,21 @@ export class FeishuSourceDaemon {
 
     const idempotencyKey = row.id.length > 50 ? key('feishu-idem', row.id) : row.id
     const cardJson = asString(row.message.channel.meta?.cardJson)
-    const args = cardJson
+    const arguments_ = cardJson === undefined
       ? [
+          'im',
+          '+messages-reply',
+          '--as',
+          'bot',
+          '--message-id',
+          messageId,
+          '--markdown',
+          row.message.text,
+          '--reply-in-thread',
+          '--idempotency-key',
+          idempotencyKey,
+        ]
+      : [
           'im',
           '+messages-reply',
           '--as',
@@ -840,61 +1032,125 @@ export class FeishuSourceDaemon {
           '--idempotency-key',
           idempotencyKey,
         ]
-      : [
-          'im',
-          '+messages-reply',
-          '--as',
-          'bot',
-          '--message-id',
-          messageId,
-          '--markdown',
-          row.message.text,
-          '--reply-in-thread',
-          '--idempotency-key',
-          idempotencyKey,
-        ]
 
     try {
-      const result = await this.runner.exec(args)
+      const result = await this.runner.exec(arguments_)
       if (result.exitCode === 0) {
         await this.client.settleOutbox(row.id, { status: 'sent' })
         return
       }
 
-      const { withdrawn, message } = isWithdrawnReplyError(result)
+      const { withdrawn, message } = checkWithdrawnReplyError(result)
       if (withdrawn) {
         await this.client.settleOutbox(row.id, { status: 'gone', reason: message })
         return
       }
 
       await this.client.settleOutbox(row.id, { status: 'retry', error: message })
-    } catch (err) {
+    }
+    catch (error) {
       await this.client.settleOutbox(row.id, {
         status: 'retry',
-        error: err instanceof Error ? err.message : String(err),
+        error: error instanceof Error ? error.message : String(error),
       })
+    }
+  }
+
+  async start(): Promise<void> {
+    this.stopped = false
+    await this.runStartupBackfill()
+
+    try {
+      const messageConsumer = await this.spawnAndAwaitReady('im.message.receive_v1', async payload =>
+        this.handleMessageEvent(payload))
+      this.consumers.push(messageConsumer)
+
+      const cardConsumer = await this.spawnAndAwaitReady('card.action.trigger', async payload =>
+        this.handleCardActionEvent(payload))
+      this.consumers.push(cardConsumer)
+    }
+    catch (error) {
+      await this.stop()
+      throw error
+    }
+
+    this.scheduleOutboxPoll()
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true
+    if (this.outboxTimer) {
+      clearTimeout(this.outboxTimer)
+      this.outboxTimer = undefined
+    }
+
+    const active = [...this.consumers]
+    this.consumers.length = 0
+
+    for (const consumer of active) {
+      if (!consumer.stdinKeepAlive.writableEnded) {
+        consumer.stdinKeepAlive.end()
+      }
+      const stdin = consumer.handle.stdin
+      if (stdin && !stdin.destroyed && !stdin.writableEnded) {
+        stdin.end()
+      }
+      consumer.handle.kill('SIGTERM')
+    }
+
+    await Promise.all(
+      active.map(async (c) => {
+        await c.exited
+        const stdin = c.handle.stdin
+        if (stdin && !stdin.destroyed && !stdin.writableFinished) {
+          await new Promise<void>((resolve) => {
+            let timer: NodeJS.Timeout | undefined
+            const done = (): void => {
+              clearTimeout(timer)
+              resolve()
+            }
+            timer = setTimeout(done, 250)
+            stdin.once('finish', done)
+            stdin.once('close', done)
+          })
+        }
+      }),
+    )
+  }
+
+  async drainOutboxOnce(): Promise<void> {
+    if (this.stopped || this.outboxInFlight) {
+      return
+    }
+    this.outboxInFlight = true
+    try {
+      const items = await this.client.claimOutbox('feishu', 10)
+      for (const row of items) {
+        if (this.stopped) {
+          break
+        }
+        await this.deliverOutboxRow(row)
+      }
+    }
+    catch (error) {
+      if (!this.stopped) {
+        console.error('[feishu] outbox poll failed:', error)
+      }
+    }
+    finally {
+      this.outboxInFlight = false
     }
   }
 }
 
-/**
- * CLI entrypoint for `famlr internal source-feishu` invoked by `SourceSupervisor`.
- */
-export async function runFeishuSourceCli(argv: string[] = process.argv.slice(2)): Promise<number> {
-  const socketIdx = argv.indexOf('--socket')
-  const socketPath =
-    (socketIdx >= 0 ? argv[socketIdx + 1] : undefined) ??
-    process.env.FAMLR_SOCKET ??
-    path.join(process.env.FAMLR_HOME ?? path.join(process.env.HOME ?? '.', '.famlr'), 'famlr.sock')
-
-  const client = new BusClient(socketPath)
-  const sourcesRes = await client.rpc<{ items: SourceRecord[] }>({
+async function loadFeishuDaemonConfig(client: BusClient): Promise<FeishuSourceConfig | undefined> {
+  const sourcesResult = await client.rpc<{ items: SourceRecord[] }>({
     method: 'query',
     target: 'sources',
   })
-  const feishuSource = sourcesRes.items.find((s) => s.id === 'feishu')
+  const feishuSource = sourcesResult.items.find(s => s.id === 'feishu')
   if (!feishuSource || !feishuSource.enabled) {
-    return 0
+    return undefined
   }
 
   const policyEntry = await client.rpc<{ value: PolicyConfig } | null>({
@@ -902,31 +1158,48 @@ export async function runFeishuSourceCli(argv: string[] = process.argv.slice(2))
     target: 'policy',
   })
   const parsedConfig = FeishuSourceConfigSchema.parse(feishuSource.config ?? {})
-  const config: FeishuSourceConfig = {
+  const policyOwnerOpenId = policyEntry?.value.ownerOpenId ?? ''
+  return {
     ...parsedConfig,
-    ownerOpenId: parsedConfig.ownerOpenId || policyEntry?.value.ownerOpenId || '',
+    ownerOpenId: parsedConfig.ownerOpenId === '' ? policyOwnerOpenId : parsedConfig.ownerOpenId,
+  }
+}
+
+/**
+ * CLI entrypoint for `famlr internal source-feishu` invoked by `SourceSupervisor`.
+ */
+export async function runFeishuSourceCli(argv: string[] = process.argv.slice(2)): Promise<number> {
+  const socketIndex = argv.indexOf('--socket')
+  const socketPath
+    = (socketIndex === -1 ? undefined : argv[socketIndex + 1])
+      ?? process.env.FAMLR_SOCKET
+      ?? path.join(process.env.FAMLR_HOME ?? path.join(process.env.HOME ?? '.', '.famlr'), 'famlr.sock')
+
+  const client = new BusClient(socketPath)
+  const config = await loadFeishuDaemonConfig(client)
+  if (!config) {
+    return 0
   }
 
   let fatalError: Error | undefined
-  let resolveDone!: () => void
-  const donePromise = new Promise<void>((resolve) => {
-    resolveDone = resolve
-  })
+  const { promise: donePromise, resolve: resolveDone } = Promise.withResolvers<void>()
 
   const daemon = new FeishuSourceDaemon({
     client,
     config,
-    onFatalError: (err) => {
-      fatalError = err
+    onFatalError: (error) => {
+      fatalError = error
       resolveDone()
     },
   })
   await daemon.start()
 
-  let stopping = false
-  const shutdown = () => {
-    if (stopping) return
-    stopping = true
+  let isStopping = false
+  const shutdown = (): void => {
+    if (isStopping) {
+      return
+    }
+    isStopping = true
     void daemon.stop().finally(resolveDone)
   }
   process.once('SIGINT', shutdown)
@@ -943,14 +1216,21 @@ export async function runFeishuSourceCli(argv: string[] = process.argv.slice(2))
   return 0
 }
 
-const isDirectExecution =
-  typeof process.argv[1] === 'string' &&
-  path.basename(process.argv[1]) === 'feishu.ts' &&
-  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+const isDirectExecution
+  = typeof process.argv[1] === 'string'
+    && path.basename(process.argv[1]) === 'feishu.ts'
+    && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+
+async function runDirectFeishuCli(): Promise<void> {
+  try {
+    await runFeishuSourceCli()
+  }
+  catch (error) {
+    console.error(error instanceof Error ? error.message : String(error))
+    process.exitCode = 1
+  }
+}
 
 if (isDirectExecution) {
-  runFeishuSourceCli().catch((err) => {
-    console.error(err instanceof Error ? err.message : String(err))
-    process.exitCode = 1
-  })
+  void runDirectFeishuCli()
 }

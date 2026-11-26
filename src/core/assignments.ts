@@ -1,35 +1,79 @@
+import type { Assignment, Ticket, WorkerReport } from './model.ts'
+import type { PartDependencies } from './part.ts'
+import type { Replies } from './replies.ts'
+import type { Tickets } from './tickets.ts'
 import { DomainError } from './errors.ts'
 import { isoTime, key } from './ids.ts'
 import {
+  isLiveTicket,
   latestAssignment,
-  liveTicket,
   runningAssignment,
-  type Assignment,
-  type Ticket,
-  type WorkerReport,
 } from './model.ts'
-import { enqueueForEval, isHandedBackFromTicket, updateDisposition, type PartDeps } from './part.ts'
-import type { Replies } from './replies.ts'
+import { enqueueForEval, isHandedBackFromTicket, updateDisposition } from './part.ts'
 import { canRetry } from './stage.ts'
-import type { Tickets } from './tickets.ts'
 
 /**
  * Owns Assignment lifecycle, input delivery/read tracking, worker reports, handback, interruption, and stop/retry.
  */
 export class Assignments {
-  private readonly deps: PartDeps
+  private readonly deps: PartDependencies
   private readonly tickets: Tickets
   private readonly replies: Replies
 
-  constructor(deps: PartDeps, tickets: Tickets, replies: Replies) {
-    this.deps = deps
+  constructor(dependencies: PartDependencies, tickets: Tickets, replies: Replies) {
+    this.deps = dependencies
     this.tickets = tickets
     this.replies = replies
   }
 
+  private applyReportState(options: {
+    ticket: Ticket
+    assignment: Assignment
+    report: WorkerReport
+    now: string
+  }): void {
+    const { ticket, assignment, report, now } = options
+    const reportAt = isoTime(report.at)
+    assignment.report = { ...report, at: reportAt }
+
+    if (report.state === 'attention') {
+      ticket.attention = {
+        id: key('att', ticket.id, assignment.id, reportAt),
+        question: report.question ?? report.summary,
+        at: reportAt,
+      }
+      return
+    }
+
+    if (report.state === 'failed') {
+      assignment.state = 'failed'
+      assignment.endedAt = now
+      return
+    }
+
+    if (report.state === 'blocked' || report.state === 'dropped') {
+      assignment.state = 'completed'
+      assignment.endedAt = now
+      return
+    }
+
+    this.markReportAnswered(ticket, now)
+    if (report.state === 'ready' || report.state === 'waiting') {
+      assignment.state = 'completed'
+      assignment.endedAt = now
+    }
+  }
+
+  private markReportAnswered(ticket: Ticket, now: string): void {
+    const answeredAt = ticket.attention?.answeredAt
+    if (ticket.attention !== undefined && (answeredAt === undefined || answeredAt === '')) {
+      ticket.attention.answeredAt = now
+    }
+  }
+
   assignmentStarted(ticketId: string, assignmentId: string): void {
     const ticket = this.tickets.require(ticketId)
-    const assignment = ticket.assignments.find((a) => a.id === assignmentId)
+    const assignment = ticket.assignments.find(a => a.id === assignmentId)
     if (!assignment) {
       throw new DomainError('invalidReport', `Unknown assignment ${assignmentId} on ticket ${ticketId}`)
     }
@@ -48,11 +92,11 @@ export class Assignments {
     const idSet = new Set(inputIds)
 
     for (const input of ticket.inputs) {
-      if (idSet.has(input.id) && !input.deliveredAt) {
+      if (idSet.has(input.id) && (input.deliveredAt === undefined || input.deliveredAt === '')) {
         input.deliveredAt = now
       }
     }
-    ticket.undelivered = ticket.undelivered.filter((id) => !idSet.has(id))
+    ticket.undelivered = ticket.undelivered.filter(id => !idSet.has(id))
     ticket.delivery = undefined
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
@@ -65,12 +109,14 @@ export class Assignments {
     const idSet = new Set(inputIds)
 
     for (const input of ticket.inputs) {
-      if (idSet.has(input.id)) {
-        input.deliveredAt ??= now
-        input.readAt = now
+      if (!idSet.has(input.id)) {
+        continue
       }
+
+      input.deliveredAt ??= now
+      input.readAt = now
     }
-    ticket.undelivered = ticket.undelivered.filter((id) => !idSet.has(id))
+    ticket.undelivered = ticket.undelivered.filter(id => !idSet.has(id))
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
     this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
@@ -78,8 +124,9 @@ export class Assignments {
 
   turnEnded(ticketId: string, assignmentId: string): void {
     const ticket = this.tickets.require(ticketId)
-    const assignment = ticket.assignments.find((a) => a.id === assignmentId)
-    if (!assignment) return
+    const assignment = ticket.assignments.find(a => a.id === assignmentId)
+    if (!assignment)
+      return
     if (assignment.state === 'running') {
       const now = isoTime(this.deps.now())
       assignment.state = 'completed'
@@ -101,7 +148,7 @@ export class Assignments {
 
   report(ticketId: string, report: WorkerReport): Ticket {
     const ticket = this.tickets.require(ticketId)
-    if (!liveTicket(ticket)) {
+    if (!isLiveTicket(ticket)) {
       throw new DomainError('ticketEnded', `Ticket ${ticketId} has ended`)
     }
     const assignment = runningAssignment(ticket) ?? latestAssignment(ticket)
@@ -110,30 +157,7 @@ export class Assignments {
     }
 
     const now = isoTime(this.deps.now())
-    const reportAt = isoTime(report.at)
-    assignment.report = { ...report, at: reportAt }
-
-    if (report.state === 'attention') {
-      ticket.attention = {
-        id: key('att', ticketId, assignment.id, reportAt),
-        question: report.question ?? report.summary,
-        at: reportAt,
-      }
-    } else if (report.state === 'progress' || report.state === 'waiting' || report.state === 'ready') {
-      if (ticket.attention && !ticket.attention.answeredAt) {
-        ticket.attention.answeredAt = now
-      }
-      if (report.state === 'ready' || report.state === 'waiting') {
-        assignment.state = 'completed'
-        assignment.endedAt = now
-      }
-    } else if (report.state === 'failed') {
-      assignment.state = 'failed'
-      assignment.endedAt = now
-    } else if (report.state === 'blocked' || report.state === 'dropped') {
-      assignment.state = 'completed'
-      assignment.endedAt = now
-    }
+    this.applyReportState({ ticket, assignment, report, now })
 
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
@@ -146,11 +170,12 @@ export class Assignments {
     })
 
     if (report.state === 'ready') {
-      const hasOpenFollows = ticket.follows?.some((f) => !f.closed) ?? false
+      const hasOpenFollows = ticket.follows?.some(f => f.closed !== true) ?? false
       if (!hasOpenFollows) {
         return this.tickets.endTicket(ticketId, 'ready')
       }
-    } else if (report.state === 'dropped') {
+    }
+    else if (report.state === 'dropped') {
       return this.tickets.endTicket(ticketId, 'dropped')
     }
 
@@ -164,7 +189,7 @@ export class Assignments {
       throw new DomainError('unknownTrigger', `Unknown trigger: ${triggerId}`)
     }
     const disp = this.deps.repo.triggers.getDisposition(triggerId)
-    if (disp?.acked || !trigger.channel) {
+    if (disp?.acked === true || !trigger.channel) {
       return false
     }
     const now = isoTime(this.deps.now())
@@ -175,7 +200,7 @@ export class Assignments {
       text,
       idempotencyKey: key('ack', ticketId, triggerId),
     })
-    updateDisposition(this.deps, triggerId, { acked: true }, now)
+    updateDisposition(this.deps, { triggerId, patch: { acked: true }, at: now })
     return true
   }
 
@@ -188,31 +213,31 @@ export class Assignments {
 
     const now = isoTime(this.deps.now())
     const disp = this.deps.repo.triggers.getDisposition(triggerId)
-    const handbacks = new Set(disp?.handbacks ?? [])
+    const handbacks = new Set(disp?.handbacks)
     handbacks.add(ticketId)
-    updateDisposition(this.deps, triggerId, { handbacks: [...handbacks] }, now)
+    updateDisposition(this.deps, { triggerId, patch: { handbacks: [...handbacks] }, at: now })
 
     const handedBackInputIds = new Set(
-      ticket.inputs.filter((i) => i.triggerId === triggerId).map((i) => i.id),
+      ticket.inputs.filter(index => index.triggerId === triggerId).map(index => index.id),
     )
     if (handedBackInputIds.size > 0) {
-      ticket.undelivered = ticket.undelivered.filter((id) => !handedBackInputIds.has(id))
+      ticket.undelivered = ticket.undelivered.filter(id => !handedBackInputIds.has(id))
       ticket.updatedAt = now
       this.deps.repo.tickets.save(ticket)
       this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
     }
 
-    const primaryRef = trigger.threads[0] ?? { source: trigger.source, id: trigger.id }
-    enqueueForEval(this.deps, primaryRef, trigger.id, now)
+    const primaryReference = trigger.threads[0] ?? { source: trigger.source, id: trigger.id }
+    enqueueForEval(this.deps, { reference: primaryReference, triggerId: trigger.id, at: now })
     return true
   }
 
   assignmentInterrupted(ticketId: string, assignmentId: string): void {
     const ticket = this.tickets.require(ticketId)
-    if (!liveTicket(ticket)) {
+    if (!isLiveTicket(ticket)) {
       return
     }
-    const assignment = ticket.assignments.find((a) => a.id === assignmentId)
+    const assignment = ticket.assignments.find(a => a.id === assignmentId)
     if (!assignment) {
       throw new DomainError('invalidReport', `Unknown assignment ${assignmentId} on ticket ${ticketId}`)
     }
@@ -223,12 +248,14 @@ export class Assignments {
 
     const undeliveredSet = new Set(ticket.undelivered)
     for (const input of ticket.inputs) {
-      if (!input.readAt && !isHandedBackFromTicket(this.deps, ticketId, input.triggerId)) {
-        input.deliveredAt = undefined
-        if (!undeliveredSet.has(input.id)) {
-          ticket.undelivered.push(input.id)
-          undeliveredSet.add(input.id)
-        }
+      if ((input.readAt !== undefined && input.readAt !== '') || isHandedBackFromTicket(this.deps, ticketId, input.triggerId)) {
+        continue
+      }
+
+      input.deliveredAt = undefined
+      if (!undeliveredSet.has(input.id)) {
+        ticket.undelivered.push(input.id)
+        undeliveredSet.add(input.id)
       }
     }
 
@@ -247,7 +274,7 @@ export class Assignments {
 
   stopTicket(ticketId: string, reason?: string): Ticket {
     const ticket = this.tickets.require(ticketId)
-    if (!liveTicket(ticket)) {
+    if (!isLiveTicket(ticket)) {
       return ticket
     }
     this.deps.executor.stopTicket(ticketId, reason)

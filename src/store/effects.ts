@@ -18,7 +18,7 @@ export interface EffectContext {
   attempts: number
 }
 
-export type EffectRunner = (payload: unknown, ctx: EffectContext) => Promise<unknown> | unknown
+export type EffectRunner = (payload: unknown, context: EffectContext) => Promise<unknown> | unknown
 
 export interface EffectHandlerOptions {
   concurrency?: number
@@ -58,23 +58,76 @@ export class EffectsQueue {
   private readonly runningCounts = new Map<string, number>()
   private readonly inflight = new Set<Promise<void>>()
 
-  constructor(store: SqliteStore, opts?: { now?: () => number }) {
+  constructor(store: SqliteStore, options?: { now?: () => number }) {
     this.store = store
-    this.now = opts?.now ?? (() => Date.now())
+    this.now = options?.now ?? (() => Date.now())
+  }
+
+  private async runRow(row: EffectRow, handler: RegisteredHandler): Promise<void> {
+    const payload = JSON.parse(row.payload) as unknown
+    try {
+      const result = await handler.runner(payload, {
+        id: row.id,
+        kind: row.kind,
+        key: row.key,
+        attempts: row.attempts,
+      })
+
+      if (result === Later || result instanceof Later) {
+        const delayMs = result instanceof Later ? (result.delayMs ?? handler.baseDelayMs) : handler.baseDelayMs
+        const ts = this.now()
+        this.store.db
+          .prepare('UPDATE effects SET state = \'waiting\', available_at = ?, updated_at = ? WHERE id = ?')
+          .run(ts + delayMs, ts, row.id)
+        return
+      }
+
+      const ts = this.now()
+      this.store.db
+        .prepare('UPDATE effects SET state = \'done\', last_error = NULL, updated_at = ? WHERE id = ?')
+        .run(ts, row.id)
+    }
+    catch (error) {
+      if (error instanceof Later) {
+        const delayMs = error.delayMs ?? handler.baseDelayMs
+        const ts = this.now()
+        this.store.db
+          .prepare('UPDATE effects SET state = \'waiting\', available_at = ?, updated_at = ? WHERE id = ?')
+          .run(ts + delayMs, ts, row.id)
+        return
+      }
+
+      const nextAttempts = row.attempts + 1
+      const ts = this.now()
+      const message = error instanceof Error ? error.message : String(error)
+      if (nextAttempts >= handler.maxAttempts) {
+        this.store.db
+          .prepare('UPDATE effects SET state = \'dead\', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?')
+          .run(nextAttempts, message, ts, row.id)
+      }
+      else {
+        const backoff = Math.min(handler.maxDelayMs, handler.baseDelayMs * 2 ** (nextAttempts - 1))
+        this.store.db
+          .prepare(
+            'UPDATE effects SET state = \'waiting\', attempts = ?, available_at = ?, last_error = ?, updated_at = ? WHERE id = ?',
+          )
+          .run(nextAttempts, ts + backoff, message, ts, row.id)
+      }
+    }
   }
 
   /**
    * Enqueues an effect. If a `'waiting'` row with the same `(kind, key)` already exists,
    * updates its payload in place without changing its queue position.
    */
-  enqueue(kind: string, key: string, payload: unknown, opts?: { delayMs?: number }): number {
+  enqueue(kind: string, key: string, payload?: unknown): number {
     const ts = this.now()
-    const availableAt = ts + (opts?.delayMs ?? 0)
+    const availableAt = ts
     const json = JSON.stringify(payload ?? null)
 
     return this.store.atomic(() => {
       const existing = this.store.db
-        .prepare("SELECT id FROM effects WHERE kind = ? AND key = ? AND state = 'waiting' ORDER BY id ASC LIMIT 1")
+        .prepare('SELECT id FROM effects WHERE kind = ? AND key = ? AND state = \'waiting\' ORDER BY id ASC LIMIT 1')
         .get(kind, key) as { id: number } | undefined
 
       if (existing) {
@@ -84,26 +137,26 @@ export class EffectsQueue {
         return existing.id
       }
 
-      const res = this.store.db
+      const result = this.store.db
         .prepare(
           `INSERT INTO effects (kind, key, payload, state, attempts, available_at, created_at, updated_at)
            VALUES (?, ?, ?, 'waiting', 0, ?, ?, ?)`,
         )
         .run(kind, key, json, availableAt, ts, ts)
-      return Number(res.lastInsertRowid)
+      return Number(result.lastInsertRowid)
     })
   }
 
   /**
    * Registers a handler for `kind`.
    */
-  handle(kind: string, runner: EffectRunner, opts: EffectHandlerOptions = {}): void {
+  handle(kind: string, runner: EffectRunner, options: EffectHandlerOptions = {}): void {
     this.handlers.set(kind, {
       runner,
-      concurrency: opts.concurrency ?? 1,
-      baseDelayMs: opts.baseDelayMs ?? 1000,
-      maxDelayMs: opts.maxDelayMs ?? 60_000,
-      maxAttempts: opts.maxAttempts ?? 5,
+      concurrency: options.concurrency ?? 1,
+      baseDelayMs: options.baseDelayMs ?? 1000,
+      maxDelayMs: options.maxDelayMs ?? 60_000,
+      maxAttempts: options.maxAttempts ?? 5,
     })
   }
 
@@ -134,7 +187,7 @@ export class EffectsQueue {
 
         for (const row of rows) {
           this.store.db
-            .prepare("UPDATE effects SET state = 'running', updated_at = ? WHERE id = ?")
+            .prepare('UPDATE effects SET state = \'running\', updated_at = ? WHERE id = ?')
             .run(ts, row.id)
         }
         return rows
@@ -143,66 +196,22 @@ export class EffectsQueue {
       for (const row of claimed) {
         started += 1
         this.runningCounts.set(kind, (this.runningCounts.get(kind) ?? 0) + 1)
-        const task = this.runRow(row, handler).finally(() => {
-          this.runningCounts.set(kind, Math.max(0, (this.runningCounts.get(kind) ?? 1) - 1))
-          this.inflight.delete(task)
-        })
+        const { promise: task, resolve } = Promise.withResolvers<void>()
         this.inflight.add(task)
+        void (async () => {
+          try {
+            await this.runRow(row, handler)
+          }
+          finally {
+            this.runningCounts.set(kind, Math.max(0, (this.runningCounts.get(kind) ?? 1) - 1))
+            this.inflight.delete(task)
+            resolve()
+          }
+        })()
       }
     }
 
     return started
-  }
-
-  private async runRow(row: EffectRow, handler: RegisteredHandler): Promise<void> {
-    const payload = JSON.parse(row.payload) as unknown
-    try {
-      const result = await handler.runner(payload, {
-        id: row.id,
-        kind: row.kind,
-        key: row.key,
-        attempts: row.attempts,
-      })
-
-      if (result instanceof Later || result === Later) {
-        const delayMs = result instanceof Later ? (result.delayMs ?? handler.baseDelayMs) : handler.baseDelayMs
-        const ts = this.now()
-        this.store.db
-          .prepare("UPDATE effects SET state = 'waiting', available_at = ?, updated_at = ? WHERE id = ?")
-          .run(ts + delayMs, ts, row.id)
-        return
-      }
-
-      const ts = this.now()
-      this.store.db
-        .prepare("UPDATE effects SET state = 'done', last_error = NULL, updated_at = ? WHERE id = ?")
-        .run(ts, row.id)
-    } catch (error) {
-      if (error instanceof Later) {
-        const delayMs = error.delayMs ?? handler.baseDelayMs
-        const ts = this.now()
-        this.store.db
-          .prepare("UPDATE effects SET state = 'waiting', available_at = ?, updated_at = ? WHERE id = ?")
-          .run(ts + delayMs, ts, row.id)
-        return
-      }
-
-      const nextAttempts = row.attempts + 1
-      const ts = this.now()
-      const message = error instanceof Error ? error.message : String(error)
-      if (nextAttempts >= handler.maxAttempts) {
-        this.store.db
-          .prepare("UPDATE effects SET state = 'dead', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?")
-          .run(nextAttempts, message, ts, row.id)
-      } else {
-        const backoff = Math.min(handler.maxDelayMs, handler.baseDelayMs * 2 ** (nextAttempts - 1))
-        this.store.db
-          .prepare(
-            "UPDATE effects SET state = 'waiting', attempts = ?, available_at = ?, last_error = ?, updated_at = ? WHERE id = ?",
-          )
-          .run(nextAttempts, ts + backoff, message, ts, row.id)
-      }
-    }
   }
 
   /**
@@ -212,7 +221,7 @@ export class EffectsQueue {
     if (this.inflight.size === 0) {
       return
     }
-    await Promise.allSettled([...this.inflight])
+    await Promise.allSettled(this.inflight)
   }
 
   /**
@@ -224,7 +233,7 @@ export class EffectsQueue {
       if (this.inflight.size === 0) {
         break
       }
-      await Promise.all([...this.inflight])
+      await Promise.all(this.inflight)
     }
   }
 }

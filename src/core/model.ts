@@ -1,21 +1,21 @@
-import { threadKey } from './ids.ts'
 import type { Repositories } from './ports.ts'
 import type { Reason } from './reasons.ts'
+import { threadKey } from './ids.ts'
 
-export interface ActorRef {
+export interface ActorReference {
   source: string
   id: string
   name?: string
 }
 
-export interface ThreadRef {
+export interface ThreadReference {
   source: string
   id: string
 }
 
-export interface ChannelRef {
+export interface ChannelReference {
   source: string
-  thread: ThreadRef
+  thread: ThreadReference
   replyTo?: string
   meta?: Record<string, unknown>
 }
@@ -28,13 +28,13 @@ export interface Trigger {
   id: string
   source: string
   externalId?: string
-  threads: ThreadRef[]
-  actor: ActorRef
+  threads: ThreadReference[]
+  actor: ActorReference
   isOwner: boolean
   strength: Strength
   at: string
   text: string
-  channel?: ChannelRef
+  channel?: ChannelReference
   mode?: AcceptMode
   meta: Record<string, unknown>
 }
@@ -63,7 +63,7 @@ export interface Evaluation {
 
 export interface Thread {
   key: string
-  ref: ThreadRef
+  ref: ThreadReference
   createdAt: string
   subscriptions: string[]
   context?: string[]
@@ -72,13 +72,13 @@ export interface Thread {
   meta: Record<string, unknown>
 }
 
-export type DecisionKind =
-  | 'direct_reply'
-  | 'accept'
-  | 'would_accept'
-  | 'stop'
-  | 'ignore'
-  | 'unavailable'
+export type DecisionKind
+  = | 'direct_reply'
+    | 'accept'
+    | 'would_accept'
+    | 'stop'
+    | 'ignore'
+    | 'unavailable'
 
 export interface Decision {
   id: string
@@ -92,22 +92,22 @@ export interface Decision {
   at: string
 }
 
-export type AssignmentState =
-  | 'queued'
-  | 'running'
-  | 'completed'
-  | 'failed'
-  | 'interrupted'
-  | 'cancelled'
+export type AssignmentState
+  = | 'queued'
+    | 'running'
+    | 'completed'
+    | 'failed'
+    | 'interrupted'
+    | 'cancelled'
 
-export type ReportState =
-  | 'progress'
-  | 'waiting'
-  | 'attention'
-  | 'ready'
-  | 'blocked'
-  | 'failed'
-  | 'dropped'
+export type ReportState
+  = | 'progress'
+    | 'waiting'
+    | 'attention'
+    | 'ready'
+    | 'blocked'
+    | 'failed'
+    | 'dropped'
 
 export interface WorkerReport {
   state: ReportState
@@ -143,7 +143,7 @@ export interface TicketInput {
 
 export interface Follow {
   id: string
-  ref: ThreadRef
+  ref: ThreadReference
   url?: string
   closed?: boolean
   createdAt: string
@@ -177,7 +177,7 @@ export interface Ticket {
     triggerId: string
     triggerIds: string[]
   }
-  channels: ChannelRef[]
+  channels: ChannelReference[]
   follows?: Follow[]
   inputs: TicketInput[]
   undelivered: string[]
@@ -192,7 +192,7 @@ export interface Ticket {
 /**
  * Returns true if the ticket has not ended.
  */
-export function liveTicket(ticket: Ticket): boolean {
+export function isLiveTicket(ticket: Ticket): boolean {
   return ticket.ended === undefined
 }
 
@@ -207,8 +207,8 @@ export function latestAssignment(ticket: Ticket): Assignment | undefined {
  * Returns the most recent running assignment on the ticket, if any.
  */
 export function runningAssignment(ticket: Ticket): Assignment | undefined {
-  for (let i = ticket.assignments.length - 1; i >= 0; i -= 1) {
-    const assignment = ticket.assignments[i]
+  for (let index = ticket.assignments.length - 1; index >= 0; index -= 1) {
+    const assignment = ticket.assignments[index]
     if (assignment.state === 'running') {
       return assignment
     }
@@ -216,35 +216,56 @@ export function runningAssignment(ticket: Ticket): Assignment | undefined {
   return undefined
 }
 
-/**
- * Returns true if the ticket currently requires human action or review.
- */
-export function waitsForPerson(ticket: Ticket): boolean {
-  if (ticket.ended) {
-    return false
-  }
-  if (ticket.delivery) {
-    return true
-  }
-  if (ticket.attention && !ticket.attention.answeredAt) {
-    return true
-  }
-  const latest = latestAssignment(ticket)
-  const reportState = latest?.report?.state
+function hasOpenAttention(ticket: Ticket): boolean {
+  return ticket.attention !== undefined && (ticket.attention.answeredAt === undefined || ticket.attention.answeredAt === '')
+}
+
+function isActionableReportState(ticket: Ticket): boolean {
+  const reportState = latestAssignment(ticket)?.report?.state
   if (reportState === 'blocked' || reportState === 'failed') {
     return true
   }
-  if (reportState === 'ready' && ticket.follows?.some((f) => !f.closed)) {
+  return reportState === 'ready' && (ticket.follows?.some(f => f.closed !== true) ?? false)
+}
+
+/**
+ * Returns true if the ticket currently requires human action or review.
+ */
+export function isWaitingForPerson(ticket: Ticket): boolean {
+  if (ticket.ended !== undefined) {
+    return false
+  }
+  if (ticket.delivery !== undefined || hasOpenAttention(ticket)) {
     return true
   }
-  return false
+  return isActionableReportState(ticket)
 }
 
 function isResumableTicket(ticket: Ticket): boolean {
   if (!ticket.ended) {
     return true
   }
-  return ticket.ended.reason !== 'stopped' && !ticket.ended.byOwner
+  return ticket.ended.reason !== 'stopped' && ticket.ended.byOwner !== true
+}
+
+function collectThreadOwners(options: {
+  thread: Thread
+  records: Pick<Repositories, 'tickets'>
+  excluded: Set<string>
+  owners: string[]
+}): void {
+  const { thread, records, excluded, owners } = options
+  const contextSet = new Set(thread.context)
+  for (const ticketId of thread.subscriptions) {
+    if (excluded.has(ticketId) || contextSet.has(ticketId)) {
+      continue
+    }
+    const ticket = records.tickets.get(ticketId)
+    if (ticket && isResumableTicket(ticket)) {
+      excluded.add(ticketId)
+      owners.push(ticketId)
+    }
+  }
 }
 
 /**
@@ -258,26 +279,13 @@ export function followupOwners(
     return []
   }
   const disposition = records.triggers.getDisposition(trigger.id)
-  const handbacks = new Set(disposition?.handbacks ?? [])
+  const excluded = new Set(disposition?.handbacks)
   const owners: string[] = []
-  const seen = new Set<string>()
 
-  for (const ref of trigger.threads) {
-    const thread = records.threads.get(threadKey(ref))
-    if (!thread) {
-      continue
-    }
-    const contextSet = new Set(thread.context ?? [])
-    for (const ticketId of thread.subscriptions) {
-      if (seen.has(ticketId) || contextSet.has(ticketId) || handbacks.has(ticketId)) {
-        continue
-      }
-      const ticket = records.tickets.get(ticketId)
-      if (!ticket || !isResumableTicket(ticket)) {
-        continue
-      }
-      seen.add(ticketId)
-      owners.push(ticketId)
+  for (const reference of trigger.threads) {
+    const thread = records.threads.get(threadKey(reference))
+    if (thread) {
+      collectThreadOwners({ thread, records, excluded, owners })
     }
   }
 

@@ -1,10 +1,10 @@
 import type { Decision, Thread, Ticket, Trigger, TriggerDisposition } from './model.ts'
 import type {
-  DecisionRepository,
+  DecisionRepo,
   Repositories,
-  ThreadRepository,
-  TicketRepository,
-  TriggerRepository,
+  ThreadRepo,
+  TicketRepo,
+  TriggerRepo,
 } from './ports.ts'
 
 interface Snapshot {
@@ -33,7 +33,7 @@ export class MemoryRepositories implements Repositories {
   private ticketMap = new Map<string, Ticket>()
   private decisionMap = new Map<string, Decision>()
 
-  readonly triggers: TriggerRepository = {
+  readonly triggers: TriggerRepo = {
     get: (id) => {
       const value = this.triggerMap.get(id)
       return value ? structuredClone(value) : undefined
@@ -50,7 +50,7 @@ export class MemoryRepositories implements Repositories {
     },
   }
 
-  readonly threads: ThreadRepository = {
+  readonly threads: ThreadRepo = {
     get: (k) => {
       const value = this.threadMap.get(k)
       return value ? structuredClone(value) : undefined
@@ -58,10 +58,10 @@ export class MemoryRepositories implements Repositories {
     save: (thread) => {
       this.threadMap.set(thread.key, structuredClone(thread))
     },
-    list: () => Array.from(this.threadMap.values(), (v) => structuredClone(v)),
+    list: () => Array.from(this.threadMap.values(), v => structuredClone(v)),
   }
 
-  readonly tickets: TicketRepository = {
+  readonly tickets: TicketRepo = {
     get: (id) => {
       const value = this.ticketMap.get(id)
       return value ? structuredClone(value) : undefined
@@ -69,10 +69,10 @@ export class MemoryRepositories implements Repositories {
     save: (ticket) => {
       this.ticketMap.set(ticket.id, structuredClone(ticket))
     },
-    list: () => Array.from(this.ticketMap.values(), (v) => structuredClone(v)),
+    list: () => Array.from(this.ticketMap.values(), v => structuredClone(v)),
   }
 
-  readonly decisions: DecisionRepository = {
+  readonly decisions: DecisionRepo = {
     get: (id) => {
       const value = this.decisionMap.get(id)
       return value ? structuredClone(value) : undefined
@@ -82,7 +82,7 @@ export class MemoryRepositories implements Repositories {
     },
   }
 
-  atomic<T>(fn: () => T): T {
+  atomic<T>(function_: () => T): T {
     const snapshot: Snapshot = {
       triggers: cloneMap(this.triggerMap),
       dispositions: cloneMap(this.dispositionMap),
@@ -91,14 +91,15 @@ export class MemoryRepositories implements Repositories {
       decisions: cloneMap(this.decisionMap),
     }
     try {
-      return fn()
-    } catch (err) {
+      return function_()
+    }
+    catch (error) {
       this.triggerMap = snapshot.triggers
       this.dispositionMap = snapshot.dispositions
       this.threadMap = snapshot.threads
       this.ticketMap = snapshot.tickets
       this.decisionMap = snapshot.decisions
-      throw err
+      throw error
     }
   }
 }

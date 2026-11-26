@@ -32,61 +32,62 @@ export interface DriverLaunchSpec {
 
 export interface AgentDriver {
   readonly kind: DriverKind
-  prepareLaunch(ctx: DriverLaunchContext): DriverLaunchSpec
+  prepareLaunch: (context: DriverLaunchContext) => DriverLaunchSpec
 }
 
-function buildAgentEnv(ctx: DriverLaunchContext): Record<string, string> {
-  const env: Record<string, string> = {
-    FAMLR_SOCKET: ctx.socketPath,
-    FAMLR_ROLE: ctx.role,
+function buildAgentEnvironment(context: DriverLaunchContext): Record<string, string> {
+  const environment: Record<string, string> = {
+    FAMLR_SOCKET: context.socketPath,
+    FAMLR_ROLE: context.role,
   }
-  if (ctx.famlrHome) {
-    env.FAMLR_HOME = ctx.famlrHome
+  if (context.famlrHome !== undefined && context.famlrHome !== '') {
+    environment.FAMLR_HOME = context.famlrHome
   }
-  if (ctx.ticketId) {
-    env.FAMLR_TICKET_ID = ctx.ticketId
+  if (context.ticketId !== undefined && context.ticketId !== '') {
+    environment.FAMLR_TICKET_ID = context.ticketId
   }
-  return env
+  return environment
 }
 
 function writeCommonRuntimeFiles(
-  ctx: DriverLaunchContext,
+  context: DriverLaunchContext,
   hooksPayload: unknown,
-): { mcpConfigPath: string; promptPath: string; hooksPath: string; env: Record<string, string> } {
-  fs.mkdirSync(ctx.runtimeDir, { recursive: true })
-  const env = buildAgentEnv(ctx)
-  const mcpCommand = ctx.mcpCommand ?? 'famlr-mcp'
-  const mcpArgs = ctx.mcpArgs ?? []
+): { mcpConfigPath: string, promptPath: string, hooksPath: string, env: Record<string, string> } {
+  fs.mkdirSync(context.runtimeDir, { recursive: true })
+  const environment = buildAgentEnvironment(context)
+  const mcpCommand = context.mcpCommand ?? 'famlr-mcp'
+  const mcpArguments = context.mcpArgs ?? []
 
-  const mcpConfigPath = path.join(ctx.runtimeDir, 'mcp.json')
-  const promptPath = path.join(ctx.runtimeDir, 'prompt.md')
-  const hooksPath = path.join(ctx.runtimeDir, 'hooks.json')
+  const mcpConfigPath = path.join(context.runtimeDir, 'mcp.json')
+  const promptPath = path.join(context.runtimeDir, 'prompt.md')
+  const hooksPath = path.join(context.runtimeDir, 'hooks.json')
 
   const mcpConfig = {
     mcpServers: {
       famlr: {
         command: mcpCommand,
-        args: mcpArgs,
-        env,
+        args: mcpArguments,
+        env: environment,
       },
     },
   }
 
   fs.writeFileSync(mcpConfigPath, `${JSON.stringify(mcpConfig, null, 2)}\n`, 'utf8')
-  fs.writeFileSync(promptPath, ctx.systemPrompt, 'utf8')
+  fs.writeFileSync(promptPath, context.systemPrompt, 'utf8')
   fs.writeFileSync(hooksPath, `${JSON.stringify(hooksPayload, null, 2)}\n`, 'utf8')
 
-  return { mcpConfigPath, promptPath, hooksPath, env }
+  return { mcpConfigPath, promptPath, hooksPath, env: environment }
 }
 
-function shellQuote(arg: string): string {
-  return `'${arg.replace(/'/g, `'\\''`)}'`
+function shellQuote(argument: string): string {
+  const escaped = argument.replaceAll('\'', String.raw`'\''`)
+  return `'${escaped}'`
 }
 
-function hookCommand(ctx: DriverLaunchContext, event: string): string {
-  const bin = ctx.famlrBin ?? 'famlr'
-  return [bin, 'internal', 'hook-event', '--agent', ctx.agentName, '--event', event]
-    .map(shellQuote)
+function hookCommand(context: DriverLaunchContext, event: string): string {
+  const bin = context.famlrBin ?? 'famlr'
+  return [bin, 'internal', 'hook-event', '--agent', context.agentName, '--event', event]
+    .map(argument => shellQuote(argument))
     .join(' ')
 }
 
@@ -96,7 +97,7 @@ function hookCommand(ctx: DriverLaunchContext, event: string): string {
 export class ClaudeDriver implements AgentDriver {
   readonly kind: DriverKind = 'claude'
 
-  prepareLaunch(ctx: DriverLaunchContext): DriverLaunchSpec {
+  prepareLaunch(context: DriverLaunchContext): DriverLaunchSpec {
     const hooksPayload = {
       hooks: {
         Stop: [
@@ -105,7 +106,7 @@ export class ClaudeDriver implements AgentDriver {
             hooks: [
               {
                 type: 'command',
-                command: hookCommand(ctx, 'stop'),
+                command: hookCommand(context, 'stop'),
               },
             ],
           },
@@ -116,7 +117,7 @@ export class ClaudeDriver implements AgentDriver {
             hooks: [
               {
                 type: 'command',
-                command: hookCommand(ctx, 'notification'),
+                command: hookCommand(context, 'notification'),
               },
             ],
           },
@@ -124,16 +125,17 @@ export class ClaudeDriver implements AgentDriver {
       },
     }
 
-    const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(ctx, hooksPayload)
-    const args: string[] = []
+    const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, hooksPayload)
+    const arguments_: string[] = []
 
-    if (ctx.resumeSessionId) {
-      args.push('--resume', ctx.resumeSessionId)
-    } else if (ctx.sessionId) {
-      args.push('--session-id', ctx.sessionId)
+    if (context.resumeSessionId !== undefined && context.resumeSessionId !== '') {
+      arguments_.push('--resume', context.resumeSessionId)
+    }
+    else if (context.sessionId !== undefined && context.sessionId !== '') {
+      arguments_.push('--session-id', context.sessionId)
     }
 
-    args.push(
+    arguments_.push(
       '--mcp-config',
       mcpConfigPath,
       '--strict-mcp-config',
@@ -144,13 +146,13 @@ export class ClaudeDriver implements AgentDriver {
       '--dangerously-skip-permissions',
     )
 
-    if (ctx.model) {
-      args.push('--model', ctx.model)
+    if (context.model !== undefined && context.model !== '') {
+      arguments_.push('--model', context.model)
     }
 
     return {
       herdrKind: 'claude',
-      args,
+      args: arguments_,
       env,
       mcpConfigPath,
       promptPath,
@@ -165,30 +167,30 @@ export class ClaudeDriver implements AgentDriver {
 export class CodexDriver implements AgentDriver {
   readonly kind: DriverKind = 'codex'
 
-  prepareLaunch(ctx: DriverLaunchContext): DriverLaunchSpec {
-    const bin = ctx.famlrBin ?? 'famlr'
-    const notifyTuple = [bin, 'internal', 'hook-event', '--agent', ctx.agentName, '--event', 'stop']
+  prepareLaunch(context: DriverLaunchContext): DriverLaunchSpec {
+    const bin = context.famlrBin ?? 'famlr'
+    const notifyTuple = [bin, 'internal', 'hook-event', '--agent', context.agentName, '--event', 'stop']
     const hooksPayload = {
       notify: notifyTuple,
     }
 
-    const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(ctx, hooksPayload)
-    const mcpCommand = ctx.mcpCommand ?? 'famlr-mcp'
-    const mcpArgs = ctx.mcpArgs ?? []
+    const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, hooksPayload)
+    const mcpCommand = context.mcpCommand ?? 'famlr-mcp'
+    const mcpArguments = context.mcpArgs ?? []
 
-    const args: string[] = []
-    if (ctx.resumeSessionId) {
-      args.push('resume', ctx.resumeSessionId)
+    const arguments_: string[] = []
+    if (context.resumeSessionId !== undefined && context.resumeSessionId !== '') {
+      arguments_.push('resume', context.resumeSessionId)
     }
-    if (ctx.autonomous !== false) {
-      args.push('--dangerously-bypass-approvals-and-sandbox')
+    if (context.autonomous !== false) {
+      arguments_.push('--dangerously-bypass-approvals-and-sandbox')
     }
 
-    args.push(
+    arguments_.push(
       '-c',
       `mcp_servers.famlr.command=${JSON.stringify(mcpCommand)}`,
       '-c',
-      `mcp_servers.famlr.args=${JSON.stringify(mcpArgs)}`,
+      `mcp_servers.famlr.args=${JSON.stringify(mcpArguments)}`,
       '-c',
       `mcp_servers.famlr.env=${JSON.stringify(env)}`,
       '-c',
@@ -197,13 +199,13 @@ export class CodexDriver implements AgentDriver {
       `model_instructions_file=${JSON.stringify(promptPath)}`,
     )
 
-    if (ctx.model) {
-      args.push('-c', `model=${JSON.stringify(ctx.model)}`)
+    if (context.model !== undefined && context.model !== '') {
+      arguments_.push('-c', `model=${JSON.stringify(context.model)}`)
     }
 
     return {
       herdrKind: 'codex',
-      args,
+      args: arguments_,
       env,
       mcpConfigPath,
       promptPath,

@@ -9,6 +9,7 @@ export interface VersionEntry<T> {
 }
 
 export interface VersionsOptions<T> {
+  atomic: <R>(function_: () => R) => R
   schema?: ZodType<T>
   now?: () => string
 }
@@ -26,21 +27,20 @@ interface VersionRow {
 export class Versions<T> {
   private readonly db: DatabaseSync
   private readonly scope: string
-  private readonly atomic: <R>(fn: () => R) => R
+  private readonly atomic: <R>(function_: () => R) => R
   private readonly schema?: ZodType<T>
   private readonly now: () => string
 
   constructor(
-    db: DatabaseSync,
+    database: DatabaseSync,
     scope: string,
-    atomic: <R>(fn: () => R) => R,
-    opts?: VersionsOptions<T>,
+    options: VersionsOptions<T>,
   ) {
-    this.db = db
+    this.db = database
     this.scope = scope
-    this.atomic = atomic
-    this.schema = opts?.schema
-    this.now = opts?.now ?? (() => new Date().toISOString())
+    this.atomic = options.atomic
+    this.schema = options.schema
+    this.now = options.now ?? (() => new Date().toISOString())
   }
 
   private parseRow(row: VersionRow): VersionEntry<T> {
@@ -85,7 +85,7 @@ export class Versions<T> {
         'SELECT revision, origin, created_at, payload FROM versions WHERE scope = ? ORDER BY revision DESC LIMIT ?',
       )
       .all(this.scope, limit) as unknown as VersionRow[]
-    return rows.map((row) => this.parseRow(row))
+    return rows.map(row => this.parseRow(row))
   }
 
   /**

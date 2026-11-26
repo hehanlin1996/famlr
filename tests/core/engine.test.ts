@@ -1,8 +1,4 @@
-import { describe, expect, it } from 'vitest'
-import { DomainError } from '../../src/core/errors.ts'
-import { key, threadKey } from '../../src/core/ids.ts'
-import { MemoryRepositories } from '../../src/core/memory-repo.ts'
-import type { AcceptMode, ActorRef, Trigger } from '../../src/core/model.ts'
+import type { AcceptMode, ActorReference, Trigger } from '../../src/core/model.ts'
 import type {
   AssessorPort,
   Candidate,
@@ -13,9 +9,13 @@ import type {
   OutboxPort,
   PolicyView,
 } from '../../src/core/ports.ts'
+import { describe, expect, it } from 'vitest'
 import { Engine } from '../../src/core/engine.ts'
+import { DomainError } from '../../src/core/errors.ts'
+import { key, threadKey } from '../../src/core/ids.ts'
+import { MemoryRepositories } from '../../src/core/memory-repo.ts'
 
-function makeHarness(opts?: {
+function makeHarness(options?: {
   paused?: () => boolean
   sourceMode?: (source: string) => AcceptMode
   gate?: (trigger: Trigger) => GateResult
@@ -30,37 +30,53 @@ function makeHarness(opts?: {
 
   const candidates: Candidate[] = []
   const cancelledEvals: string[] = []
-  const started: Array<{ ticketId: string; assignmentId: string }> = []
-  const delivered: Array<{ ticketId: string; inputIds: string[] }> = []
-  const stopped: Array<{ ticketId: string; reason?: string }> = []
-  const resumed: Array<{ ticketId: string; assignmentId: string }> = []
+  const started: Array<{ ticketId: string, assignmentId: string }> = []
+  const delivered: Array<{ ticketId: string, inputIds: string[] }> = []
+  const stopped: Array<{ ticketId: string, reason?: string }> = []
+  const resumed: Array<{ ticketId: string, assignmentId: string }> = []
   const outboxMessages: OutboundMessage[] = []
   const withdrawn: string[] = []
   const events: DomainEvent[] = []
 
   const policy: PolicyView = {
-    isPaused: opts?.paused ?? (() => false),
-    isOwner: (actor: ActorRef) => actor.id === 'owner',
-    gate: opts?.gate ?? ((trigger) => ({ allow: true, mode: trigger.mode ?? policy.sourceMode(trigger.source) })),
-    sourceMode: opts?.sourceMode ?? (() => 'auto'),
+    isPaused: options?.paused ?? (() => false),
+    isOwner: (actor: ActorReference) => actor.id === 'owner',
+    gate: options?.gate ?? (trigger => ({ allow: true, mode: trigger.mode ?? policy.sourceMode(trigger.source) })),
+    sourceMode: options?.sourceMode ?? (() => 'auto'),
     maxConcurrentExecutors: () => 4,
   }
 
   const assessor: AssessorPort = {
-    enqueue: (c) => candidates.push(c),
-    cancel: (id) => cancelledEvals.push(id),
+    enqueue: (c) => {
+      candidates.push(c)
+    },
+    cancel: (id) => {
+      cancelledEvals.push(id)
+    },
   }
 
   const executor: ExecutorPort = {
-    startTicket: (ticketId, assignmentId) => started.push({ ticketId, assignmentId }),
-    deliverInputs: (ticketId, inputIds) => delivered.push({ ticketId, inputIds }),
-    stopTicket: (ticketId, reason) => stopped.push({ ticketId, reason }),
-    resumeTicket: (ticketId, assignmentId) => resumed.push({ ticketId, assignmentId }),
+    startTicket: (ticketId, assignmentId) => {
+      started.push({ ticketId, assignmentId })
+    },
+    deliverInputs: (ticketId, inputIds) => {
+      delivered.push({ ticketId, inputIds })
+    },
+    stopTicket: (ticketId, reason) => {
+      stopped.push({ ticketId, reason })
+    },
+    resumeTicket: (ticketId, assignmentId) => {
+      resumed.push({ ticketId, assignmentId })
+    },
   }
 
   const outbox: OutboxPort = {
-    enqueue: (msg) => outboxMessages.push(msg),
-    withdraw: (k) => withdrawn.push(k),
+    enqueue: (message) => {
+      outboxMessages.push(message)
+    },
+    withdraw: (k) => {
+      withdrawn.push(k)
+    },
   }
 
   const engine = new Engine({
@@ -69,9 +85,11 @@ function makeHarness(opts?: {
     assessor,
     executor,
     outbox,
-    events: (e) => events.push(e),
+    events: (event) => {
+      events.push(event)
+    },
     now,
-    config: { evalWindowMs: opts?.evalWindowMs ?? 5000 },
+    config: { evalWindowMs: options?.evalWindowMs ?? 5000 },
   })
 
   return {
@@ -106,10 +124,10 @@ function makeTrigger(overrides: Partial<Trigger> & { id: string }): Trigger {
   }
 }
 
-describe('Engine core state machine', () => {
+describe('engine core state machine', () => {
   it('1. deduplicates repeated triggers, buffers concurrent arrivals into pending (at most 1 active Eval per Thread), and shifts deadlines across paused: true', () => {
-    let paused = false
-    const h = makeHarness({ paused: () => paused, evalWindowMs: 5000 })
+    let isPaused = false
+    const h = makeHarness({ paused: () => isPaused, evalWindowMs: 5000 })
 
     const tr1 = makeTrigger({ id: key('feishu', 'm1'), text: 'First' })
     const tr2 = makeTrigger({ id: key('feishu', 'm2'), text: 'Second', at: '2026-11-26T10:00:01.000Z' })
@@ -123,7 +141,7 @@ describe('Engine core state machine', () => {
     expect(th.pending).toEqual([tr2.id])
 
     // Advance to deadline while paused=true: deadline shifts, candidate not enqueued
-    paused = true
+    isPaused = true
     h.advance(5000)
     h.engine.evaluateDue()
     expect(h.candidates).toHaveLength(0)
@@ -132,7 +150,7 @@ describe('Engine core state machine', () => {
     expect(Date.parse(thPaused.evaluating!.deadlineAt)).toBeGreaterThan(Date.parse(h.now()))
 
     // Unpause, still before shifted deadline
-    paused = false
+    isPaused = false
     h.advance(1000)
     h.engine.evaluateDue()
     expect(h.candidates).toHaveLength(0)
@@ -187,7 +205,7 @@ describe('Engine core state machine', () => {
     // Complete the ticket via worker report(ready)
     const asgId = h.started[0].assignmentId
     h.engine.assignmentStarted(ticketId, asgId)
-    h.engine.inputsRead(ticketId, h.repo.tickets.get(ticketId)!.inputs.map((i) => i.id))
+    h.engine.inputsRead(ticketId, h.repo.tickets.get(ticketId)!.inputs.map(index => index.id))
     const completed = h.engine.report(ticketId, { state: 'ready', summary: 'Fixed', at: h.now() })
     expect(completed.ended?.reason).toBe('ready')
 
@@ -259,8 +277,9 @@ describe('Engine core state machine', () => {
     expect(() => h.engine.attach(ticketId, tr2.id)).toThrow(DomainError)
     try {
       h.engine.attach(ticketId, tr2.id)
-    } catch (err) {
-      expect((err as DomainError).code).toBe('handedBackHere')
+    }
+    catch (error) {
+      expect((error as DomainError).code).toBe('handedBackHere')
     }
 
     // Interrupting or ending the ticket must NOT re-queue or re-evaluate the handed-back trigger
@@ -291,12 +310,12 @@ describe('Engine core state machine', () => {
     expect(h.started).toHaveLength(0)
     expect(h.outboxMessages).toHaveLength(0)
 
-    const replyRes = h.engine.reply({
+    const replyResult = h.engine.reply({
       channel: { source: 'feishu', thread: { source: 'feishu', id: 'chat:1' } },
       purpose: 'proactive',
       text: 'Proactive update',
     })
-    expect(replyRes.status).toBe('would_reply')
+    expect(replyResult.status).toBe('would_reply')
     expect(h.outboxMessages).toHaveLength(0)
   })
 
@@ -374,7 +393,7 @@ describe('Engine core state machine', () => {
     const th = h.repo.threads.get(tKey)!
     expect(th.evaluating?.triggerIds).toEqual([tr2.id])
     expect(th.pending).toEqual([])
-    const decidedEvent = h.events.find((e) => e.type === 'eval.decided')
+    const decidedEvent = h.events.find(event => event.type === 'eval.decided')
     expect(decidedEvent?.type === 'eval.decided' ? decidedEvent.kind : undefined).toBe('unavailable')
     if (decidedEvent?.type === 'eval.decided') {
       const dec = h.repo.decisions.get(decidedEvent.decisionId)

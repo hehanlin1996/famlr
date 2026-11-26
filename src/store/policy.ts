@@ -1,5 +1,5 @@
+import type { AcceptMode, ActorReference, GateResult, PolicyView, Reason, Trigger } from '../core/index.ts'
 import { z } from 'zod'
-import type { AcceptMode, ActorRef, GateResult, PolicyView, Reason, Trigger } from '../core/index.ts'
 
 export const QuietHoursSchema = z.object({
   start: z.string().regex(/^\d{2}:\d{2}$/, 'Expected HH:MM'),
@@ -22,9 +22,10 @@ export const PolicyRuleSchema = z.object({
     .refine(
       (p) => {
         try {
-          new RegExp(p, 'i')
-          return true
-        } catch {
+          const regex = new RegExp(p, 'i')
+          return regex.flags === 'i'
+        }
+        catch {
           return false
         }
       },
@@ -65,7 +66,7 @@ export const SourceHealthSchema = z.object({
 export type SourceHealth = z.infer<typeof SourceHealthSchema>
 
 export const SourceRecordSchema = z.object({
-  id: z.string().min(1).regex(/^[a-zA-Z0-9_-]+$/, 'Source id must match ^[a-zA-Z0-9_-]+$'),
+  id: z.string().min(1).regex(/^[\w-]+$/, 'Source id must match ^[a-zA-Z0-9_-]+$'),
   title: z.string().default(''),
   kind: z.string().min(1),
   command: z.string().default(''),
@@ -87,7 +88,7 @@ function parseMinutes(hhmm: string): number {
 
 function minutesInTimeZone(isoAt: string, timeZone?: string): number {
   const date = new Date(isoAt)
-  if (!timeZone) {
+  if (timeZone === undefined || timeZone === '') {
     return date.getUTCHours() * 60 + date.getUTCMinutes()
   }
   const parts = new Intl.DateTimeFormat('en-GB', {
@@ -96,8 +97,8 @@ function minutesInTimeZone(isoAt: string, timeZone?: string): number {
     minute: '2-digit',
     hour12: false,
   }).formatToParts(date)
-  const hour = Number(parts.find((p) => p.type === 'hour')?.value ?? '0')
-  const minute = Number(parts.find((p) => p.type === 'minute')?.value ?? '0')
+  const hour = Number(parts.find(p => p.type === 'hour')?.value ?? '0')
+  const minute = Number(parts.find(p => p.type === 'minute')?.value ?? '0')
   return (hour % 24) * 60 + minute
 }
 
@@ -114,10 +115,7 @@ export function isInQuietHours(isoAt: string, quietHours: QuietHours): boolean {
   return current >= start || current < end
 }
 
-function ruleMatches(rule: PolicyRule, trigger: Trigger): boolean {
-  if (!rule.enabled) {
-    return false
-  }
+function isRuleMatchingMetadata(rule: PolicyRule, trigger: Trigger): boolean {
   if (rule.sources && !rule.sources.includes(trigger.source)) {
     return false
   }
@@ -127,16 +125,64 @@ function ruleMatches(rule: PolicyRule, trigger: Trigger): boolean {
   if (rule.ownerOnly !== undefined && rule.ownerOnly !== trigger.isOwner) {
     return false
   }
-  if (rule.strength && rule.strength !== trigger.strength) {
+  return rule.strength === undefined || rule.strength === trigger.strength
+}
+
+function isRuleMatching(rule: PolicyRule, trigger: Trigger): boolean {
+  if (!rule.enabled || !isRuleMatchingMetadata(rule, trigger)) {
     return false
   }
-  if (rule.pattern) {
+  if (rule.pattern !== undefined && rule.pattern !== '') {
     const regex = new RegExp(rule.pattern, 'i')
-    if (!regex.test(trigger.text)) {
-      return false
-    }
+    return regex.test(trigger.text)
   }
   return true
+}
+
+function applyMatchingRule(rule: PolicyRule, defaultMode: AcceptMode): GateResult {
+  if (rule.action === 'deny') {
+    const reason: Reason = {
+      code: 'filtered_policy',
+      ruleId: rule.id,
+      detail: rule.reason ?? rule.name,
+    }
+    return { allow: false, reasons: [reason] }
+  }
+  if (rule.action === 'observe' || rule.action === 'auto') {
+    return { allow: true, mode: rule.action }
+  }
+  return { allow: true, mode: defaultMode }
+}
+
+function evaluateGate(
+  policy: PolicyConfig,
+  sourceMode: (source: string) => AcceptMode,
+  trigger: Trigger,
+): GateResult {
+  if (policy.paused) {
+    return {
+      allow: false,
+      reasons: [{ code: 'paused', detail: 'System is paused' }],
+    }
+  }
+
+  const mode = trigger.mode ?? sourceMode(trigger.source)
+  if (mode === 'off') {
+    return {
+      allow: false,
+      reasons: [{ code: 'filtered_policy', detail: `Source ${trigger.source} is disabled or unknown` }],
+    }
+  }
+
+  if (policy.quietHours && !trigger.isOwner && isInQuietHours(trigger.at, policy.quietHours)) {
+    return {
+      allow: false,
+      reasons: [{ code: 'filtered_quiet_hours', detail: 'Quiet hours active' }],
+    }
+  }
+
+  const matched = policy.rules.find(rule => isRuleMatching(rule, trigger))
+  return matched ? applyMatchingRule(matched, mode) : { allow: true, mode }
 }
 
 /**
@@ -154,64 +200,17 @@ export function buildPolicyView(
     return rec.mode
   }
 
-  const isOwner = (actor: ActorRef): boolean => {
+  const isOwner = (actor: ActorReference): boolean => {
     if (actor.source === 'local') {
       return true
     }
-    if (policy.ownerOpenId !== '' && actor.id === policy.ownerOpenId) {
-      return true
-    }
-    return false
-  }
-
-  const gate = (trigger: Trigger): GateResult => {
-    if (policy.paused) {
-      return {
-        allow: false,
-        reasons: [{ code: 'paused', detail: 'System is paused' }],
-      }
-    }
-
-    const mode = trigger.mode ?? sourceMode(trigger.source)
-    if (mode === 'off') {
-      return {
-        allow: false,
-        reasons: [{ code: 'filtered_policy', detail: `Source ${trigger.source} is disabled or unknown` }],
-      }
-    }
-
-    if (policy.quietHours && !trigger.isOwner && isInQuietHours(trigger.at, policy.quietHours)) {
-      return {
-        allow: false,
-        reasons: [{ code: 'filtered_quiet_hours', detail: 'Quiet hours active' }],
-      }
-    }
-
-    for (const rule of policy.rules) {
-      if (!ruleMatches(rule, trigger)) {
-        continue
-      }
-      if (rule.action === 'deny') {
-        const reason: Reason = {
-          code: 'filtered_policy',
-          ruleId: rule.id,
-          detail: rule.reason ?? rule.name,
-        }
-        return { allow: false, reasons: [reason] }
-      }
-      if (rule.action === 'observe' || rule.action === 'auto') {
-        return { allow: true, mode: rule.action }
-      }
-      return { allow: true, mode }
-    }
-
-    return { allow: true, mode }
+    return policy.ownerOpenId !== '' && actor.id === policy.ownerOpenId
   }
 
   return {
     isPaused: () => policy.paused,
     isOwner,
-    gate,
+    gate: trigger => evaluateGate(policy, sourceMode, trigger),
     sourceMode,
     maxConcurrentExecutors: () => policy.maxWorkers,
   }

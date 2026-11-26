@@ -1,15 +1,15 @@
-export type DomainErrorCode =
-  | 'unknownTrigger'
-  | 'unknownTicket'
-  | 'ticketEnded'
-  | 'ticketStopped'
-  | 'handedBackHere'
-  | 'notRetryable'
-  | 'evalFinished'
-  | 'ownedByWorker'
-  | 'invalidReport'
-  | 'sourceThread'
-  | 'notFollowing'
+export type DomainErrorCode
+  = | 'unknownTrigger'
+    | 'unknownTicket'
+    | 'ticketEnded'
+    | 'ticketStopped'
+    | 'handedBackHere'
+    | 'notRetryable'
+    | 'evalFinished'
+    | 'ownedByWorker'
+    | 'invalidReport'
+    | 'sourceThread'
+    | 'notFollowing'
 
 /**
  * Domain invariant violation thrown by synchronous Engine commands.

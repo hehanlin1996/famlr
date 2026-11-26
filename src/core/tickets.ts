@@ -1,38 +1,87 @@
+import type { Assignment, ThreadReference, Ticket, TicketEnded, TicketInput, Trigger } from './model.ts'
+import type { PartDependencies } from './part.ts'
+import type { Replies } from './replies.ts'
 import { DomainError } from './errors.ts'
 import { isoTime, key, threadKey } from './ids.ts'
 import {
+  isLiveTicket,
   latestAssignment,
-  liveTicket,
   runningAssignment,
-  type Assignment,
-  type ThreadRef,
-  type Ticket,
-  type TicketEnded,
-  type TicketInput,
-  type Trigger,
 } from './model.ts'
-import { enqueueForEval, getOrCreateThread, isHandedBackFromTicket, type PartDeps } from './part.ts'
-import type { Replies } from './replies.ts'
+import { enqueueForEval, getOrCreateThread, isHandedBackFromTicket } from './part.ts'
+
+function trimDashes(value: string): string {
+  let start = 0
+  let end = value.length
+  while (start < end && value[start] === '-') {
+    start += 1
+  }
+  while (end > start && value[end - 1] === '-') {
+    end -= 1
+  }
+  return value.slice(start, end)
+}
 
 function slugify(title: string): string {
-  const slug = title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 48)
+  const normalized = title.toLowerCase().replaceAll(/[^a-z0-9]+/g, '-')
+  const slug = trimDashes(normalized).slice(0, 48)
   return slug || 'ticket'
+}
+
+function hasClosedMatchingFollows(ticket: Ticket, tKey: string, closedAt: string): boolean {
+  if (!ticket.follows || ticket.follows.length === 0) {
+    return false
+  }
+  let isChanged = false
+  for (const follow of ticket.follows) {
+    if (threadKey(follow.ref) !== tKey || follow.closed === true) {
+      continue
+    }
+    follow.closed = true
+    follow.closedAt = closedAt
+    isChanged = true
+  }
+  return isChanged
 }
 
 /**
  * Owns Ticket lifecycle, thread subscriptions/follows, inputs, and ending/resumption invariants.
  */
 export class Tickets {
-  private readonly deps: PartDeps
+  private readonly deps: PartDependencies
   private readonly replies: Replies
 
-  constructor(deps: PartDeps, replies: Replies) {
-    this.deps = deps
+  constructor(dependencies: PartDependencies, replies: Replies) {
+    this.deps = dependencies
     this.replies = replies
+  }
+
+  private isUnreadOwnerTriggerInput(input: TicketInput): boolean {
+    if (!input.isOwner || input.kind !== 'trigger') {
+      return false
+    }
+    return (input.readAt === undefined || input.readAt === '') && input.triggerId !== undefined && input.triggerId !== ''
+  }
+
+  private collectUnreadOwnerTriggers(ticket: Ticket, ticketId: string): string[] {
+    const originSet = new Set(ticket.origin.triggerIds)
+    const returnedTriggerIds: string[] = []
+    const returnedInputIds = new Set<string>()
+    for (const input of ticket.inputs) {
+      if (!this.isUnreadOwnerTriggerInput(input)) {
+        continue
+      }
+      const triggerId = input.triggerId!
+      if (originSet.has(triggerId) || isHandedBackFromTicket(this.deps, ticketId, triggerId)) {
+        continue
+      }
+      returnedTriggerIds.push(triggerId)
+      returnedInputIds.add(input.id)
+    }
+    if (returnedInputIds.size > 0) {
+      ticket.undelivered = ticket.undelivered.filter(id => !returnedInputIds.has(id))
+    }
+    return returnedTriggerIds
   }
 
   require(ticketId: string): Ticket {
@@ -46,17 +95,18 @@ export class Tickets {
   createFromTrigger(
     trigger: Trigger,
     triggerIds: string[],
-    opts: { title: string; scope: string; slug?: string },
+    options: { title: string, scope: string, slug?: string },
   ): Ticket {
     const now = isoTime(this.deps.now())
     const ticketId = key('ticket', trigger.id)
-    const slug = opts.slug ?? slugify(opts.title)
+    const slug = options.slug ?? slugify(options.title)
 
     const allTriggerIds = triggerIds.length > 0 ? triggerIds : [trigger.id]
     const inputs: TicketInput[] = []
     for (const tid of allTriggerIds) {
       const t = this.deps.repo.triggers.get(tid) ?? (tid === trigger.id ? trigger : undefined)
-      if (!t) continue
+      if (!t)
+        continue
       inputs.push({
         id: key('input', ticketId, t.id),
         kind: 'trigger',
@@ -70,15 +120,15 @@ export class Tickets {
     const ticket: Ticket = {
       id: ticketId,
       slug,
-      title: opts.title,
-      scope: opts.scope,
+      title: options.title,
+      scope: options.scope,
       origin: {
         triggerId: trigger.id,
         triggerIds: allTriggerIds,
       },
       channels: trigger.channel ? [trigger.channel] : [],
       inputs,
-      undelivered: inputs.map((i) => i.id),
+      undelivered: inputs.map(index => index.id),
       assignments: [],
       createdAt: now,
       updatedAt: now,
@@ -87,27 +137,28 @@ export class Tickets {
     this.deps.repo.tickets.save(ticket)
     this.deps.events.emit({ type: 'ticket.created', ticketId, slug, at: now })
 
-    for (const ref of trigger.threads) {
-      this.bindThread(ticketId, ref, true)
+    for (const reference of trigger.threads) {
+      this.bindThread(ticketId, reference, true)
     }
 
     return ticket
   }
 
-  bindThread(ticketId: string, threadRef: ThreadRef, own: boolean): Ticket {
+  bindThread(ticketId: string, threadReference: ThreadReference, isOwn: boolean): Ticket {
     const ticket = this.require(ticketId)
     const now = isoTime(this.deps.now())
-    const thread = getOrCreateThread(this.deps, threadRef, now)
+    const thread = getOrCreateThread(this.deps, threadReference, now)
 
     if (!thread.subscriptions.includes(ticketId)) {
       thread.subscriptions.push(ticketId)
     }
 
-    if (own) {
+    if (isOwn) {
       if (thread.context) {
-        thread.context = thread.context.filter((id) => id !== ticketId)
+        thread.context = thread.context.filter(id => id !== ticketId)
       }
-    } else {
+    }
+    else {
       thread.context ??= []
       if (!thread.context.includes(ticketId)) {
         thread.context.push(ticketId)
@@ -118,29 +169,22 @@ export class Tickets {
     return ticket
   }
 
-  threadClosed(threadRef: ThreadRef, _outcome: 'merged' | 'closed', at: string): void {
-    const tKey = threadKey(threadRef)
+  threadClosed(threadReference: ThreadReference, _outcome: 'merged' | 'closed', at: string): void {
+    const tKey = threadKey(threadReference)
     const closedAt = isoTime(at)
 
     for (const ticket of this.deps.repo.tickets.list()) {
-      if (!ticket.follows || ticket.follows.length === 0) continue
-      let changed = false
-      for (const follow of ticket.follows) {
-        if (threadKey(follow.ref) === tKey && !follow.closed) {
-          follow.closed = true
-          follow.closedAt = closedAt
-          changed = true
-        }
+      if (!hasClosedMatchingFollows(ticket, tKey, closedAt)) {
+        continue
       }
-      if (!changed) continue
 
       ticket.updatedAt = isoTime(this.deps.now())
       this.deps.repo.tickets.save(ticket)
 
       if (
-        liveTicket(ticket) &&
-        latestAssignment(ticket)?.report?.state === 'ready' &&
-        ticket.follows.every((f) => f.closed)
+        isLiveTicket(ticket)
+        && latestAssignment(ticket)?.report?.state === 'ready'
+        && (ticket.follows?.every(f => f.closed) ?? false)
       ) {
         this.endTicket(ticket.id, 'ready')
       }
@@ -150,10 +194,10 @@ export class Tickets {
   addInput(
     ticketId: string,
     input: Omit<TicketInput, 'id'> & { id?: string },
-  ): { ticket: Ticket; input: TicketInput } {
+  ): { ticket: Ticket, input: TicketInput } {
     const ticket = this.require(ticketId)
-    if (input.id) {
-      const existing = ticket.inputs.find((i) => i.id === input.id)
+    if (input.id !== undefined && input.id !== '') {
+      const existing = ticket.inputs.find(index => index.id === input.id)
       if (existing) {
         return { ticket, input: existing }
       }
@@ -173,7 +217,7 @@ export class Tickets {
 
   markAttentionAnswered(ticketId: string, at?: string): Ticket {
     const ticket = this.require(ticketId)
-    if (!ticket.attention || ticket.attention.answeredAt) {
+    if (ticket.attention === undefined || (ticket.attention.answeredAt !== undefined && ticket.attention.answeredAt !== '')) {
       return ticket
     }
     const now = isoTime(at ?? this.deps.now())
@@ -185,13 +229,14 @@ export class Tickets {
   }
 
   appendChannel(ticketId: string, trigger: Trigger): void {
-    if (!trigger.channel) return
+    if (!trigger.channel)
+      return
     const ticket = this.require(ticketId)
     const cKey = threadKey(trigger.channel.thread)
-    const exists = ticket.channels.some(
-      (c) => c.source === trigger.channel!.source && threadKey(c.thread) === cKey,
+    const isExists = ticket.channels.some(
+      c => c.source === trigger.channel!.source && threadKey(c.thread) === cKey,
     )
-    if (!exists) {
+    if (!isExists) {
       ticket.channels.push(trigger.channel)
       ticket.updatedAt = isoTime(this.deps.now())
       this.deps.repo.tickets.save(ticket)
@@ -200,11 +245,11 @@ export class Tickets {
 
   note(ticketId: string, text: string): Ticket {
     const ticket = this.require(ticketId)
-    if (!liveTicket(ticket)) {
+    if (!isLiveTicket(ticket)) {
       throw new DomainError('ticketEnded', `Ticket ${ticketId} has ended`)
     }
     const now = isoTime(this.deps.now())
-    const { ticket: updated, input } = this.addInput(ticketId, {
+    const { input } = this.addInput(ticketId, {
       kind: 'note',
       text,
       at: now,
@@ -220,7 +265,7 @@ export class Tickets {
 
   requestStatus(ticketId: string): boolean {
     const ticket = this.require(ticketId)
-    if (!liveTicket(ticket)) {
+    if (!isLiveTicket(ticket)) {
       return false
     }
     const now = isoTime(this.deps.now())
@@ -237,25 +282,25 @@ export class Tickets {
     return false
   }
 
-  followForContext(ticketId: string, threadRef: ThreadRef): boolean {
+  followForContext(ticketId: string, threadReference: ThreadReference): boolean {
     const ticket = this.require(ticketId)
-    if (!liveTicket(ticket)) {
+    if (!isLiveTicket(ticket)) {
       return false
     }
     const now = isoTime(this.deps.now())
-    const tKey = threadKey(threadRef)
+    const tKey = threadKey(threadReference)
     ticket.follows ??= []
-    if (!ticket.follows.some((f) => threadKey(f.ref) === tKey)) {
+    if (ticket.follows.every(f => threadKey(f.ref) !== tKey)) {
       ticket.follows.push({
         id: key('follow', ticketId, tKey),
-        ref: threadRef,
+        ref: threadReference,
         createdAt: now,
       })
       ticket.updatedAt = now
       this.deps.repo.tickets.save(ticket)
       this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
     }
-    this.bindThread(ticketId, threadRef, false)
+    this.bindThread(ticketId, threadReference, false)
     return true
   }
 
@@ -264,14 +309,14 @@ export class Tickets {
     const now = isoTime(this.deps.now())
     const thread = this.deps.repo.threads.get(tKey)
     if (thread) {
-      thread.subscriptions = thread.subscriptions.filter((id) => id !== ticketId)
+      thread.subscriptions = thread.subscriptions.filter(id => id !== ticketId)
       if (thread.context) {
-        thread.context = thread.context.filter((id) => id !== ticketId)
+        thread.context = thread.context.filter(id => id !== ticketId)
       }
       this.deps.repo.threads.save(thread)
     }
     if (ticket.follows) {
-      ticket.follows = ticket.follows.filter((f) => threadKey(f.ref) !== tKey)
+      ticket.follows = ticket.follows.filter(f => threadKey(f.ref) !== tKey)
     }
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
@@ -289,7 +334,7 @@ export class Tickets {
     return true
   }
 
-  resumeFromFollowup(ticketId: string, trigger: Trigger): { ticket: Ticket; input: TicketInput; assignment: Assignment } {
+  resumeFromFollowup(ticketId: string, trigger: Trigger): { ticket: Ticket, input: TicketInput, assignment: Assignment } {
     const ticket = this.require(ticketId)
     const now = isoTime(this.deps.now())
     ticket.ended = undefined
@@ -322,7 +367,7 @@ export class Tickets {
   endTicket(
     ticketId: string,
     reason: TicketEnded['reason'],
-    byOwner?: boolean,
+    isByOwner?: boolean,
   ): Ticket {
     const ticket = this.require(ticketId)
     if (ticket.ended) {
@@ -332,36 +377,19 @@ export class Tickets {
     ticket.ended = {
       reason,
       at: now,
-      ...(byOwner !== undefined ? { byOwner } : {}),
+      ...((isByOwner !== undefined) && { byOwner: isByOwner }),
     }
 
     for (const assignment of ticket.assignments) {
-      if (assignment.state === 'queued' || assignment.state === 'running') {
-        assignment.state = reason === 'ready' ? 'completed' : 'cancelled'
-        assignment.endedAt = now
+      if (assignment.state !== 'queued' && assignment.state !== 'running') {
+        continue
       }
+      assignment.state = reason === 'ready' ? 'completed' : 'cancelled'
+      assignment.endedAt = now
     }
 
     // Return any unread owner follow-up triggers to Eval.
-    const originSet = new Set(ticket.origin.triggerIds)
-    const returnedTriggerIds: string[] = []
-    const returnedInputIds = new Set<string>()
-    for (const input of ticket.inputs) {
-      if (
-        input.kind === 'trigger' &&
-        input.isOwner &&
-        !input.readAt &&
-        input.triggerId &&
-        !originSet.has(input.triggerId) &&
-        !isHandedBackFromTicket(this.deps, ticketId, input.triggerId)
-      ) {
-        returnedTriggerIds.push(input.triggerId)
-        returnedInputIds.add(input.id)
-      }
-    }
-    if (returnedInputIds.size > 0) {
-      ticket.undelivered = ticket.undelivered.filter((id) => !returnedInputIds.has(id))
-    }
+    const returnedTriggerIds = this.collectUnreadOwnerTriggers(ticket, ticketId)
 
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
@@ -369,15 +397,19 @@ export class Tickets {
 
     for (const tid of returnedTriggerIds) {
       const trigger = this.deps.repo.triggers.get(tid)
-      if (!trigger) continue
-      const primaryRef = trigger.threads[0] ?? { source: trigger.source, id: trigger.id }
-      enqueueForEval(this.deps, primaryRef, trigger.id, now)
+      if (!trigger) {
+        continue
+      }
+      const primaryReference = trigger.threads[0] ?? { source: trigger.source, id: trigger.id }
+      enqueueForEval(this.deps, { reference: primaryReference, triggerId: trigger.id, at: now })
     }
 
     return ticket
   }
 
-  /** Exposed for replies dependency check if needed. */
+  /**
+  Exposed for replies dependency check if needed.
+   */
   getReplies(): Replies {
     return this.replies
   }

@@ -1,14 +1,37 @@
-import fs from 'node:fs'
-import path from 'node:path'
 import type { Assignment, Candidate, Ticket, TicketInput, Trigger } from '../core/index.ts'
 import type { PolicyConfig } from '../store/index.ts'
+import fs from 'node:fs'
+import path from 'node:path'
+import process from 'node:process'
 
 function readOptionalFile(filePath: string): string {
   try {
     return fs.readFileSync(filePath, 'utf8').trim()
-  } catch {
+  }
+  catch {
     return ''
   }
+}
+
+function renderQuietHours(quietHours: PolicyConfig['quietHours']): string {
+  if (!quietHours) {
+    return '- quietHours: none'
+  }
+  const tz = quietHours.timezone !== undefined && quietHours.timezone !== '' ? ` (${quietHours.timezone})` : ''
+  return `- quietHours: ${quietHours.start} - ${quietHours.end}${tz}`
+}
+
+function renderPolicyRules(rules: PolicyConfig['rules']): string[] {
+  if (rules.length === 0) {
+    return ['- rules: none']
+  }
+  const lines = ['- rules:']
+  for (const rule of rules) {
+    const status = rule.enabled ? 'enabled' : 'disabled'
+    const label = rule.name !== undefined && rule.name !== '' ? `${rule.id} (${rule.name})` : rule.id
+    lines.push(`  - [${status}] ${label}: action=${rule.action}`)
+  }
+  return lines
 }
 
 function renderPolicySection(policy: PolicyConfig): string {
@@ -18,71 +41,60 @@ function renderPolicySection(policy: PolicyConfig): string {
     `- maxWorkers: ${policy.maxWorkers}`,
     `- defaultMainDriver: ${policy.defaultMainDriver}`,
     `- defaultExecutorDriver: ${policy.defaultExecutorDriver}`,
+    renderQuietHours(policy.quietHours),
+    ...renderPolicyRules(policy.rules),
   ]
-
-  if (policy.quietHours) {
-    const tz = policy.quietHours.timezone ? ` (${policy.quietHours.timezone})` : ''
-    lines.push(`- quietHours: ${policy.quietHours.start} - ${policy.quietHours.end}${tz}`)
-  } else {
-    lines.push('- quietHours: none')
-  }
-
-  if (policy.rules.length === 0) {
-    lines.push('- rules: none')
-  } else {
-    lines.push('- rules:')
-    for (const rule of policy.rules) {
-      const status = rule.enabled ? 'enabled' : 'disabled'
-      const label = rule.name ? `${rule.id} (${rule.name})` : rule.id
-      lines.push(`  - [${status}] ${label}: action=${rule.action}`)
-    }
-  }
 
   return lines.join('\n')
 }
 
-function renderWikiIdentity(wikiDir: string): string {
-  const identity = readOptionalFile(path.join(wikiDir, 'IDENTITY.md'))
-  const user = readOptionalFile(path.join(wikiDir, 'USER.md'))
-  const memory = readOptionalFile(path.join(wikiDir, 'MEMORY.md'))
+function renderWikiIdentity(wikiDirectory: string): string {
+  const identity = readOptionalFile(path.join(wikiDirectory, 'IDENTITY.md'))
+  const user = readOptionalFile(path.join(wikiDirectory, 'USER.md'))
+  const memory = readOptionalFile(path.join(wikiDirectory, 'MEMORY.md'))
 
   const sections: string[] = []
-  if (identity) sections.push(`## Identity\n${identity}`)
-  if (user) sections.push(`## Owner\n${user}`)
-  if (memory) sections.push(`## Memory\n${memory}`)
+  if (identity)
+    sections.push(`## Identity\n${identity}`)
+  if (user)
+    sections.push(`## Owner\n${user}`)
+  if (memory)
+    sections.push(`## Memory\n${memory}`)
   return sections.join('\n\n')
 }
 
-function findPromptsDir(): string | undefined {
-  let dir = import.meta.dirname
-  for (let i = 0; i < 5; i += 1) {
-    const candidate = path.join(dir, 'prompts')
+function findPromptsDirectory(): string | undefined {
+  let directory = import.meta.dirname
+  for (let index = 0; index < 5; index += 1) {
+    const candidate = path.join(directory, 'prompts')
     if (fs.existsSync(candidate)) {
       return candidate
     }
-    const parent = path.dirname(dir)
-    if (parent === dir) break
-    dir = parent
+    const parent = path.dirname(directory)
+    if (parent === directory)
+      break
+    directory = parent
   }
   const cwdCandidate = path.resolve(process.cwd(), 'prompts')
   return fs.existsSync(cwdCandidate) ? cwdCandidate : undefined
 }
 
 function resolveDefaultPrompt(filename: string, fallback: string, overridePath?: string): string {
-  if (overridePath) {
+  if (overridePath !== undefined && overridePath !== '') {
     const custom = readOptionalFile(overridePath)
-    if (custom) return custom
+    if (custom)
+      return custom
   }
-  const promptsDir = findPromptsDir()
-  const repoPrompt = promptsDir ? readOptionalFile(path.join(promptsDir, filename)) : ''
+  const promptsDirectory = findPromptsDirectory()
+  const repoPrompt = promptsDirectory === undefined ? '' : readOptionalFile(path.join(promptsDirectory, filename))
   return repoPrompt || fallback
 }
 
-function renderWorkspacePaths(wikiDir: string, famlrHome?: string): string {
-  const home = famlrHome ?? path.dirname(wikiDir)
+function renderWorkspacePaths(wikiDirectory: string, famlrHome?: string): string {
+  const home = famlrHome ?? path.dirname(wikiDirectory)
   return [
     '## Workspace Paths',
-    `- wikiDir: ${wikiDir}`,
+    `- wikiDir: ${wikiDirectory}`,
     `- sourcesDir: ${path.join(home, 'sources')}`,
     `- workflowsDir: ${path.join(home, 'workflows')}`,
   ].join('\n')
@@ -103,13 +115,13 @@ const DEFAULT_EXECUTOR_FALLBACK = [
  * and the live SQLite `PolicyConfig` (single source of truth).
  */
 export function composeMainPrompt(
-  wikiDir: string,
+  wikiDirectory: string,
   policy: PolicyConfig,
-  opts?: { basePromptPath?: string; famlrHome?: string },
+  options?: { basePromptPath?: string, famlrHome?: string },
 ): string {
-  const base = resolveDefaultPrompt('main.md', DEFAULT_MAIN_FALLBACK, opts?.basePromptPath)
-  const paths = renderWorkspacePaths(wikiDir, opts?.famlrHome)
-  const wiki = renderWikiIdentity(wikiDir)
+  const base = resolveDefaultPrompt('main.md', DEFAULT_MAIN_FALLBACK, options?.basePromptPath)
+  const paths = renderWorkspacePaths(wikiDirectory, options?.famlrHome)
+  const wiki = renderWikiIdentity(wikiDirectory)
   const policyText = renderPolicySection(policy)
   return [base, paths, wiki, policyText].filter(Boolean).join('\n\n')
 }
@@ -119,14 +131,14 @@ export function composeMainPrompt(
  * ticket scope metadata, and the live SQLite `PolicyConfig`.
  */
 export function composeExecutorPrompt(
-  wikiDir: string,
+  wikiDirectory: string,
   ticket: Ticket,
-  policy: PolicyConfig,
-  opts?: { basePromptPath?: string; famlrHome?: string },
+  ...rest: [policy: PolicyConfig, options?: { basePromptPath?: string, famlrHome?: string }]
 ): string {
-  const base = resolveDefaultPrompt('executor.md', DEFAULT_EXECUTOR_FALLBACK, opts?.basePromptPath)
-  const paths = renderWorkspacePaths(wikiDir, opts?.famlrHome)
-  const wiki = renderWikiIdentity(wikiDir)
+  const [policy, options] = rest
+  const base = resolveDefaultPrompt('executor.md', DEFAULT_EXECUTOR_FALLBACK, options?.basePromptPath)
+  const paths = renderWorkspacePaths(wikiDirectory, options?.famlrHome)
+  const wiki = renderWikiIdentity(wikiDirectory)
   const policyText = renderPolicySection(policy)
   const ticketSection = [
     '## Assigned Ticket',
@@ -168,9 +180,9 @@ export function formatCandidateEnvelope(candidate: Candidate, triggers: Trigger[
 export function formatWorkerEnvelope(
   ticket: Ticket,
   assignment: Assignment,
-  inputs: TicketInput[],
-  recoveryNote?: string,
+  ...rest: [inputs: TicketInput[], recoveryNote?: string]
 ): string {
+  const [inputs, recoveryNote] = rest
   const lines: string[] = [
     '[FAMLR WORKER INPUTS]',
     `ticketId: ${ticket.id}`,
@@ -179,7 +191,7 @@ export function formatWorkerEnvelope(
     `scope: ${ticket.scope}`,
   ]
 
-  if (recoveryNote) {
+  if (recoveryNote !== undefined && recoveryNote !== '') {
     lines.push(`recoveryNote: ${recoveryNote}`)
   }
 

@@ -1,5 +1,7 @@
+import type { AssessorPort, ExecutorPort } from '../../src/core/index.ts'
+import type { LarkCommandResult, LarkConsumeHandle, LarkRunner } from '../../src/sources/feishu.ts'
+import type { SourceRecord } from '../../src/store/index.ts'
 import { randomUUID } from 'node:crypto'
-import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -7,25 +9,25 @@ import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BusClient } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
-import { Engine, key, type AssessorPort, type ExecutorPort } from '../../src/core/index.ts'
+import { Engine, key } from '../../src/core/index.ts'
 import {
   FeishuSourceConfigSchema,
   FeishuSourceDaemon,
+
   normalizeFeishuCardAction,
   normalizeFeishuMessageEvent,
-  type LarkCommandResult,
-  type LarkConsumeHandle,
-  type LarkRunner,
 } from '../../src/sources/feishu.ts'
 import {
   buildPolicyView,
   DurableOutbox,
   openSqliteStore,
   PolicyConfigSchema,
-  type SourceRecord,
+
 } from '../../src/store/index.ts'
 
-class FakeConsumeHandle extends EventEmitter implements LarkConsumeHandle {
+class FakeConsumeHandle implements LarkConsumeHandle {
+  private readonly exitListeners: Array<(code: number | null, signal: NodeJS.Signals | null) => void> = []
+  private readonly errorListeners: Array<(error: Error) => void> = []
   readonly stdout = new PassThrough()
   readonly stderr = new PassThrough()
   readonly stdin = new PassThrough()
@@ -33,10 +35,32 @@ class FakeConsumeHandle extends EventEmitter implements LarkConsumeHandle {
   stdinEnded = false
 
   constructor() {
-    super()
     this.stdin.on('finish', () => {
       this.stdinEnded = true
     })
+  }
+
+  once(event: 'exit', listener: (code: number | null, signal: NodeJS.Signals | null) => void): this
+  once(event: 'error', listener: (error: Error) => void): this
+  once(
+    event: 'exit' | 'error',
+    listener: ((code: number | null, signal: NodeJS.Signals | null) => void) | ((error: Error) => void),
+  ): this {
+    if (event === 'exit') {
+      this.exitListeners.push(listener as (code: number | null, signal: NodeJS.Signals | null) => void)
+    }
+    else {
+      this.errorListeners.push(listener as (error: Error) => void)
+    }
+    return this
+  }
+
+  emit(event: 'exit', code: number | null, signal: NodeJS.Signals | null): void {
+    if (event === 'exit') {
+      for (const listener of this.exitListeners.splice(0)) {
+        listener(code, signal)
+      }
+    }
   }
 
   emitReady(eventKey: string): void {
@@ -58,32 +82,32 @@ class FakeConsumeHandle extends EventEmitter implements LarkConsumeHandle {
 
 class MockLarkRunner implements LarkRunner {
   readonly execCalls: string[][] = []
-  readonly spawnCalls: Array<{ eventKey: string; args: string[]; handle: FakeConsumeHandle }> = []
-  execHandler: (args: string[]) => Promise<LarkCommandResult> | LarkCommandResult = () => ({
+  readonly spawnCalls: Array<{ eventKey: string, args: string[], handle: FakeConsumeHandle }> = []
+  execHandler: (arguments_: string[]) => Promise<LarkCommandResult> | LarkCommandResult = () => ({
     exitCode: 0,
     stdout: JSON.stringify({ messages: [] }),
     stderr: '',
   })
 
-  async exec(args: string[]): Promise<LarkCommandResult> {
-    this.execCalls.push(args)
-    return this.execHandler(args)
+  async exec(arguments_: string[]): Promise<LarkCommandResult> {
+    this.execCalls.push(arguments_)
+    return this.execHandler(arguments_)
   }
 
-  spawnConsume(eventKey: string, args: string[]): LarkConsumeHandle {
+  spawnConsume(eventKey: string, arguments_: string[]): LarkConsumeHandle {
     const handle = new FakeConsumeHandle()
-    this.spawnCalls.push({ eventKey, args, handle })
+    this.spawnCalls.push({ eventKey, args: arguments_, handle })
     queueMicrotask(() => handle.emitReady(eventKey))
     return handle
   }
 }
 
-function makeTestEnv() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-feishu-test-'))
-  const dbPath = path.join(dir, 'famlr.db')
+function makeTestEnvironment() {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-feishu-test-'))
+  const databasePath = path.join(directory, 'famlr.db')
   const socketPath = path.join(os.tmpdir(), `famlr-feishu-${randomUUID().slice(0, 8)}.sock`)
 
-  const store = openSqliteStore(dbPath)
+  const store = openSqliteStore(databasePath)
   const outbox = new DurableOutbox(store)
   const policy = PolicyConfigSchema.parse({ ownerOpenId: 'ou_owner' })
   store.policyVersions.save(policy, 'test')
@@ -101,16 +125,16 @@ function makeTestEnv() {
 
   const getPolicyView = () => {
     const currentPolicy = store.policyVersions.current()?.value ?? policy
-    const sources = new Map<string, SourceRecord>(store.sources.list().map((s) => [s.id, s]))
+    const sources = new Map<string, SourceRecord>(store.sources.list().map(s => [s.id, s]))
     return buildPolicyView(currentPolicy, sources)
   }
 
   const engine = new Engine({
     repo: store,
     policy: {
-      sourceMode: (s) => getPolicyView().sourceMode(s),
-      isOwner: (a) => getPolicyView().isOwner(a),
-      gate: (t) => getPolicyView().gate(t),
+      sourceMode: s => getPolicyView().sourceMode(s),
+      isOwner: a => getPolicyView().isOwner(a),
+      gate: t => getPolicyView().gate(t),
       isPaused: () => getPolicyView().isPaused(),
       maxConcurrentExecutors: () => getPolicyView().maxConcurrentExecutors(),
     },
@@ -119,7 +143,7 @@ function makeTestEnv() {
     outbox,
   })
 
-  return { dir, socketPath, store, outbox, engine, getPolicyView }
+  return { directory, socketPath, store, outbox, engine, getPolicyView }
 }
 
 describe('feishu source', () => {
@@ -127,8 +151,8 @@ describe('feishu source', () => {
 
   afterEach(async () => {
     while (cleanups.length > 0) {
-      const fn = cleanups.pop()!
-      await fn()
+      const function_ = cleanups.pop()!
+      await function_()
     }
   })
 
@@ -320,7 +344,7 @@ describe('feishu source', () => {
   })
 
   it('startup backfill recovers missed owner message deduplicated against live stream and degrades gracefully on missing_scope', async () => {
-    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
     store.sources.save({
       id: 'feishu',
       title: 'Feishu',
@@ -347,14 +371,14 @@ describe('feishu source', () => {
     cleanups.push(async () => {
       await server.close()
       store.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(directory, { recursive: true, force: true })
       fs.rmSync(socketPath, { force: true })
     })
 
     const client = new BusClient(socketPath)
     const runner = new MockLarkRunner()
-    runner.execHandler = async (args) => {
-      if (args.includes('+chat-messages-list')) {
+    runner.execHandler = async (arguments_) => {
+      if (arguments_.includes('+chat-messages-list')) {
         return {
           exitCode: 0,
           stdout: JSON.stringify({
@@ -386,7 +410,7 @@ describe('feishu source', () => {
     })
 
     await daemon.start()
-    cleanups.push(() => daemon.stop())
+    cleanups.push(async () => daemon.stop())
 
     // Backfill recovered om_missed_1
     const afterBackfill = store.query.triggers({ source: 'feishu' })
@@ -395,11 +419,11 @@ describe('feishu source', () => {
     expect(afterBackfill.items[0].text).toBe('missed while offline')
 
     // Live stream emits the same message_id -> deduplicated by BusServer/Engine
-    const msgConsume = runner.spawnCalls.find((c) => c.eventKey === 'im.message.receive_v1')!
-    expect(msgConsume).toBeDefined()
-    expect(msgConsume.handle.stdinEnded).toBe(false)
+    const messageConsume = runner.spawnCalls.find(c => c.eventKey === 'im.message.receive_v1')!
+    expect(messageConsume).toBeDefined()
+    expect(messageConsume.handle.stdinEnded).toBe(false)
 
-    msgConsume.handle.emitEvent({
+    messageConsume.handle.emitEvent({
       event: {
         sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
         message: {
@@ -412,7 +436,7 @@ describe('feishu source', () => {
       },
     })
 
-    await new Promise((r) => setTimeout(r, 60))
+    await new Promise(r => setTimeout(r, 60))
     expect(store.query.triggers({ source: 'feishu' }).items).toHaveLength(1)
 
     await daemon.stop()
@@ -424,8 +448,8 @@ describe('feishu source', () => {
 
     // Second daemon run with missing_scope on backfill degrades gracefully without aborting live stream
     const runner2 = new MockLarkRunner()
-    runner2.execHandler = async (args) => {
-      if (args.includes('+chat-messages-list')) {
+    runner2.execHandler = async (arguments_) => {
+      if (arguments_.includes('+chat-messages-list')) {
         return {
           exitCode: 3,
           stdout: '',
@@ -455,14 +479,14 @@ describe('feishu source', () => {
     })
 
     await daemon2.start()
-    cleanups.push(() => daemon2.stop())
+    cleanups.push(async () => daemon2.stop())
 
     const cursor = (await client.getCursor('feishu')) as { notices?: Array<{ subtype?: string }> } | null
-    expect(cursor?.notices?.some((n) => n.subtype === 'missing_scope')).toBe(true)
+    expect(cursor?.notices?.some(n => n.subtype === 'missing_scope')).toBe(true)
 
     // Live stream still works after missing_scope backfill notice
-    const msgConsume2 = runner2.spawnCalls.find((c) => c.eventKey === 'im.message.receive_v1')!
-    msgConsume2.handle.emitEvent({
+    const messageConsume2 = runner2.spawnCalls.find(c => c.eventKey === 'im.message.receive_v1')!
+    messageConsume2.handle.emitEvent({
       event: {
         sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
         message: {
@@ -474,12 +498,12 @@ describe('feishu source', () => {
         },
       },
     })
-    await new Promise((r) => setTimeout(r, 60))
+    await new Promise(r => setTimeout(r, 60))
     expect(store.query.triggers({ source: 'feishu' }).items).toHaveLength(2)
   })
 
   it('outbox delivery sends threaded markdown replies and settles gone on 230011 or retry on transient errors', async () => {
-    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
     store.sources.save({
       id: 'feishu',
       title: 'Feishu',
@@ -501,20 +525,20 @@ describe('feishu source', () => {
     cleanups.push(async () => {
       await server.close()
       store.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(directory, { recursive: true, force: true })
       fs.rmSync(socketPath, { force: true })
     })
 
     const client = new BusClient(socketPath)
     let mode: 'ok' | '230011' | 'network' = 'ok'
     const runner = new MockLarkRunner()
-    runner.execHandler = async (args) => {
-      if (args.includes('+messages-reply')) {
+    runner.execHandler = async (arguments_) => {
+      if (arguments_.includes('+messages-reply')) {
         if (mode === '230011') {
           return {
             exitCode: 1,
             stdout: '',
-            stderr: JSON.stringify({ code: 230011, msg: 'message has been withdrawn' }),
+            stderr: JSON.stringify({ code: 230_011, msg: 'message has been withdrawn' }),
           }
         }
         if (mode === 'network') {
@@ -539,7 +563,7 @@ describe('feishu source', () => {
       outboxPollMs: 30,
     })
     await daemon.start()
-    cleanups.push(() => daemon.stop())
+    cleanups.push(async () => daemon.stop())
 
     // 1. Successful threaded reply
     outbox.enqueue({
@@ -554,8 +578,8 @@ describe('feishu source', () => {
       at: new Date().toISOString(),
     })
 
-    await new Promise((r) => setTimeout(r, 100))
-    const replyCall = runner.execCalls.find((c) => c.includes('+messages-reply'))
+    await new Promise(r => setTimeout(r, 100))
+    const replyCall = runner.execCalls.find(c => c.includes('+messages-reply'))
     expect(replyCall).toBeDefined()
     expect(replyCall).toContain('--message-id')
     expect(replyCall).toContain('om_msg_1')
@@ -579,7 +603,7 @@ describe('feishu source', () => {
       text: 'Reply to deleted msg',
       at: new Date().toISOString(),
     })
-    await new Promise((r) => setTimeout(r, 100))
+    await new Promise(r => setTimeout(r, 100))
     expect(outbox.status('idem-gone-1')?.status).toBe('gone')
 
     // 3. Transient network error -> settled as retry (remains pending with attempts=1)
@@ -595,7 +619,7 @@ describe('feishu source', () => {
       outboxPollMs: 60_000,
     })
     await daemonRetry.start()
-    cleanups.push(() => daemonRetry.stop())
+    cleanups.push(async () => daemonRetry.stop())
 
     mode = 'network'
     outbox.enqueue({
@@ -617,7 +641,7 @@ describe('feishu source', () => {
   })
 
   it('cleans up first consumer on partial startup failure and does not hang in stop() if stdin is destroyed', async () => {
-    const { dir, socketPath, store, outbox, engine, getPolicyView } = makeTestEnv()
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
     const server = new BusServer({
       store,
       outbox,
@@ -629,7 +653,7 @@ describe('feishu source', () => {
     cleanups.push(async () => {
       await server.close()
       store.close()
-      fs.rmSync(dir, { recursive: true, force: true })
+      fs.rmSync(directory, { recursive: true, force: true })
       fs.rmSync(socketPath, { force: true })
     })
 
@@ -637,12 +661,13 @@ describe('feishu source', () => {
 
     // 1. Partial startup failure: card.action.trigger exits before ready
     const partialRunner = new MockLarkRunner()
-    partialRunner.spawnConsume = (eventKey, args) => {
+    partialRunner.spawnConsume = (eventKey, arguments_) => {
       const handle = new FakeConsumeHandle()
-      partialRunner.spawnCalls.push({ eventKey, args, handle })
+      partialRunner.spawnCalls.push({ eventKey, args: arguments_, handle })
       if (eventKey === 'im.message.receive_v1') {
         queueMicrotask(() => handle.emitReady(eventKey))
-      } else {
+      }
+      else {
         queueMicrotask(() => {
           handle.stderr.write('{"ok":false,"error":{"type":"validation","message":"bad key"}}\n')
           handle.emit('exit', 2, null)
@@ -660,7 +685,7 @@ describe('feishu source', () => {
 
     await expect(partialDaemon.start()).rejects.toThrow(/card\.action\.trigger failed before ready/)
     const firstConsumer = partialRunner.spawnCalls.find(
-      (c) => c.eventKey === 'im.message.receive_v1',
+      c => c.eventKey === 'im.message.receive_v1',
     )
     expect(firstConsumer?.handle.signals).toEqual(['SIGTERM'])
     expect(firstConsumer?.handle.stdinEnded).toBe(true)

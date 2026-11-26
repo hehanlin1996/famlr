@@ -1,8 +1,6 @@
-import { Assignments } from './assignments.ts'
-import { Evals, type DecisionOutcome } from './evals.ts'
-import { Intake } from './intake.ts'
-import type { Decision, ThreadRef, Ticket, Trigger, WorkerReport } from './model.ts'
-import type { EngineConfig, PartDeps } from './part.ts'
+import type { DecisionOutcome } from './evals.ts'
+import type { Decision, ThreadReference, Ticket, Trigger, WorkerReport } from './model.ts'
+import type { EngineConfig, PartDependencies } from './part.ts'
 import type {
   AssessorPort,
   Candidate,
@@ -12,7 +10,11 @@ import type {
   PolicyView,
   Repositories,
 } from './ports.ts'
-import { Replies, type ReplyRequest, type ReplyResult } from './replies.ts'
+import type { ReplyRequest, ReplyResult } from './replies.ts'
+import { Assignments } from './assignments.ts'
+import { Evals } from './evals.ts'
+import { Intake } from './intake.ts'
+import { Replies } from './replies.ts'
 import { Tickets } from './tickets.ts'
 
 export interface EngineOptions {
@@ -31,7 +33,7 @@ export interface EngineOptions {
  * Every public mutator executes inside repo.atomic().
  */
 export class Engine {
-  private readonly deps: PartDeps
+  private readonly deps: PartDependencies
   private readonly replies: Replies
   private readonly tickets: Tickets
   private readonly intake: Intake
@@ -65,11 +67,11 @@ export class Engine {
     return this.deps.repo.atomic(() => this.intake.receive(trigger))
   }
 
-  bindThread(ticketId: string, thread: ThreadRef, own: boolean): Ticket {
-    return this.deps.repo.atomic(() => this.tickets.bindThread(ticketId, thread, own))
+  bindThread(ticketId: string, thread: ThreadReference, isOwn: boolean): Ticket {
+    return this.deps.repo.atomic(() => this.tickets.bindThread(ticketId, thread, isOwn))
   }
 
-  threadClosed(thread: ThreadRef, outcome: 'merged' | 'closed', at: string): void {
+  threadClosed(thread: ThreadReference, outcome: 'merged' | 'closed', at: string): void {
     this.deps.repo.atomic(() => this.tickets.threadClosed(thread, outcome, at))
   }
 
@@ -139,7 +141,7 @@ export class Engine {
     return this.deps.repo.atomic(() => this.assignments.ack(ticketId, triggerId, text))
   }
 
-  followForContext(ticketId: string, thread: ThreadRef): boolean {
+  followForContext(ticketId: string, thread: ThreadReference): boolean {
     return this.deps.repo.atomic(() => this.tickets.followForContext(ticketId, thread))
   }
 
