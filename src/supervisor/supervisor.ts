@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { CronExpressionParser } from 'cron-parser'
+import { formatLogLine } from '../core/index.ts'
 
 export interface SourceSupervisorOptions {
   store: SqliteStore
@@ -83,6 +84,18 @@ function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
     catch {
       // process already exited
     }
+  }
+}
+
+function logSourceLifecycle(
+  entry: ManagedSource,
+  event: string,
+  fields: Record<string, unknown>,
+): void {
+  const line = formatLogLine('supervisor', event, { sourceId: entry.record.id, ...fields })
+  process.stderr.write(line)
+  if (!entry.logStream.writableEnded) {
+    entry.logStream.write(line)
   }
 }
 
@@ -276,6 +289,10 @@ export class SourceSupervisor {
     })
 
     entry.activeChild = child
+    logSourceLifecycle(entry, 'source.spawn', {
+      kind: entry.record.kind,
+      pid: child.pid,
+    })
     return child
   }
 
@@ -292,6 +309,36 @@ export class SourceSupervisor {
     catch {
       // ignore if store was closed during shutdown
     }
+  }
+
+  private scheduleDaemonBackoff(entry: ManagedSource, errorMessage: string): void {
+    entry.consecutiveFailures += 1
+    const delayMs = this.computeBackoffMs(entry.consecutiveFailures)
+    const atIso = new Date().toISOString()
+    const nextRunAt = new Date(Date.now() + delayMs).toISOString()
+
+    logSourceLifecycle(entry, 'source.backoff', {
+      kind: entry.record.kind,
+      failures: entry.consecutiveFailures,
+      backoffMs: delayMs,
+      error: errorMessage,
+    })
+
+    this.safeUpdateHealth(entry.record.id, {
+      ok: false,
+      status: 'failing',
+      consecutiveFailures: entry.consecutiveFailures,
+      lastCheckAt: atIso,
+      lastRunAt: atIso,
+      error: errorMessage,
+      lastError: errorMessage,
+      nextRunAt,
+    })
+
+    entry.timer = setTimeout(() => {
+      entry.timer = undefined
+      this.spawnDaemon(entry)
+    }, delayMs)
   }
 
   private spawnDaemon(entry: ManagedSource): void {
@@ -318,37 +365,20 @@ export class SourceSupervisor {
       }
       if (!this.running || entry.stopping)
         return
-
-      entry.consecutiveFailures += 1
-      const delayMs = this.computeBackoffMs(entry.consecutiveFailures)
-      const atIso = new Date().toISOString()
-      const nextRunAt = new Date(Date.now() + delayMs).toISOString()
-
-      this.safeUpdateHealth(entry.record.id, {
-        ok: false,
-        status: 'failing',
-        consecutiveFailures: entry.consecutiveFailures,
-        lastCheckAt: atIso,
-        lastRunAt: atIso,
-        error: errorMessage,
-        lastError: errorMessage,
-        nextRunAt,
-      })
-
-      entry.timer = setTimeout(() => {
-        entry.timer = undefined
-        this.spawnDaemon(entry)
-      }, delayMs)
+      this.scheduleDaemonBackoff(entry, errorMessage)
     }
 
     child.once('error', (error) => {
-      if (!entry.logStream.writableEnded) {
-        entry.logStream.write(`[spawn error] ${error.message}\n`)
-      }
+      logSourceLifecycle(entry, 'source.error', { kind: entry.record.kind, error: error.message })
       onFailure(`Daemon spawn error: ${error.message}`)
     })
 
     child.once('exit', (code, signal) => {
+      logSourceLifecycle(entry, 'source.exit', {
+        kind: entry.record.kind,
+        code: code ?? 'null',
+        signal: signal ?? 'null',
+      })
       onFailure(`Daemon exited (code=${code ?? 'null'}, signal=${signal ?? 'null'})`)
     })
   }
@@ -414,6 +444,13 @@ export class SourceSupervisor {
     const nextRunAt = new Date(Date.now() + backoffMs).toISOString()
     const message = details.errorMessage ?? 'Source run failed'
 
+    logSourceLifecycle(entry, 'source.backoff', {
+      kind: entry.record.kind,
+      failures: entry.consecutiveFailures,
+      backoffMs,
+      error: message,
+    })
+
     this.safeUpdateHealth(entry.record.id, {
       ok: false,
       status: 'failing',
@@ -477,13 +514,17 @@ export class SourceSupervisor {
     }
 
     child.once('error', (error) => {
-      if (!entry.logStream.writableEnded) {
-        entry.logStream.write(`[spawn error] ${error.message}\n`)
-      }
+      logSourceLifecycle(entry, 'source.error', { kind: entry.record.kind, error: error.message })
       finish(false, `Source spawn error: ${error.message}`)
     })
 
     child.once('exit', (code, signal) => {
+      logSourceLifecycle(entry, 'source.exit', {
+        kind: entry.record.kind,
+        code: code ?? 'null',
+        signal: signal ?? 'null',
+        timedOut: isTimedOut,
+      })
       const isSucceeded = !isTimedOut && code === 0
       const errorMessage = isTimedOut
         ? `Source run timed out after ${timeoutMs}ms`
