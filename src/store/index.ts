@@ -12,6 +12,9 @@ export {
   type OutboxStatus,
 } from './outbox.ts'
 export {
+  AdmissionCellSchema,
+  type AdmissionRow,
+  AdmissionRowSchema,
   buildPolicyView,
   isInQuietHours,
   type PolicyConfig,
@@ -22,8 +25,11 @@ export {
   QuietHoursSchema,
   type SourceHealth,
   SourceHealthSchema,
+  type SourcePolicy,
+  SourcePolicySchema,
   type SourceRecord,
   SourceRecordSchema,
+  UnaddressedCellSchema,
 } from './policy.ts'
 export { initializeSchema, STORE_PRAGMAS, STORE_SCHEMA } from './schema.ts'
 export {

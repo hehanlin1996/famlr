@@ -24,6 +24,28 @@ export type Strength = 'explicit' | 'inferred'
 
 export type AcceptMode = 'off' | 'observe' | 'auto'
 
+export type AddressedKind = 'direct' | 'mention'
+
+export type AdmissionCellName
+  = | 'listedUnaddressed'
+    | 'unlistedAddressed'
+    | 'unlistedUnaddressed'
+
+export type MandateBasis = 'owner' | 'listed' | 'admission_cell' | 'bot' | 'followup'
+
+export interface Mandate {
+  policyRevision: number
+  source: string
+  scope: string
+  scopeMeta?: Record<string, unknown>
+  cell?: AdmissionCellName
+  strength: Strength
+  basis: MandateBasis
+  actorId: string
+  matchedRules: string[]
+  at: string
+}
+
 export interface Trigger {
   id: string
   source: string
@@ -32,6 +54,9 @@ export interface Trigger {
   actor: ActorReference
   isOwner: boolean
   strength: Strength
+  addressed?: AddressedKind
+  human?: boolean
+  scope?: string
   at: string
   text: string
   channel?: ChannelReference
@@ -57,6 +82,11 @@ export interface Evaluation {
   startedAt: string
   deadlineAt: string
   attempts: number
+  policyRevision?: number
+  strength?: Strength
+  basis?: MandateBasis
+  cell?: AdmissionCellName
+  scope?: string
   decisionId?: string
   finishedAt?: string
 }
@@ -173,6 +203,7 @@ export interface Ticket {
   slug: string
   title: string
   scope: string
+  mandate?: Mandate
   origin: {
     triggerId: string
     triggerIds: string[]
@@ -272,10 +303,10 @@ function collectThreadOwners(options: {
  * Returns the ticket IDs that own an incoming owner follow-up trigger via non-context thread subscriptions.
  */
 export function followupOwners(
-  trigger: Pick<Trigger, 'id' | 'isOwner' | 'threads'>,
+  trigger: Pick<Trigger, 'id' | 'human' | 'threads'>,
   records: Pick<Repositories, 'threads' | 'tickets' | 'triggers'>,
 ): string[] {
-  if (!trigger.isOwner) {
+  if (trigger.human === false) {
     return []
   }
   const disposition = records.triggers.getDisposition(trigger.id)

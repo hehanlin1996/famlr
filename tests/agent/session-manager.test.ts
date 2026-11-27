@@ -242,6 +242,7 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       threads: [{ source: 'feishu', id: options?.threadId ?? `oc_thread_${id}` }],
       actor: { source: 'feishu', id: options?.isOwner === false ? 'ou_other' : 'ou_owner' },
       isOwner: options?.isOwner ?? true,
+      addressed: 'direct',
       strength: 'explicit',
       at: new Date(nowMs).toISOString(),
       text,
@@ -249,7 +250,7 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
         source: 'feishu',
         thread: { source: 'feishu', id: options?.threadId ?? `oc_thread_${id}` },
       },
-      meta: {},
+      meta: { direct: true },
     }
   }
 
@@ -337,12 +338,29 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
   })
 
   it('promptComposer uses wikiDir markdown and SQLite PolicyConfig as single source of truth', () => {
-    const mainPrompt = composeMainPrompt(wikiDirectory, policy)
+    const mainPrompt = composeMainPrompt(wikiDirectory, policy, {
+      sources: [
+        {
+          id: 'feishu',
+          title: 'Feishu',
+          kind: 'daemon',
+          command: 'famlr internal source-feishu',
+          mode: 'auto',
+          enabled: true,
+          config: {
+            otherChats: 'mention_only',
+            chats: { oc_team_1: { mode: 'all_messages', name: 'Team One' } },
+          },
+        },
+      ],
+    })
     expect(mainPrompt).toContain('Personal chief-of-staff.')
     expect(mainPrompt).toContain('Prefers concise Chinese updates.')
     expect(mainPrompt).toContain('23:00')
     expect(mainPrompt).toContain('Asia/Shanghai')
     expect(mainPrompt).toContain('Auto-handle owner DMs')
+    expect(mainPrompt).toContain('acceptMode: observe')
+    expect(mainPrompt).toContain('Team One(oc_team_1): all_messages')
 
     const candidateText = formatCandidateEnvelope({
       evalId: 'eval_1',
@@ -376,6 +394,12 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
   })
 
   it('workerSlots enforces maxWorkers=3 while owner wake on idle 4th ticket uses reserved priority slot', async () => {
+    policy = PolicyConfigSchema.parse({
+      ...policy,
+      sourcePolicies: {
+        feishu: { allowedActors: ['ou_other'], allowedBots: [], admission: {} },
+      },
+    })
     const { engine } = createHarness()
 
     const ticketIds: string[] = []
@@ -724,6 +748,28 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(hooksText).toContain('/abs/dist/cli/main.js')
     expect(fs.readFileSync(path.join(workspaceDirectory, '.gitignore'), 'utf8')).toContain('.agents/plugins/famlr/')
 
+    const agySettings = JSON.parse(
+      fs.readFileSync(path.join(runtimeDirectory, 'agy-main', 'agy-settings.json'), 'utf8'),
+    ) as { trustedWorkspaces?: string[], model?: string, orchestrator?: unknown }
+    expect(agySettings.trustedWorkspaces).toContain(workspaceDirectory)
+    expect(agySettings.trustedWorkspaces).toContain(fs.realpathSync(workspaceDirectory))
+
+    const fastLaunch = agy.prepareLaunch({
+      agentName: 'famlr-main',
+      role: 'main',
+      runtimeDir: path.join(runtimeDirectory, 'agy-fast'),
+      socketPath,
+      systemPrompt: 'Fast main prompt',
+      model: 'gemini-3.8-flash-medium',
+      cwd: workspaceDirectory,
+    })
+    expect(fastLaunch.args).toContain('gemini-3.8-flash-medium')
+    const fastSettings = JSON.parse(
+      fs.readFileSync(path.join(runtimeDirectory, 'agy-fast', 'agy-settings.json'), 'utf8'),
+    ) as { model?: string, orchestrator?: unknown }
+    expect(fastSettings.model).toBe('gemini-3.8-flash-medium')
+    expect(fastSettings.orchestrator).toBeUndefined()
+
     const resumed = agy.prepareLaunch({
       agentName: 'worker-tk9',
       role: 'executor',
@@ -735,5 +781,37 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       cwd: workspaceDirectory,
     })
     expect(resumed.args.slice(0, 4)).toEqual(['--settings', path.join(runtimeDirectory, 'agy-worker', 'agy-settings.json'), '--resume', 'conv-123'])
+  })
+
+  it('drops stale already-decided evalId from pendingMessages when famlr-main becomes idle', async () => {
+    const { engine, manager } = createHarness()
+    const tr = makeTrigger('trg_stale_1', 'Hello')
+    engine.receive(tr)
+    nowMs += 100
+    engine.evaluateDue()
+    await effects.drain()
+
+    const activeEvalId = engine.candidate(tr.id)!.evalId
+    // famlr-main is now working after receiving the candidate; enqueue duplicate evalId -> queued in pendingMessages
+    expect(host.panes.get('famlr-main')?.state).toBe('working')
+    expect(manager.isBusy()).toBe(true)
+    manager.enqueue({
+      evalId: activeEvalId,
+      threadKey: tr.threads[0].id,
+      triggerIds: [tr.id],
+      mode: 'auto',
+      deadlineAt: new Date(nowMs + 30_000).toISOString(),
+    })
+    await effects.drain()
+
+    const promptCountBefore = host.submittedPrompts.length
+
+    // Decide the eval while main is still working, then main finishes its turn -> stale pending eval is dropped!
+    engine.decide(tr.id, { kind: 'direct_reply', text: 'Done' })
+    host.panes.get('famlr-main')!.state = 'idle'
+    await manager.onHookEvent({ agentName: 'famlr-main', event: 'stop' })
+
+    expect(host.submittedPrompts).toHaveLength(promptCountBefore)
+    expect(manager.isBusy()).toBe(false)
   })
 })

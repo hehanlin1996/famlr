@@ -1,4 +1,4 @@
-import type { Assignment, ThreadReference, Ticket, TicketEnded, TicketInput, Trigger } from './model.ts'
+import type { Assignment, Mandate, ThreadReference, Ticket, TicketEnded, TicketInput, Trigger } from './model.ts'
 import type { PartDependencies } from './part.ts'
 import type { Replies } from './replies.ts'
 import { DomainError } from './errors.ts'
@@ -95,7 +95,7 @@ export class Tickets {
   createFromTrigger(
     trigger: Trigger,
     triggerIds: string[],
-    options: { title: string, scope: string, slug?: string },
+    options: { title: string, scope: string, slug?: string, mandate?: Mandate },
   ): Ticket {
     const now = isoTime(this.deps.now())
     const ticketId = key('ticket', trigger.id)
@@ -122,6 +122,7 @@ export class Tickets {
       slug,
       title: options.title,
       scope: options.scope,
+      ...(options.mandate !== undefined && { mandate: options.mandate }),
       origin: {
         triggerId: trigger.id,
         triggerIds: allTriggerIds,

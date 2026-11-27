@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 
@@ -250,6 +251,46 @@ function writeAgyPluginBundle(options: {
   ensurePluginGitignore(options.cwd)
 }
 
+function readGlobalAgySettings(): Record<string, unknown> {
+  try {
+    const raw = fs.readFileSync(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'settings.json'), 'utf8')
+    const parsed = JSON.parse(raw) as unknown
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {}
+  }
+  catch {
+    return {}
+  }
+}
+
+function resolveRealCwd(cwd: string): string {
+  try {
+    return fs.realpathSync(cwd)
+  }
+  catch {
+    return cwd
+  }
+}
+
+function buildAgySettings(cwd: string, model?: string): Record<string, unknown> {
+  const baseSettings = readGlobalAgySettings()
+  const existingTrusted = Array.isArray(baseSettings.trustedWorkspaces)
+    ? baseSettings.trustedWorkspaces.filter((item): item is string => typeof item === 'string')
+    : []
+  const nextSettings: Record<string, unknown> = {
+    ...baseSettings,
+    trustedWorkspaces: [...new Set([...existingTrusted, cwd, resolveRealCwd(cwd)])],
+  }
+  if (model !== undefined && model !== '') {
+    nextSettings.model = model
+    if (!model.toLowerCase().includes('orchestrator')) {
+      delete nextSettings.orchestrator
+    }
+  }
+  return nextSettings
+}
+
 /**
  * Generates launch specs and workspace plugin bundle (`mcp_config.json`, `hooks.json`,
  * and `rules/AGENTS.md`) for Antigravity CLI (`agy`).
@@ -275,7 +316,7 @@ export class AgyDriver implements AgentDriver {
 
     const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, hooksPayload)
     const settingsPath = path.join(context.runtimeDir, 'agy-settings.json')
-    fs.writeFileSync(settingsPath, `${JSON.stringify({ trustedWorkspaces: [context.cwd] }, null, 2)}\n`, 'utf8')
+    fs.writeFileSync(settingsPath, `${JSON.stringify(buildAgySettings(context.cwd, context.model), null, 2)}\n`, 'utf8')
     writeAgyPluginBundle({
       cwd: context.cwd,
       mcpConfigPath,

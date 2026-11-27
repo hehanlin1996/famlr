@@ -170,7 +170,6 @@ export class FamlrDaemon {
   private activePass?: Promise<void>
   private rerunRequested = false
   private started = false
-  private readonly seenFollowupInputs = new Set<string>()
   private signalHandlers?: { sigint: () => void, sigterm: () => void }
 
   readonly famlrHome: string
@@ -268,8 +267,13 @@ export class FamlrDaemon {
       repo: store,
       policy: {
         isPaused: () => getPolicyView().isPaused(),
+        policyRevision: () => getPolicyView().policyRevision(),
         isOwner: actor => getPolicyView().isOwner(actor),
-        gate: trigger => getPolicyView().gate(trigger),
+        canControlTicket: (actor, ticket) => getPolicyView().canControlTicket(actor, ticket),
+        resolveScope: (source, meta) => getPolicyView().resolveScope(source, meta),
+        gate: (trigger, context) => getPolicyView().gate(trigger, context),
+        admitsInferred: rules => getPolicyView().admitsInferred(rules),
+        revalidate: (mandate, fallbackActor) => getPolicyView().revalidate(mandate, fallbackActor),
         sourceMode: source => getPolicyView().sourceMode(source),
         maxConcurrentExecutors: () => getPolicyView().maxConcurrentExecutors(),
       },
@@ -281,7 +285,7 @@ export class FamlrDaemon {
         evalTimeoutMs: () => getPolicy().evalTimeoutMs,
       },
       events: (event) => {
-        const notice = noticeFromDomainEvent(event, store, this.seenFollowupInputs)
+        const notice = noticeFromDomainEvent(event, store)
         if (notice) {
           effects.enqueue('main.notice', notice.key, { text: notice.text })
         }
@@ -307,6 +311,7 @@ export class FamlrDaemon {
       policyView: getPolicyView,
       unlinkStaleSocket: true,
       onPolicyOrSourcesChanged: () => {
+        engineReference.policyChanged()
         supervisor.sync()
         this.scheduleImmediatePass()
       },
@@ -438,6 +443,7 @@ export class FamlrDaemon {
       buildPolicyView(
         getPolicy(),
         new Map<string, SourceRecord>(store.sources.list().map(s => [s.id, s])),
+        store.policyVersions.revision(),
       )
 
     let engineReference: Engine

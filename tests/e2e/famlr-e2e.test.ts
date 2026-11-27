@@ -371,6 +371,27 @@ describe('famlr E2E acceptance loops', () => {
 
     await client.rpc({
       method: 'configure',
+      target: 'policy',
+      policy: {
+        acceptMode: 'auto',
+        sourcePolicies: {
+          'release-watch': {
+            allowedActors: [],
+            allowedBots: [],
+            admission: {
+              default: {
+                listedUnaddressed: 'inferred',
+                unlistedAddressed: 'explicit',
+                unlistedUnaddressed: 'inferred',
+              },
+            },
+          },
+        },
+      },
+    })
+
+    await client.rpc({
+      method: 'configure',
       target: 'source',
       source: {
         id: 'release-watch',

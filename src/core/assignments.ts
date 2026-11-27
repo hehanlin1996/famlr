@@ -71,6 +71,21 @@ export class Assignments {
     }
   }
 
+  private markDeliveredInputsRead(ticket: Ticket, now: string): void {
+    const readIds = new Set<string>()
+    for (const input of ticket.inputs) {
+      const isDelivered = input.deliveredAt !== undefined && input.deliveredAt !== ''
+      const isUnread = input.readAt === undefined || input.readAt === ''
+      if (isDelivered && isUnread) {
+        input.readAt = now
+        readIds.add(input.id)
+      }
+    }
+    if (readIds.size > 0) {
+      ticket.undelivered = ticket.undelivered.filter(id => !readIds.has(id))
+    }
+  }
+
   private countTrailingInterruptions(ticket: Ticket): number {
     let count = 0
     for (let index = ticket.assignments.length - 1; index >= 0; index -= 1) {
@@ -169,6 +184,7 @@ export class Assignments {
 
     const now = isoTime(this.deps.now())
     this.applyReportState({ ticket, assignment, report, now })
+    this.markDeliveredInputsRead(ticket, now)
 
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)

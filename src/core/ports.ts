@@ -1,10 +1,14 @@
 import type {
   AcceptMode,
   ActorReference,
+  AdmissionCellName,
   ChannelReference,
   Decision,
   DecisionKind,
+  Mandate,
+  MandateBasis,
   ReportState,
+  Strength,
   Thread,
   Ticket,
   Trigger,
@@ -12,14 +16,40 @@ import type {
 } from './model.ts'
 import type { Reason } from './reasons.ts'
 
+export interface ScopeResolution {
+  listened: boolean
+  observed: boolean
+  row?: string
+  reason?: string
+}
+
+export interface GateContext {
+  hasOwnTickets?: boolean
+}
+
 export type GateResult
-  = | { allow: true, mode: AcceptMode }
-    | { allow: false, reasons: Reason[] }
+  = | {
+    allow: true
+    mode: AcceptMode
+    strength?: Strength
+    basis?: MandateBasis
+    cell?: AdmissionCellName
+    scope?: string
+  }
+  | { allow: false, reasons: Reason[] }
 
 export interface PolicyView {
   isPaused: () => boolean
+  policyRevision: () => number
   isOwner: (actor: ActorReference) => boolean
-  gate: (trigger: Trigger) => GateResult
+  canControlTicket: (actor: ActorReference, ticket?: Ticket) => boolean
+  resolveScope: (source: string, meta?: Record<string, unknown>) => ScopeResolution
+  gate: (trigger: Trigger, context?: GateContext) => GateResult
+  admitsInferred: (matchedRules: string[]) => boolean
+  revalidate: (
+    mandate: Mandate | undefined,
+    fallbackActor?: ActorReference,
+  ) => { ok: true } | { ok: false, reason: string }
   sourceMode: (source: string) => AcceptMode
   maxConcurrentExecutors: () => number
 }
@@ -40,6 +70,7 @@ export interface DecisionOutcome {
 export interface AssessorPort {
   enqueue: (candidate: Candidate) => void
   cancel: (evalId: string) => void
+  isBusy?: () => boolean
 }
 
 export interface ExecutorPort {

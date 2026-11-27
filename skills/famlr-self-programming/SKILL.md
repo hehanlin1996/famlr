@@ -64,3 +64,57 @@ Response: `{ "results": [{ "id": "...", "status": "stored" | "duplicate" | "filt
 - Interactive cards sent by the Feishu adapter should include `ticketId` and `idempotencyKey` metadata when applicable.
 - Keep card bodies concise: title, status badge, 1–3 line summary, and clear action buttons (`Approve`, `Stop`, `Retry`) mapped back to Famlr triggers.
 - Never embed raw terminal dumps in Feishu cards; link or summarize concisely.
+
+## 3. Group Chat Policy & Feishu Scope (`famlr_configure`)
+
+Always read the current config via `famlr_query` (`target: "policy"` or `"sources"`) before applying updates so existing fields and sibling chats/sources are preserved.
+
+### Updating `PolicyConfig` (`sourcePolicies` & `acceptMode`)
+
+```json
+{
+  "target": "policy",
+  "policy": {
+    "acceptMode": "auto",
+    "sourcePolicies": {
+      "feishu": {
+        "allowedActors": ["ou_teammate_1"],
+        "allowedBots": ["cli_ci_bot"],
+        "admission": {
+          "oc_team_chat": {
+            "listedUnaddressed": "inferred",
+            "unlistedAddressed": "explicit",
+            "unlistedUnaddressed": "ignore"
+          }
+        }
+      }
+    }
+  },
+  "reason": "Allow teammates and CI bot in oc_team_chat"
+}
+```
+
+### Updating Feishu Group Listening Scope (`chats` & `otherChats`)
+
+```json
+{
+  "target": "source",
+  "source": {
+    "id": "feishu",
+    "title": "Built-in Feishu",
+    "kind": "daemon",
+    "command": "famlr internal source-feishu",
+    "enabled": true,
+    "config": {
+      "directMessages": true,
+      "otherChats": "mention_only",
+      "chats": {
+        "oc_team_chat": { "mode": "all_messages", "name": "Team Chat" }
+      }
+    }
+  },
+  "reason": "Listen to all messages in Team Chat"
+}
+```
+
+Every policy/source mutation is versioned in SQLite (`famlr policy history` / `famlr policy rollback <rev>`).

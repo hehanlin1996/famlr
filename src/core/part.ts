@@ -6,7 +6,7 @@ import type {
   Trigger,
   TriggerDisposition,
 } from './model.ts'
-import type { AssessorPort, DomainEvents, ExecutorPort, OutboxPort, PolicyView, Repositories } from './ports.ts'
+import type { AssessorPort, DomainEvents, ExecutorPort, GateResult, OutboxPort, PolicyView, Repositories } from './ports.ts'
 import { isoTime, key, threadKey } from './ids.ts'
 
 export interface EngineConfig {
@@ -103,6 +103,57 @@ export interface EnqueueForEvalOptions {
   reference: ThreadReference
   triggerId: string
   at: string
+  gate?: Extract<GateResult, { allow: true }>
+}
+
+/**
+ * Returns true if a single thread has a non-context subscription to a non-stopped ticket.
+ */
+function hasLiveOrResumableOwnTicket(
+  dependencies: PartDependencies,
+  thread: Thread,
+): boolean {
+  const contextSet = new Set(thread.context)
+  for (const ticketId of thread.subscriptions) {
+    if (contextSet.has(ticketId)) {
+      continue
+    }
+    const ticket = dependencies.repo.tickets.get(ticketId)
+    if (ticket && !(ticket.ended?.reason === 'stopped' || ticket.ended?.byOwner === true)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Returns true if any referenced thread has a non-context subscription to a non-stopped ticket.
+ */
+export function hasOwnThreadTickets(
+  dependencies: PartDependencies,
+  threads: ThreadReference[],
+): boolean {
+  for (const reference of threads) {
+    const thread = dependencies.repo.threads.get(threadKey(reference))
+    if (thread && hasLiveOrResumableOwnTicket(dependencies, thread)) {
+      return true
+    }
+  }
+  return false
+}
+
+function buildGateFields(
+  gate?: Extract<GateResult, { allow: true }>,
+): Partial<Pick<Evaluation, 'strength' | 'basis' | 'cell' | 'scope'>> {
+  if (!gate) {
+    return {}
+  }
+  return {
+    ...(gate.strength !== undefined && { strength: gate.strength }),
+    ...(gate.basis !== undefined && { basis: gate.basis }),
+    ...(gate.cell !== undefined && { cell: gate.cell }),
+    ...(gate.scope !== undefined && { scope: gate.scope }),
+  }
 }
 
 /**
@@ -112,7 +163,7 @@ export function enqueueForEval(
   dependencies: PartDependencies,
   options: EnqueueForEvalOptions,
 ): Evaluation {
-  const { reference, triggerId, at } = options
+  const { reference, triggerId, at, gate } = options
   const now = isoTime(dependencies.now())
   const thread = getOrCreateThread(dependencies, reference, at)
 
@@ -134,6 +185,8 @@ export function enqueueForEval(
     startedAt: now,
     deadlineAt: new Date(deadlineMs).toISOString(),
     attempts: 0,
+    policyRevision: dependencies.policy.policyRevision(),
+    ...buildGateFields(gate),
   }
   thread.evaluating = evaluation
   dependencies.repo.threads.save(thread)

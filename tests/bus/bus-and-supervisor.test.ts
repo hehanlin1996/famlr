@@ -48,8 +48,13 @@ function makeTestEnvironment() {
     repo: store,
     policy: {
       sourceMode: s => getPolicyView().sourceMode(s),
+      policyRevision: () => getPolicyView().policyRevision(),
       isOwner: a => getPolicyView().isOwner(a),
-      gate: t => getPolicyView().gate(t),
+      canControlTicket: (a, t) => getPolicyView().canControlTicket(a, t),
+      resolveScope: (s, m) => getPolicyView().resolveScope(s, m),
+      gate: (t, c) => getPolicyView().gate(t, c),
+      admitsInferred: r => getPolicyView().admitsInferred(r),
+      revalidate: (m, a) => getPolicyView().revalidate(m, a),
       isPaused: () => getPolicyView().isPaused(),
       maxConcurrentExecutors: () => getPolicyView().maxConcurrentExecutors(),
     },
@@ -435,7 +440,7 @@ setInterval(() => {}, 10000);
       strength: 'explicit',
       text: 'Hello',
     })
-    expect(first.status).toBe('stored')
+    expect(first.status).toBe('filtered')
 
     const second = await client.submitTrigger({
       source: 'feishu',
@@ -448,5 +453,35 @@ setInterval(() => {}, 10000);
     expect(second.status).toBe('duplicate')
     expect(second.id).toBe(first.id)
     expect(store.triggers.get(first.id)?.isOwner).toBe(false)
+
+    // policyAction rejects unauthorized actor with 403 and merges sourcePolicies safely
+    await expect(
+      client.rpc({
+        method: 'policyAction',
+        action: 'stopTicket',
+        ticketId: 'tkt_missing',
+        actor: { source: 'feishu', id: 'ou_stranger' },
+      }),
+    ).rejects.toThrow(/not authorized/)
+
+    await client.rpc({
+      method: 'configure',
+      target: 'policy',
+      policy: { ownerOpenId: 'ou_keep', defaultMainDriver: 'agy' },
+    })
+    await client.rpc({
+      method: 'configure',
+      target: 'policy',
+      policy: { sourcePolicies: { feishu: { allowedActors: ['ou_teammate'], allowedBots: [], admission: {} } } },
+    })
+    await client.rpc({
+      method: 'configure',
+      target: 'policy',
+      policy: { sourcePolicies: { github: { allowedActors: ['alice'], allowedBots: [], admission: {} } } },
+    })
+    const currentPolicy = store.policyVersions.current()!.value
+    expect(currentPolicy.ownerOpenId).toBe('ou_keep')
+    expect(currentPolicy.defaultMainDriver).toBe('agy')
+    expect(Object.keys(currentPolicy.sourcePolicies).toSorted((a, b) => a.localeCompare(b))).toEqual(['feishu', 'github'])
   })
 })
