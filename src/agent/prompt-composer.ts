@@ -1,8 +1,10 @@
 import type { Assignment, Candidate, Ticket, TicketInput, Trigger } from '../core/index.ts'
 import type { PolicyConfig, SourceRecord } from '../store/index.ts'
+import type { DriverKind } from './driver.ts'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
+import { asDriverKind, resolveAvailableExecutorDrivers } from './driver.ts'
 
 function readOptionalFile(filePath: string): string {
   try {
@@ -68,7 +70,50 @@ function renderFeishuScopeSummary(sources?: SourceRecord[]): string[] {
   ]
 }
 
-function renderPolicySection(policy: PolicyConfig, sources?: SourceRecord[]): string {
+function formatDriverLine(kind: DriverKind, policy: PolicyConfig, isDefault: boolean): string {
+  const config = policy.executorDrivers?.[kind]
+  const tags: string[] = []
+  if (isDefault) {
+    tags.push('default')
+  }
+  if (config?.defaultModel !== undefined && config.defaultModel !== '') {
+    tags.push(`defaultModel=${config.defaultModel}`)
+  }
+  const tagSuffix = tags.length > 0 ? ` (${tags.join(', ')})` : ''
+  const descSuffix = config?.description !== undefined && config.description !== '' ? `: ${config.description}` : ''
+  return `- ${kind}${tagSuffix}${descSuffix}`
+}
+
+function renderAvailableExecutorDrivers(
+  policy: PolicyConfig,
+  installedDrivers?: ReadonlySet<DriverKind>,
+): string[] {
+  if (installedDrivers === undefined) {
+    return []
+  }
+  const available = resolveAvailableExecutorDrivers(policy, installedDrivers)
+  const defaultDriver = asDriverKind(policy.defaultExecutorDriver) ?? 'claude'
+  const lines = ['### Available Executor Drivers']
+  if (available.length === 0) {
+    lines.push('- none (no enabled and installed executor drivers)')
+  }
+  else {
+    for (const kind of available) {
+      lines.push(formatDriverLine(kind, policy, kind === defaultDriver))
+    }
+  }
+  if (!available.includes(defaultDriver)) {
+    const reason = policy.executorDrivers?.[defaultDriver]?.enabled === false ? 'disabled' : 'not installed'
+    lines.push(`- defaultExecutorDriver \`${defaultDriver}\` is (${reason})`)
+  }
+  return lines
+}
+
+function renderPolicySection(
+  policy: PolicyConfig,
+  sources?: SourceRecord[],
+  installedDrivers?: ReadonlySet<DriverKind>,
+): string {
   const lines: string[] = [
     '## Policy & Proactive Rules (from SQLite PolicyConfig)',
     `- paused: ${policy.paused}`,
@@ -82,6 +127,7 @@ function renderPolicySection(policy: PolicyConfig, sources?: SourceRecord[]): st
     ...renderSourcePolicies(policy.sourcePolicies),
     ...renderFeishuScopeSummary(sources),
     ...renderPolicyRules(policy.rules),
+    ...renderAvailableExecutorDrivers(policy, installedDrivers),
   ]
 
   return lines.join('\n')
@@ -195,13 +241,18 @@ const DEFAULT_EXECUTOR_FALLBACK = [
 export function composeMainPrompt(
   wikiDirectory: string,
   policy: PolicyConfig,
-  options?: { basePromptPath?: string, famlrHome?: string, sources?: SourceRecord[] },
+  options?: {
+    basePromptPath?: string
+    famlrHome?: string
+    sources?: SourceRecord[]
+    installedDrivers?: ReadonlySet<DriverKind>
+  },
 ): string {
   const base = resolveDefaultPrompt('main.md', DEFAULT_MAIN_FALLBACK, options?.basePromptPath)
   const paths = renderWorkspacePaths(wikiDirectory, options?.famlrHome)
   const wiki = renderWikiIdentity(wikiDirectory)
   const wikiIndex = renderWikiIndex(wikiDirectory)
-  const policyText = renderPolicySection(policy, options?.sources)
+  const policyText = renderPolicySection(policy, options?.sources, options?.installedDrivers)
   return [base, paths, wiki, wikiIndex, policyText].filter(Boolean).join('\n\n')
 }
 
@@ -233,7 +284,11 @@ export function composeExecutorPrompt(
 /**
  * Formats an evaluation candidate envelope for delivery to `famlr-main`.
  */
-export function formatCandidateEnvelope(candidate: Candidate, triggers: Trigger[] = []): string {
+export function formatCandidateEnvelope(
+  candidate: Candidate,
+  triggers: Trigger[] = [],
+  options?: { availableDrivers?: readonly DriverKind[] },
+): string {
   const lines: string[] = [
     '[FAMLR CANDIDATE]',
     `evalId: ${candidate.evalId}`,
@@ -241,6 +296,9 @@ export function formatCandidateEnvelope(candidate: Candidate, triggers: Trigger[
     `mode: ${candidate.mode}`,
     `deadlineAt: ${candidate.deadlineAt}`,
     `triggerIds: ${candidate.triggerIds.join(', ')}`,
+    ...(options?.availableDrivers === undefined
+      ? []
+      : [`availableDrivers: ${options.availableDrivers.length > 0 ? options.availableDrivers.join(', ') : 'none'}`]),
   ]
 
   if (triggers.length > 0) {

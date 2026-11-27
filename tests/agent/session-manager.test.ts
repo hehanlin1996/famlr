@@ -1,3 +1,4 @@
+import type { AgentDriver, DriverKind, DriverLaunchContext, DriverLaunchSpec } from '../../src/agent/driver.ts'
 import type {
   AgentPaneState,
   EnsureAgentPaneSpec,
@@ -198,7 +199,10 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     fs.rmSync(temporaryDirectory, { recursive: true, force: true })
   })
 
-  function createHarness() {
+  function createHarness(options?: {
+    detectInstalledDrivers?: () => ReadonlySet<DriverKind>
+    drivers?: Record<DriverKind, AgentDriver>
+  }) {
     const managerReference: { current?: SessionManager } = {}
     const lazyAssessor = {
       enqueue: (candidate: Parameters<SessionManager['enqueue']>[0]) => managerReference.current!.enqueue(candidate),
@@ -227,7 +231,7 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       effects,
       outbox,
       host,
-      drivers: {
+      drivers: options?.drivers ?? {
         claude: new ClaudeDriver(),
         codex: new CodexDriver(),
         agy: new AgyDriver(),
@@ -239,6 +243,7 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       getPolicy: () => policy,
       now: () => new Date(nowMs).toISOString(),
       blockedAlertChannel: () => ownerChannel,
+      detectInstalledDrivers: options?.detectInstalledDrivers,
     })
     managerReference.current = manager
 
@@ -994,5 +999,227 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       defaultExecutorModel: 'agy-default-model',
     })
     expect(resolveExecutorModel(noCodexModelPolicy, 'codex')).toBeUndefined()
+  })
+
+  it('prevents cross-driver model leakage, isolates saved sessionId by driver, persists resolved driver, and reports driver metadata', async () => {
+    const recordedLaunches: Array<{ kind: DriverKind, model?: string, resumeSessionId?: string }> = []
+    function wrapDriver(inner: AgentDriver): AgentDriver {
+      return {
+        kind: inner.kind,
+        prepareLaunch: (context: DriverLaunchContext): DriverLaunchSpec => {
+          recordedLaunches.push({
+            kind: inner.kind,
+            model: context.model,
+            resumeSessionId: context.resumeSessionId,
+          })
+          return inner.prepareLaunch(context)
+        },
+      }
+    }
+
+    policy = PolicyConfigSchema.parse({
+      ...policy,
+      defaultExecutorDriver: 'agy',
+      defaultExecutorModel: 'gemini-2.5-pro',
+      executorDrivers: {
+        claude: { enabled: true, defaultModel: 'claude-sonnet-4' },
+      },
+    })
+
+    const { engine, manager } = createHarness({
+      drivers: {
+        claude: wrapDriver(new ClaudeDriver()),
+        codex: wrapDriver(new CodexDriver()),
+        agy: wrapDriver(new AgyDriver()),
+      },
+      detectInstalledDrivers: () => new Set<DriverKind>(['claude', 'codex', 'agy']),
+    })
+
+    // 1. Cross-driver model non-leakage: assignment.driver='codex' must not inherit agy's defaultExecutorModel
+    const trCodex = makeTrigger('trg_drv_1', 'Run codex task')
+    engine.receive(trCodex)
+    nowMs += 100
+    engine.evaluateDue()
+    await effects.drain()
+
+    const codexTicketId = engine.decide(trCodex.id, {
+      kind: 'accept',
+      title: 'Codex task',
+      slug: 'codex-task',
+      scope: 'Write tests',
+      driver: 'codex',
+    }).ticketId!
+    await effects.drain()
+
+    expect(recordedLaunches.at(-1)).toEqual({
+      kind: 'codex',
+      model: undefined,
+      resumeSessionId: undefined,
+    })
+
+    const codexMeta = host.metadataUpdates.findLast(m => m.meta.tokens?.ticket === codexTicketId)
+    expect(codexMeta?.meta.displayAgent).toBe('Executor codex-task (codex)')
+    expect(codexMeta?.meta.tokens).toEqual({ ticket: codexTicketId, driver: 'codex' })
+
+    // 2. Per-driver defaultModel and explicit model precedence
+    const trClaude = makeTrigger('trg_drv_2', 'Run claude task')
+    engine.receive(trClaude)
+    nowMs += 100
+    engine.evaluateDue()
+    await effects.drain()
+
+    engine.decide(trClaude.id, {
+      kind: 'accept',
+      title: 'Claude task',
+      slug: 'claude-task',
+      scope: 'Implement feature',
+      driver: 'claude',
+    })
+    await effects.drain()
+    expect(recordedLaunches.at(-1)?.model).toBe('claude-sonnet-4')
+
+    const trExplicit = makeTrigger('trg_drv_3', 'Run explicit model')
+    engine.receive(trExplicit)
+    nowMs += 100
+    engine.evaluateDue()
+    await effects.drain()
+
+    engine.decide(trExplicit.id, {
+      kind: 'accept',
+      title: 'Explicit model',
+      slug: 'explicit-model',
+      scope: 'Run with override',
+      driver: 'claude',
+      model: 'claude-opus-4',
+    })
+    await effects.drain()
+    expect(recordedLaunches.at(-1)?.model).toBe('claude-opus-4')
+
+    // 3. persistAssignmentPane records resolved driverName when assignment.driver was undefined
+    const trDefault = makeTrigger('trg_drv_4', 'Run default driver')
+    engine.receive(trDefault)
+    nowMs += 100
+    engine.evaluateDue()
+    await effects.drain()
+
+    const defaultTicketId = engine.decide(trDefault.id, {
+      kind: 'accept',
+      title: 'Default driver',
+      slug: 'default-driver',
+      scope: 'Use default',
+    }).ticketId!
+    await effects.drain()
+
+    const savedDefaultTicket = store.tickets.get(defaultTicketId)!
+    expect(savedDefaultTicket.assignments[0].driver).toBe('agy')
+    expect(recordedLaunches.at(-1)).toEqual({
+      kind: 'agy',
+      model: 'gemini-2.5-pro',
+      resumeSessionId: undefined,
+    })
+
+    // 4. findSavedSessionId driver isolation: never reuses claude sessionId for codex
+    const storedCodex = store.tickets.get(codexTicketId)!
+    const previousCodexSid = storedCodex.assignments[0].sessionId
+    expect(previousCodexSid).toBeTruthy()
+    storedCodex.assignments.push(
+      {
+        id: 'asg_claude_prev',
+        state: 'interrupted',
+        driver: 'claude',
+        sessionId: 'claude-foreign-sess',
+        createdAt: new Date(nowMs).toISOString(),
+      },
+      {
+        id: 'asg_codex_next',
+        state: 'queued',
+        driver: 'codex',
+        createdAt: new Date(nowMs).toISOString(),
+      },
+    )
+    store.tickets.save(storedCodex)
+    await host.closePane(storedCodex.assignments[0].paneId!)
+    manager.startTicket(codexTicketId, 'asg_codex_next')
+    await effects.drain()
+
+    expect(recordedLaunches.at(-1)).toEqual({
+      kind: 'codex',
+      model: undefined,
+      resumeSessionId: previousCodexSid,
+    })
+  })
+
+  it('injects available drivers into Main prompt and candidate envelope, annotates disabled/uninstalled defaults, and omits from Executor prompt', async () => {
+    policy = PolicyConfigSchema.parse({
+      ...policy,
+      defaultExecutorDriver: 'codex',
+      executorDrivers: {
+        claude: { enabled: true, defaultModel: 'claude-sonnet-4', description: 'General coding' },
+        codex: { enabled: false, description: 'Unit tests' },
+      },
+    })
+
+    const mainPrompt = composeMainPrompt(wikiDirectory, policy, {
+      installedDrivers: new Set<DriverKind>(['claude', 'codex']),
+    })
+    expect(mainPrompt).toContain('### Available Executor Drivers')
+    expect(mainPrompt).toContain('- claude (defaultModel=claude-sonnet-4): General coding')
+    expect(mainPrompt).toContain('defaultExecutorDriver `codex` is (disabled)')
+    expect(mainPrompt).not.toContain('agy')
+
+    const uninstalledDefaultPolicy = PolicyConfigSchema.parse({
+      ...policy,
+      defaultExecutorDriver: 'agy',
+      executorDrivers: {
+        claude: { enabled: true },
+      },
+    })
+    const uninstalledPrompt = composeMainPrompt(wikiDirectory, uninstalledDefaultPolicy, {
+      installedDrivers: new Set<DriverKind>(['claude']),
+    })
+    expect(uninstalledPrompt).toContain('- claude')
+    expect(uninstalledPrompt).toContain('defaultExecutorDriver `agy` is (not installed)')
+
+    const sampleTicket = {
+      id: 'tk_env_1',
+      slug: 'env-test',
+      title: 'Env test',
+      scope: 'Check prompt',
+      origin: { triggerId: 'trg_1', triggerIds: ['trg_1'] },
+      channels: [ownerChannel],
+      inputs: [],
+      undelivered: [],
+      assignments: [{ id: 'asg_1', state: 'queued' as const, createdAt: '2026-11-26T10:00:00.000Z' }],
+      createdAt: '2026-11-26T10:00:00.000Z',
+      updatedAt: '2026-11-26T10:00:00.000Z',
+    }
+    const execPrompt = composeExecutorPrompt(wikiDirectory, sampleTicket, policy)
+    expect(execPrompt).not.toContain('Available Executor Drivers')
+
+    const envelopeWithDrivers = formatCandidateEnvelope(
+      {
+        evalId: 'eval_drv_1',
+        threadKey: 'feishu:oc_1',
+        triggerIds: ['trg_1'],
+        mode: 'auto',
+        deadlineAt: '2026-11-26T10:01:00.000Z',
+      },
+      [],
+      { availableDrivers: ['claude', 'agy'] },
+    )
+    expect(envelopeWithDrivers).toContain('availableDrivers: claude, agy')
+
+    // Verify SessionManager delivers live availableDrivers in candidate envelope even on reused main pane
+    const { engine } = createHarness({
+      detectInstalledDrivers: () => new Set<DriverKind>(['claude', 'agy']),
+    })
+    const tr = makeTrigger('trg_env_live', 'Hello main')
+    engine.receive(tr)
+    nowMs += 100
+    engine.evaluateDue()
+    await effects.drain()
+
+    const mainSubmitted = host.submittedPrompts.find(p => p.agentName === 'famlr-main')
+    expect(mainSubmitted?.text).toContain('availableDrivers: claude')
   })
 })
