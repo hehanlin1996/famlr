@@ -859,4 +859,57 @@ describe('feishu source', () => {
     const updatedTicket = store.tickets.get('tkt_poll_1')!
     expect(updatedTicket.inputs.some(input => input.text === 'unmentioned topic followup')).toBe(true)
   })
+
+  it('captures parentId and preserves feishuThreadId in trigger.meta', () => {
+    const config = FeishuSourceConfigSchema.parse({
+      ownerOpenId: 'ou_owner',
+      otherChats: 'mention_only',
+    })
+
+    const withParent = normalizeFeishuMessageEvent({
+      event: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_reply_2',
+          root_id: 'om_root_1',
+          parent_id: 'om_parent_1',
+          thread_id: 'omt_thread_1',
+          chat_id: 'oc_group_1',
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: '<at user_id="ou_bot"></at> follow up' }),
+          mentions: [{ key: '@_user_1', id: { open_id: 'ou_bot' } }],
+          create_time: '1700000010000',
+        },
+      },
+    }, config)
+
+    expect(withParent?.meta).toMatchObject({
+      chatId: 'oc_group_1',
+      messageId: 'om_reply_2',
+      rootId: 'om_root_1',
+      parentId: 'om_parent_1',
+      feishuThreadId: 'omt_thread_1',
+    })
+
+    const withoutParent = normalizeFeishuMessageEvent({
+      event: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_dm_1',
+          chat_id: 'oc_dm_1',
+          chat_type: 'p2p',
+          message_type: 'text',
+          content: JSON.stringify({ text: 'hello' }),
+          create_time: '1700000011000',
+        },
+      },
+    }, config)
+
+    expect(withoutParent?.meta).toMatchObject({
+      chatId: 'oc_dm_1',
+      messageId: 'om_dm_1',
+    })
+    expect(withoutParent?.meta).not.toHaveProperty('parentId')
+  })
 })

@@ -287,7 +287,8 @@ export class SessionManager implements AssessorPort, ExecutorPort {
         }
 
         const recoveryNote = payload.resume ? 'Resumed assignment; review state and continue.' : undefined
-        const envelope = formatWorkerEnvelope(ticket, assignment, pendingInputs, recoveryNote)
+        const triggerMeta = this.resolveTriggerMeta(pendingInputs)
+        const envelope = formatWorkerEnvelope(ticket, assignment, pendingInputs, recoveryNote, triggerMeta)
         await this.deliverOrQueue(agentName, {
           role: 'executor',
           text: envelope,
@@ -353,7 +354,8 @@ export class SessionManager implements AssessorPort, ExecutorPort {
           }
         }
 
-        const envelope = formatWorkerEnvelope(ticket, assignment, inputs)
+        const triggerMeta = this.resolveTriggerMeta(inputs)
+        const envelope = formatWorkerEnvelope(ticket, assignment, inputs, undefined, triggerMeta)
         await this.deliverOrQueue(agentName, {
           role: 'executor',
           text: envelope,
@@ -458,7 +460,10 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       mcpCommand: this.opts.mcpCommand,
       mcpArgs: this.opts.mcpArgs,
       famlrBin: this.opts.famlrBin,
-      systemPrompt: composeExecutorPrompt(this.opts.wikiDir, ticket, policy, { famlrHome: this.famlrHome }),
+      systemPrompt: composeExecutorPrompt(this.opts.wikiDir, ticket, policy, {
+        famlrHome: this.famlrHome,
+        sources: this.opts.store.sources.list(),
+      }),
       resumeSessionId,
       sessionId,
       model: assignment.model ?? policy.defaultExecutorModel,
@@ -478,6 +483,20 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       tokens: { ticket: ticket.id },
     })
     return { ...pane, sessionId: pane.sessionId ?? sessionId }
+  }
+
+  private resolveTriggerMeta(inputs: Array<{ triggerId?: string }>): Record<string, unknown> | undefined {
+    for (let index = inputs.length - 1; index >= 0; index -= 1) {
+      const triggerId = inputs[index].triggerId
+      if (triggerId === undefined || triggerId === '') {
+        continue
+      }
+      const trigger = this.opts.store.triggers.get(triggerId)
+      if (trigger?.meta) {
+        return trigger.meta
+      }
+    }
+    return undefined
   }
 
   private persistAssignmentPane(

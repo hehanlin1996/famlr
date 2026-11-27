@@ -399,6 +399,7 @@ interface MessageTriggerParameters {
   senderId: string
   senderName?: string
   rootId?: string
+  parentId?: string
   chatType?: string
   feishuThreadId?: string
   at: string
@@ -449,6 +450,7 @@ function buildMessageTrigger(parameters: MessageTriggerParameters): Trigger {
       direct: parameters.isDirect,
       ...(parameters.chatType !== undefined && { chatType: parameters.chatType }),
       ...(parameters.rootId !== undefined && { rootId: parameters.rootId }),
+      ...(parameters.parentId !== undefined && { parentId: parameters.parentId }),
       ...(parameters.feishuThreadId !== undefined && { feishuThreadId: parameters.feishuThreadId }),
     },
   }
@@ -532,6 +534,7 @@ export function normalizeFeishuMessageEvent(
     senderId: resolvedSender.senderId,
     senderName: asString(sender?.name),
     rootId: asString(message.root_id),
+    parentId: asString(message.parent_id),
     chatType,
     feishuThreadId: asString(message.thread_id),
     at: parseFeishuTimestamp(message.create_time ?? header.create_time),

@@ -50,7 +50,7 @@ function renderSourcePolicies(sourcePolicies: PolicyConfig['sourcePolicies']): s
 
 function renderFeishuScopeSummary(sources?: SourceRecord[]): string[] {
   const feishu = sources?.find(s => s.id === 'feishu')
-  if (!feishu) {
+  if (!feishu || !feishu.enabled) {
     return []
   }
   const config = feishu.config
@@ -172,13 +172,13 @@ export function composeMainPrompt(
 export function composeExecutorPrompt(
   wikiDirectory: string,
   ticket: Ticket,
-  ...rest: [policy: PolicyConfig, options?: { basePromptPath?: string, famlrHome?: string }]
+  ...rest: [policy: PolicyConfig, options?: { basePromptPath?: string, famlrHome?: string, sources?: SourceRecord[] }]
 ): string {
   const [policy, options] = rest
   const base = resolveDefaultPrompt('executor.md', DEFAULT_EXECUTOR_FALLBACK, options?.basePromptPath)
   const paths = renderWorkspacePaths(wikiDirectory, options?.famlrHome)
   const wiki = renderWikiIdentity(wikiDirectory)
-  const policyText = renderPolicySection(policy)
+  const policyText = renderPolicySection(policy, options?.sources)
   const ticketSection = [
     '## Assigned Ticket',
     `- ticketId: ${ticket.id}`,
@@ -221,15 +221,33 @@ export function formatCandidateEnvelope(candidate: Candidate, triggers: Trigger[
   return lines.join('\n')
 }
 
+function renderContextMetadata(triggerMeta?: Record<string, unknown>): string[] {
+  if (!triggerMeta) {
+    return []
+  }
+  const fields = ['chatId', 'messageId', 'parentId', 'feishuThreadId'] as const
+  const lines: string[] = []
+  for (const field of fields) {
+    const value = triggerMeta[field]
+    if (typeof value === 'string' && value !== '') {
+      lines.push(`${field}: ${value}`)
+    }
+  }
+  if (lines.length === 0) {
+    return []
+  }
+  return ['[Context Metadata]', ...lines]
+}
+
 /**
  * Formats a ticket assignment & input envelope for delivery to a worker Executor.
  */
 export function formatWorkerEnvelope(
   ticket: Ticket,
   assignment: Assignment,
-  ...rest: [inputs: TicketInput[], recoveryNote?: string]
+  ...rest: [inputs: TicketInput[], recoveryNote?: string, triggerMeta?: Record<string, unknown>]
 ): string {
-  const [inputs, recoveryNote] = rest
+  const [inputs, recoveryNote, triggerMeta] = rest
   const lines: string[] = [
     '[FAMLR WORKER INPUTS]',
     `ticketId: ${ticket.id}`,
@@ -241,6 +259,8 @@ export function formatWorkerEnvelope(
   if (recoveryNote !== undefined && recoveryNote !== '') {
     lines.push(`recoveryNote: ${recoveryNote}`)
   }
+
+  lines.push(...renderContextMetadata(triggerMeta))
 
   if (inputs.length > 0) {
     lines.push('inputs:')

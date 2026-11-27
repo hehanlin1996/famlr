@@ -474,4 +474,35 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
 
     await daemon.stop()
   })
+
+  it('famlr_configure accepts partial policy updates via z.record schema', async () => {
+    const host = new FakeTerminalHost()
+    daemon = new FamlrDaemon({
+      famlrHome: temporaryDirectory,
+      host,
+      evalWindowMs: 10,
+      passIntervalMs: 5000,
+    })
+    await daemon.start()
+
+    const mcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
+    await mcp.call('initialize', { protocolVersion: '2024-11-05' })
+    mcp.notify('notifications/initialized')
+
+    const configured = await mcp.callTool('famlr_configure', {
+      target: 'policy',
+      policy: {
+        paused: true,
+        maxWorkers: 5,
+      },
+      actor: 'ou_owner',
+      reason: 'pause and scale workers',
+    }) as { revision: number }
+
+    expect(configured.revision).toBeGreaterThan(0)
+    expect(daemon.store.policyVersions.current()?.value.paused).toBe(true)
+    expect(daemon.store.policyVersions.current()?.value.maxWorkers).toBe(5)
+
+    mcp.close()
+  })
 })
