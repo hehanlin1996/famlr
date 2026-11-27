@@ -87,6 +87,45 @@ function renderPolicySection(policy: PolicyConfig, sources?: SourceRecord[]): st
   return lines.join('\n')
 }
 
+function listWikiSlugs(directoryPath: string): string[] {
+  try {
+    const entries = fs.readdirSync(directoryPath, { withFileTypes: true })
+    const slugs: string[] = []
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || !entry.name.endsWith('.md')) {
+        continue
+      }
+      if (entry.isFile() || entry.isSymbolicLink()) {
+        slugs.push(entry.name.slice(0, -3))
+      }
+    }
+    return slugs.toSorted((left, right) => left.localeCompare(right))
+  }
+  catch {
+    return []
+  }
+}
+
+/**
+ * Scans `<wikiDir>/wiki/projects` and `<wikiDir>/wiki/topics` for existing markdown pages
+ * and renders a compact index so agents reuse existing slugs instead of creating duplicates.
+ */
+export function renderWikiIndex(wikiDirectory: string): string {
+  const projects = listWikiSlugs(path.join(wikiDirectory, 'wiki', 'projects'))
+  const topics = listWikiSlugs(path.join(wikiDirectory, 'wiki', 'topics'))
+  if (projects.length === 0 && topics.length === 0) {
+    return ''
+  }
+  const lines = ['## Wiki Index']
+  if (projects.length > 0) {
+    lines.push(`- projects: ${projects.join(', ')}`)
+  }
+  if (topics.length > 0) {
+    lines.push(`- topics: ${topics.join(', ')}`)
+  }
+  return lines.join('\n')
+}
+
 function renderWikiIdentity(wikiDirectory: string): string {
   const identity = readOptionalFile(path.join(wikiDirectory, 'IDENTITY.md'))
   const user = readOptionalFile(path.join(wikiDirectory, 'USER.md'))
@@ -161,8 +200,9 @@ export function composeMainPrompt(
   const base = resolveDefaultPrompt('main.md', DEFAULT_MAIN_FALLBACK, options?.basePromptPath)
   const paths = renderWorkspacePaths(wikiDirectory, options?.famlrHome)
   const wiki = renderWikiIdentity(wikiDirectory)
+  const wikiIndex = renderWikiIndex(wikiDirectory)
   const policyText = renderPolicySection(policy, options?.sources)
-  return [base, paths, wiki, policyText].filter(Boolean).join('\n\n')
+  return [base, paths, wiki, wikiIndex, policyText].filter(Boolean).join('\n\n')
 }
 
 /**
@@ -178,6 +218,7 @@ export function composeExecutorPrompt(
   const base = resolveDefaultPrompt('executor.md', DEFAULT_EXECUTOR_FALLBACK, options?.basePromptPath)
   const paths = renderWorkspacePaths(wikiDirectory, options?.famlrHome)
   const wiki = renderWikiIdentity(wikiDirectory)
+  const wikiIndex = renderWikiIndex(wikiDirectory)
   const policyText = renderPolicySection(policy, options?.sources)
   const ticketSection = [
     '## Assigned Ticket',
@@ -186,7 +227,7 @@ export function composeExecutorPrompt(
     `- title: ${ticket.title}`,
     `- scope: ${ticket.scope}`,
   ].join('\n')
-  return [base, ticketSection, paths, wiki, policyText].filter(Boolean).join('\n\n')
+  return [base, ticketSection, paths, wiki, wikiIndex, policyText].filter(Boolean).join('\n\n')
 }
 
 /**

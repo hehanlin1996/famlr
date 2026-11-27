@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { CronExpressionParser } from 'cron-parser'
 import { z } from 'zod'
 import { BusClient } from '../bus/client.ts'
-import { isInQuietHours } from '../store/index.ts'
+import { DEFAULT_MEMORY_UPKEEP_PROMPT, isInQuietHours } from '../store/index.ts'
 
 export const CronJobSpecSchema = z
   .object({
@@ -67,8 +67,7 @@ export const DEFAULT_MEMORY_UPKEEP_JOB: CronJobSpec = CronJobSpecSchema.parse({
   kind: 'cron',
   enabled: true,
   expr: '0 2 * * *',
-  prompt:
-    'Nightly Memory Upkeep: review recent conversations and wiki notes, consolidate durable facts into the wiki, and commit updates to Git.',
+  prompt: DEFAULT_MEMORY_UPKEEP_PROMPT,
   catchUpWindowMs: 86_400_000,
   respectQuietHours: false,
   silentUpkeep: true,

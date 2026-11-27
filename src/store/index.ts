@@ -6,6 +6,11 @@ export {
   Later,
 } from './effects.ts'
 export {
+  DEFAULT_MEMORY_UPKEEP_PROMPT,
+  migrateMemoryUpkeepPrompt,
+  PREVIOUS_MEMORY_UPKEEP_PROMPTS,
+} from './migrations.ts'
+export {
   DurableOutbox,
   type OutboxOutcome,
   type OutboxRow,

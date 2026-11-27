@@ -17,6 +17,7 @@ import {
   composeMainPrompt,
   formatCandidateEnvelope,
   formatWorkerEnvelope,
+  renderWikiIndex,
 } from '../../src/agent/prompt-composer.ts'
 import { SessionManager } from '../../src/agent/session-manager.ts'
 import { HerdrHost } from '../../src/agent/terminal-host.ts'
@@ -887,5 +888,57 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       sources: store.sources.list(),
     })
     expect(disabledPrompt).not.toContain('feishuScope:')
+  })
+
+  it('renders wiki/projects and wiki/topics index into Main and Worker prompts while ignoring .gitkeep', () => {
+    expect(renderWikiIndex(wikiDirectory)).toBe('')
+
+    const projectsDirectory = path.join(wikiDirectory, 'wiki', 'projects')
+    const topicsDirectory = path.join(wikiDirectory, 'wiki', 'topics')
+    fs.mkdirSync(projectsDirectory, { recursive: true })
+    fs.mkdirSync(topicsDirectory, { recursive: true })
+    fs.writeFileSync(path.join(projectsDirectory, '.gitkeep'), '', 'utf8')
+    fs.writeFileSync(path.join(topicsDirectory, '.gitkeep'), '', 'utf8')
+    fs.writeFileSync(path.join(topicsDirectory, 'ignore.txt'), 'not markdown', 'utf8')
+    expect(renderWikiIndex(wikiDirectory)).toBe('')
+
+    fs.writeFileSync(path.join(projectsDirectory, 'alpha.md'), '# Alpha', 'utf8')
+    fs.writeFileSync(path.join(projectsDirectory, 'beta.md'), '# Beta', 'utf8')
+    fs.writeFileSync(path.join(topicsDirectory, 'git-ops.md'), '# Git Ops', 'utf8')
+
+    const indexSection = renderWikiIndex(wikiDirectory)
+    expect(indexSection).toContain('## Wiki Index')
+    expect(indexSection).toContain('- projects: alpha, beta')
+    expect(indexSection).toContain('- topics: git-ops')
+    expect(indexSection).not.toContain('.gitkeep')
+    expect(indexSection).not.toContain('ignore.txt')
+
+    const mainPrompt = composeMainPrompt(wikiDirectory, policy, {
+      sources: store.sources.list(),
+    })
+    expect(mainPrompt).toContain('## Wiki Index')
+    expect(mainPrompt).toContain('- projects: alpha, beta')
+    expect(mainPrompt).toContain('- topics: git-ops')
+
+    const { engine } = createHarness()
+    const accepted = engine.decide(
+      (() => {
+        const trigger = makeTrigger('trg_wiki_1', 'Update alpha docs')
+        engine.receive(trigger)
+        nowMs += 100
+        engine.evaluateDue()
+        return trigger.id
+      })(),
+      { kind: 'accept', title: 'Wiki test', slug: 'wiki-test', scope: 'Test wiki index' },
+    )
+    const ticket = store.tickets.get(accepted.ticketId!)!
+    const executorPrompt = composeExecutorPrompt(wikiDirectory, ticket, policy, {
+      sources: store.sources.list(),
+    })
+    expect(executorPrompt).toContain('## Wiki Index')
+    expect(executorPrompt).toContain('- projects: alpha, beta')
+    expect(executorPrompt).toContain('- topics: git-ops')
+    expect(executorPrompt).toContain('## Post-Ticket Wiki Learning')
+    expect(executorPrompt).toContain('git -C <wikiDir> add --')
   })
 })

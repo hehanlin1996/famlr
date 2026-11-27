@@ -13,6 +13,7 @@ import type {
 import type { PolicyConfig, SourceHealth, SourceRecord } from './policy.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
+import { migrateMemoryUpkeepPrompt } from './migrations.ts'
 import { PolicyConfigSchema, SourceRecordSchema } from './policy.ts'
 import { initializeSchema } from './schema.ts'
 import { Versions } from './versions.ts'
@@ -76,6 +77,7 @@ export class SqliteStore implements Repositories {
     })
 
     this.query = this.buildQueries()
+    migrateMemoryUpkeepPrompt(this.sources)
   }
 
   private buildTriggersRepo(): TriggerRepo {
