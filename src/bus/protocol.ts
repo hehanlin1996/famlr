@@ -110,6 +110,8 @@ export const DecisionOutcomeSchema = z.discriminatedUnion('kind', [
     title: z.string(),
     scope: z.string(),
     slug: z.string().optional(),
+    driver: z.string().min(1).optional(),
+    model: z.string().min(1).optional(),
     acknowledgement: z.string().optional(),
     matchedRules: MatchedRulesSchema,
     reasons: ReasonsSchema,

@@ -26,6 +26,7 @@ export {
   type Evaluation,
   type Follow,
   followupOwners,
+  inheritAssignmentConfig,
   isLiveTicket,
   isWaitingForPerson,
   latestAssignment,

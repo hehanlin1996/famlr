@@ -1,4 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { DriverKind } from '../agent/driver.ts'
 import type {
   DecisionOutcome,
   Engine,
@@ -18,12 +19,18 @@ import http from 'node:http'
 import path from 'node:path'
 import { ZodError } from 'zod'
 import {
+  asDriverKind,
+  detectInstalledDrivers,
+  resolveAvailableExecutorDrivers,
+} from '../agent/driver.ts'
+import {
   DomainError,
   key,
 
 } from '../core/index.ts'
 import {
   buildPolicyView,
+  mergePolicyConfig,
   PolicyConfigSchema,
 
 } from '../store/index.ts'
@@ -36,11 +43,16 @@ import {
   RpcRequestSchema,
 } from './protocol.ts'
 
+function formatAvailableList(available: DriverKind[]): string {
+  return available.length > 0 ? available.join(', ') : 'none'
+}
+
 export interface BusServerOptions {
   store: SqliteStore
   outbox: DurableOutbox
   engine: Engine
   policyView?: () => PolicyView
+  detectInstalledDrivers?: () => ReadonlySet<DriverKind>
   unlinkStaleSocket?: boolean
   onPolicyOrSourcesChanged?: () => void
   onHookEvent?: (event: Record<string, unknown>) => Promise<unknown> | unknown
@@ -240,6 +252,30 @@ export class BusServer {
     sendJson(response, 200, { ok: true })
   }
 
+  private assertDefaultDriverEnabled(
+    policy: ReturnType<typeof PolicyConfigSchema.parse>,
+    available: DriverKind[],
+  ): void {
+    const defaultKind = asDriverKind(policy.defaultExecutorDriver) ?? 'claude'
+    if (policy.executorDrivers?.[defaultKind]?.enabled === false) {
+      throw new HttpError(400, 'invalidDriver', `Default driver "${defaultKind}" is disabled. Available drivers: ${formatAvailableList(available)}`)
+    }
+  }
+
+  private validateRouteDriver(driver: string | undefined): void {
+    const policy = this.options.store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
+    const detectInstalled = this.options.detectInstalledDrivers ?? detectInstalledDrivers
+    const available = resolveAvailableExecutorDrivers(policy, detectInstalled())
+    if (driver === undefined) {
+      this.assertDefaultDriverEnabled(policy, available)
+      return
+    }
+    const kind = asDriverKind(driver)
+    if (kind === undefined || !available.includes(kind)) {
+      throw new HttpError(400, 'invalidDriver', `Driver "${driver}" is not available. Available drivers: ${formatAvailableList(available)}`)
+    }
+  }
+
   private async handleRpcRoute(request: Extract<RpcRequest, { method: 'route' }>): Promise<unknown> {
     const { engine } = this.options
     if (request.attachTicketId !== undefined && request.attachTicketId !== '') {
@@ -247,6 +283,9 @@ export class BusServer {
     }
     if (!request.outcome) {
       throw new HttpError(400, 'badRequest', 'route requires outcome or attachTicketId')
+    }
+    if (request.outcome.kind === 'accept') {
+      this.validateRouteDriver(request.outcome.driver)
     }
     const normalizedOutcome = {
       ...request.outcome,
@@ -339,14 +378,7 @@ export class BusServer {
     }
     const { store } = this.options
     const current = store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
-    const mergedSourcePolicies = request.policy.sourcePolicies === undefined
-      ? current.sourcePolicies
-      : { ...current.sourcePolicies, ...request.policy.sourcePolicies }
-    const merged = PolicyConfigSchema.parse({
-      ...current,
-      ...request.policy,
-      sourcePolicies: mergedSourcePolicies,
-    })
+    const merged = mergePolicyConfig(current, request.policy)
     const version = store.policyVersions.save(merged, request.actor ?? 'rpc')
     this.options.onPolicyOrSourcesChanged?.()
     return version

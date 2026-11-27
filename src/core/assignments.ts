@@ -5,6 +5,7 @@ import type { Tickets } from './tickets.ts'
 import { DomainError } from './errors.ts'
 import { isoTime, key } from './ids.ts'
 import {
+  inheritAssignmentConfig,
   isLiveTicket,
   latestAssignment,
   runningAssignment,
@@ -300,6 +301,7 @@ export class Assignments {
     const replacement: Assignment = {
       id: key('asg', ticketId, String(ticket.assignments.length + 1), now),
       state: 'queued',
+      ...inheritAssignmentConfig(assignment),
       createdAt: now,
     }
     ticket.assignments.push(replacement)
@@ -329,6 +331,7 @@ export class Assignments {
     const assignment: Assignment = {
       id: key('asg', ticketId, String(ticket.assignments.length + 1), now),
       state: 'queued',
+      ...inheritAssignmentConfig(latestAssignment(ticket)),
       createdAt: now,
     }
     ticket.assignments.push(assignment)

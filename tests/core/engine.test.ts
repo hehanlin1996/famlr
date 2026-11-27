@@ -668,4 +668,98 @@ describe('engine core state machine', () => {
     expect(h.repo.triggers.getDisposition(trDelivered.id)?.evalId).toBeUndefined()
     expect(h.repo.triggers.getDisposition(trUndelivered.id)?.evalId).toBeDefined()
   })
+
+  it('15. persists driver and model on Assignment #1 and ticket.created event', () => {
+    const h = makeHarness({ evalWindowMs: 50 })
+    const tr = makeTrigger({ id: key('feishu', 'drv_1'), text: 'Use codex' })
+    h.engine.receive(tr)
+    h.advance(50)
+    h.engine.evaluateDue()
+
+    const dec = h.engine.decide(tr.id, {
+      kind: 'accept',
+      title: 'Codex task',
+      scope: 'Run tests',
+      driver: 'codex',
+      model: 'gpt-5',
+    })
+    const ticket = h.repo.tickets.get(dec.ticketId!)!
+    expect(ticket.assignments[0].driver).toBe('codex')
+    expect(ticket.assignments[0].model).toBe('gpt-5')
+
+    const createdEvent = h.events.find(event_ => event_.type === 'ticket.created' && event_.ticketId === ticket.id)
+    expect(createdEvent).toMatchObject({ type: 'ticket.created', driver: 'codex', model: 'gpt-5' })
+  })
+
+  it('16. inherits driver and model across retryTicket and assignmentInterrupted', () => {
+    const h = makeHarness({ evalWindowMs: 50 })
+    const tr = makeTrigger({ id: key('feishu', 'inh_1'), text: 'Start task' })
+    h.engine.receive(tr)
+    h.advance(50)
+    h.engine.evaluateDue()
+    const ticketId = h.engine.decide(tr.id, {
+      kind: 'accept',
+      title: 'Inherit task',
+      scope: 'Scope',
+      driver: 'codex',
+      model: 'gpt-5',
+    }).ticketId!
+
+    const asg1 = h.started[0].assignmentId
+    h.engine.assignmentStarted(ticketId, asg1)
+    h.engine.assignmentInterrupted(ticketId, asg1)
+    expect(h.repo.tickets.get(ticketId)!.assignments[1]).toMatchObject({ driver: 'codex', model: 'gpt-5' })
+
+    const asg2 = h.resumed[0].assignmentId
+    h.engine.assignmentStarted(ticketId, asg2)
+    h.engine.report(ticketId, { state: 'failed', summary: 'Crash', at: h.now() })
+    h.engine.retryTicket(ticketId)
+    expect(h.repo.tickets.get(ticketId)!.assignments[2]).toMatchObject({ driver: 'codex', model: 'gpt-5' })
+  })
+
+  it('17. inherits driver and model across resumeFromFollowup, deliverOrResumeFollowup, and deliverOrResumeAttached', () => {
+    const h = makeHarness({ evalWindowMs: 50 })
+    const tr1 = makeTrigger({ id: key('feishu', 'inh_2'), text: 'Initial' })
+    h.engine.receive(tr1)
+    h.advance(50)
+    h.engine.evaluateDue()
+    const ticketId = h.engine.decide(tr1.id, {
+      kind: 'accept',
+      title: 'Followup inherit',
+      scope: 'Scope',
+      driver: 'agy',
+      model: 'gemini-3',
+    }).ticketId!
+    const asg1 = h.started[0].assignmentId
+    h.engine.assignmentStarted(ticketId, asg1)
+    h.engine.report(ticketId, { state: 'blocked', summary: 'Need info', question: 'Which env?', at: h.now() })
+
+    // deliverOrResumeFollowup (non-ended, non-running)
+    h.engine.receive(makeTrigger({ id: key('feishu', 'inh_2_f1'), text: 'Use staging', at: '2026-11-26T10:01:00.000Z' }))
+    expect(h.repo.tickets.get(ticketId)!.assignments[1]).toMatchObject({ driver: 'agy', model: 'gemini-3' })
+
+    // deliverOrResumeAttached (non-running, non-queued)
+    const asg2 = h.resumed[0].assignmentId
+    h.engine.assignmentStarted(ticketId, asg2)
+    h.engine.report(ticketId, { state: 'blocked', summary: 'Still blocked', question: 'Confirm?', at: h.now() })
+    const trOther = makeTrigger({
+      id: key('feishu', 'inh_2_other'),
+      threads: [{ source: 'feishu', id: 'chat:2' }],
+      channel: { source: 'feishu', thread: { source: 'feishu', id: 'chat:2' } },
+      text: 'Attached note',
+      at: '2026-11-26T10:02:00.000Z',
+    })
+    h.engine.receive(trOther)
+    h.advance(50)
+    h.engine.evaluateDue()
+    h.engine.attach(ticketId, trOther.id)
+    expect(h.repo.tickets.get(ticketId)!.assignments[2]).toMatchObject({ driver: 'agy', model: 'gemini-3' })
+
+    // resumeFromFollowup (ended ticket)
+    const asg3 = h.resumed[1].assignmentId
+    h.engine.assignmentStarted(ticketId, asg3)
+    h.engine.report(ticketId, { state: 'ready', summary: 'Done', at: h.now() })
+    h.engine.receive(makeTrigger({ id: key('feishu', 'inh_2_f2'), text: 'One more thing', at: '2026-11-26T10:03:00.000Z' }))
+    expect(h.repo.tickets.get(ticketId)!.assignments[3]).toMatchObject({ driver: 'agy', model: 'gemini-3' })
+  })
 })

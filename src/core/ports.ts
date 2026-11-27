@@ -99,7 +99,7 @@ export type DomainEvent
     | { type: 'trigger.filtered', triggerId: string, reasons: Reason[], at: string }
     | { type: 'eval.started', evalId: string, threadKey: string, triggerIds: string[], at: string }
     | { type: 'eval.decided', evalId: string, decisionId: string, kind: DecisionKind, ticketId?: string, at: string }
-    | { type: 'ticket.created', ticketId: string, slug: string, at: string }
+    | { type: 'ticket.created', ticketId: string, slug: string, driver?: string, model?: string, at: string }
     | { type: 'ticket.updated', ticketId: string, at: string }
     | { type: 'ticket.ended', ticketId: string, reason: NonNullable<Ticket['ended']>['reason'], at: string }
     | { type: 'assignment.started', ticketId: string, assignmentId: string, at: string }

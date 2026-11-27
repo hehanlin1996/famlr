@@ -4,6 +4,7 @@ import type { Replies } from './replies.ts'
 import type { Tickets } from './tickets.ts'
 import { isoTime, key, threadKey } from './ids.ts'
 import {
+  inheritAssignmentConfig,
   latestAssignment,
   runningAssignment,
 } from './model.ts'
@@ -143,6 +144,7 @@ export class Intake {
       const assignment: Assignment = {
         id: key('asg', ticketId, String(currentTicket.assignments.length + 1), now),
         state: 'queued',
+        ...inheritAssignmentConfig(latestAssignment(currentTicket)),
         createdAt: now,
       }
       currentTicket.assignments.push(assignment)
