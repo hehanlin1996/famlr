@@ -16,6 +16,12 @@ import {
 } from '../core/index.ts'
 import { Later } from '../store/index.ts'
 import {
+  asDriverKind,
+  detectInstalledDrivers,
+  resolveAvailableExecutorDrivers,
+  resolveExecutorModel,
+} from './driver.ts'
+import {
   composeExecutorPrompt,
   composeMainPrompt,
   formatCandidateEnvelope,
@@ -47,6 +53,7 @@ export interface SessionManagerOptions {
   mcpCommand?: string
   mcpArgs?: string[]
   famlrBin?: string
+  detectInstalledDrivers?: () => ReadonlySet<DriverKind>
 }
 
 interface PendingDelivery {
@@ -126,11 +133,20 @@ function ticketIdFromAgentName(agentName: string): string | undefined {
   return agentName.startsWith('worker-') ? agentName.slice('worker-'.length) : undefined
 }
 
-function findSavedSessionId(ticket: Ticket): string | undefined {
+function findSavedSessionId(
+  ticket: Ticket,
+  driverName: DriverKind,
+  defaultDriver: DriverKind,
+): string | undefined {
   for (let index = ticket.assignments.length - 1; index >= 0; index -= 1) {
-    const sid = ticket.assignments[index].sessionId
-    if (sid !== undefined && sid !== '')
-      return sid
+    const entry = ticket.assignments[index]
+    const entryDriver = asDriverKind(entry.driver ?? defaultDriver) ?? 'claude'
+    if (entryDriver !== driverName) {
+      continue
+    }
+    if (entry.sessionId !== undefined && entry.sessionId !== '') {
+      return entry.sessionId
+    }
   }
   return undefined
 }
@@ -170,6 +186,10 @@ export class SessionManager implements AssessorPort, ExecutorPort {
 
   private get famlrHome(): string {
     return this.opts.famlrHome ?? path.dirname(this.opts.wikiDir)
+  }
+
+  private getInstalledDrivers(): ReadonlySet<DriverKind> {
+    return (this.opts.detectInstalledDrivers ?? detectInstalledDrivers)()
   }
 
   private async withAgentLock<T>(agentName: string, function_: () => Promise<T>): Promise<T> {
@@ -245,7 +265,9 @@ export class SessionManager implements AssessorPort, ExecutorPort {
         if (t)
           triggers.push(t)
       }
-      const text = formatCandidateEnvelope(candidate, triggers)
+      const policy = this.opts.getPolicy()
+      const availableDrivers = resolveAvailableExecutorDrivers(policy, this.getInstalledDrivers())
+      const text = formatCandidateEnvelope(candidate, triggers, { availableDrivers })
       await this.ensureMainPane()
       await this.deliverOrQueue('famlr-main', {
         role: 'main',
@@ -278,8 +300,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       }
 
       try {
-        const resumeSessionId = findSavedSessionId(ticket)
-        const pane = await this.ensureWorkerPane(ticket, assignment, resumeSessionId)
+        const pane = await this.ensureWorkerPane(ticket, assignment)
 
         this.persistAssignmentPane(ticket.id, assignment.id, pane)
         if (assignment.state === 'queued') {
@@ -346,8 +367,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       try {
         const state = await this.opts.host.getAgentState(agentName)
         if (state === 'missing') {
-          const resumeSessionId = findSavedSessionId(ticket)
-          const pane = await this.ensureWorkerPane(ticket, assignment, resumeSessionId)
+          const pane = await this.ensureWorkerPane(ticket, assignment)
           this.persistAssignmentPane(ticket.id, assignment.id, pane)
           if (assignment.state === 'queued') {
             this.opts.engine.assignmentStarted(ticket.id, assignment.id)
@@ -418,6 +438,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       systemPrompt: composeMainPrompt(this.opts.wikiDir, policy, {
         famlrHome: this.famlrHome,
         sources: this.opts.store.sources.list(),
+        installedDrivers: this.getInstalledDrivers(),
       }),
       sessionId,
       model: policy.defaultMainModel,
@@ -440,12 +461,14 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   private async ensureWorkerPane(
     ticket: Ticket,
     assignment: Assignment,
-    resumeSessionId?: string,
-  ): Promise<PaneInfo> {
+  ): Promise<PaneInfo & { driverName: DriverKind }> {
     const agentName = workerAgentName(ticket.id)
     const policy = this.opts.getPolicy()
-    const driverName = assignment.driver ?? policy.defaultExecutorDriver
+    const defaultDriver = asDriverKind(policy.defaultExecutorDriver) ?? 'claude'
+    const driverName = asDriverKind(assignment.driver ?? defaultDriver) ?? 'claude'
+    const resumeSessionId = findSavedSessionId(ticket, driverName, defaultDriver)
     const driver = this.getDriver(driverName)
+    const model = resolveExecutorModel(policy, driverName, assignment.model)
     const cwd = assignment.cwd ?? path.join(this.famlrHome, 'work', `${ticket.id}-${ticket.slug}`)
     fs.mkdirSync(cwd, { recursive: true })
     const sessionId = resumeSessionId !== undefined && resumeSessionId !== '' ? undefined : randomUUID()
@@ -466,7 +489,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       }),
       resumeSessionId,
       sessionId,
-      model: assignment.model ?? policy.defaultExecutorModel,
+      model,
       cwd,
     })
 
@@ -479,10 +502,10 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     })
     await this.opts.host.reportMetadata(pane.paneId, {
       title: `${ticket.slug} (${ticket.id})`,
-      displayAgent: `Executor ${ticket.slug}`,
-      tokens: { ticket: ticket.id },
+      displayAgent: `Executor ${ticket.slug} (${driverName})`,
+      tokens: { ticket: ticket.id, driver: driverName },
     })
-    return { ...pane, sessionId: pane.sessionId ?? sessionId }
+    return { ...pane, sessionId: pane.sessionId ?? sessionId, driverName }
   }
 
   private resolveTriggerMeta(inputs: Array<{ triggerId?: string }>): Record<string, unknown> | undefined {
@@ -502,7 +525,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   private persistAssignmentPane(
     ticketId: string,
     assignmentId: string,
-    pane: { paneId: string, sessionId?: string },
+    pane: { paneId: string, sessionId?: string, driverName?: DriverKind },
   ): void {
     this.opts.store.atomic(() => {
       const ticket = this.opts.store.tickets.get(ticketId)
@@ -514,6 +537,9 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       assignment.paneId = pane.paneId
       if (pane.sessionId !== undefined && pane.sessionId !== '') {
         assignment.sessionId = pane.sessionId
+      }
+      if (assignment.driver === undefined && pane.driverName !== undefined) {
+        assignment.driver = pane.driverName
       }
       this.opts.store.tickets.save(ticket)
     })
