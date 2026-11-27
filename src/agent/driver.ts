@@ -1,9 +1,91 @@
+import type { PolicyConfig } from '../store/index.ts'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 
 export type DriverKind = 'claude' | 'codex' | 'agy'
+
+export const DRIVER_KINDS: readonly DriverKind[] = ['claude', 'codex', 'agy']
+
+/**
+ * Parses a string into a supported DriverKind, or returns undefined if unknown.
+ */
+export function asDriverKind(value: string): DriverKind | undefined {
+  return (DRIVER_KINDS as readonly string[]).includes(value) ? (value as DriverKind) : undefined
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    if (!fs.statSync(candidate).isFile()) {
+      return false
+    }
+    fs.accessSync(candidate, fs.constants.X_OK)
+    return true
+  }
+  catch {
+    return false
+  }
+}
+
+function isBinaryOnPath(bin: string): boolean {
+  const pathValue = process.env.PATH ?? ''
+  for (const entry of pathValue.split(path.delimiter)) {
+    if (entry === '') {
+      continue
+    }
+    if (isExecutableFile(path.join(entry, bin))) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Detects which agent CLI binaries are installed and executable on PATH.
+ */
+export function detectInstalledDrivers(hasBinary: (bin: string) => boolean = isBinaryOnPath): Set<DriverKind> {
+  const installed = new Set<DriverKind>()
+  for (const kind of DRIVER_KINDS) {
+    if (hasBinary(kind)) {
+      installed.add(kind)
+    }
+  }
+  return installed
+}
+
+/**
+ * Returns executor drivers that are both enabled in policy and installed on the host.
+ */
+export function resolveAvailableExecutorDrivers(
+  policy: PolicyConfig,
+  installed: ReadonlySet<DriverKind>,
+): DriverKind[] {
+  return DRIVER_KINDS.filter(
+    kind => installed.has(kind) && policy.executorDrivers?.[kind]?.enabled !== false,
+  )
+}
+
+/**
+ * Resolves the model for an executor launch without leaking defaultExecutorModel across drivers.
+ */
+export function resolveExecutorModel(
+  policy: PolicyConfig,
+  driver: DriverKind,
+  explicitModel?: string,
+): string | undefined {
+  if (explicitModel !== undefined && explicitModel !== '') {
+    return explicitModel
+  }
+  const driverDefault = policy.executorDrivers?.[driver]?.defaultModel
+  if (driverDefault !== undefined && driverDefault !== '') {
+    return driverDefault
+  }
+  if (driver === policy.defaultExecutorDriver) {
+    return policy.defaultExecutorModel
+  }
+  return undefined
+}
 
 export interface DriverLaunchContext {
   agentName: string

@@ -1,5 +1,6 @@
 import type { Ticket, Trigger } from '../../src/core/model.ts'
 import { describe, expect, it } from 'vitest'
+import { ZodError } from 'zod'
 import { DomainError } from '../../src/core/errors.ts'
 import { isoTime, key, threadKey } from '../../src/core/ids.ts'
 import { MemoryRepositories } from '../../src/core/memory-repo.ts'
@@ -10,6 +11,7 @@ import {
   runningAssignment,
 } from '../../src/core/model.ts'
 import { canRetry, ticketStage } from '../../src/core/stage.ts'
+import { mergePolicyConfig, PolicyConfigSchema } from '../../src/store/index.ts'
 
 describe('core primitives, followupOwners, ticketStage, and MemoryRepositories', () => {
   it('computes deterministic ids and rolls back nested MemoryRepositories.atomic on error', () => {
@@ -117,5 +119,43 @@ describe('core primitives, followupOwners, ticketStage, and MemoryRepositories',
       .toEqual({ stage: 'working', action: 'queued' })
     expect(ticketStage({ ...base, assignments: [{ id: 'as_3', state: 'running', createdAt: '2026-11-26T10:00:00.000Z' }] }))
       .toEqual({ stage: 'working' })
+  })
+
+  it('supports partial executorDrivers via z.partialRecord and merges per-key in mergePolicyConfig', () => {
+    const initial = PolicyConfigSchema.parse({
+      executorDrivers: {
+        codex: { enabled: false, defaultModel: 'o3' },
+      },
+      sourcePolicies: {
+        feishu: { allowedActors: ['u_1'], allowedBots: ['bot_1'] },
+      },
+    })
+    expect(initial.executorDrivers?.codex).toEqual({ enabled: false, defaultModel: 'o3' })
+    expect(initial.executorDrivers?.claude).toBeUndefined()
+
+    const updated = mergePolicyConfig(initial, {
+      executorDrivers: {
+        codex: { description: 'Unit tests' },
+        agy: { defaultModel: 'gemini-2.5-pro' },
+      },
+      sourcePolicies: {
+        feishu: { allowedActors: ['u_1', 'u_2'] },
+      },
+    })
+    expect(updated.executorDrivers?.codex).toEqual({
+      enabled: false,
+      defaultModel: 'o3',
+      description: 'Unit tests',
+    })
+    expect(updated.executorDrivers?.agy).toEqual({
+      enabled: true,
+      defaultModel: 'gemini-2.5-pro',
+    })
+    expect(updated.sourcePolicies.feishu?.allowedBots).toEqual(['bot_1'])
+    expect(updated.sourcePolicies.feishu?.allowedActors).toEqual(['u_1', 'u_2'])
+
+    expect(() => mergePolicyConfig(initial, { executorDrivers: 'invalid' })).toThrow(ZodError)
+    expect(() => mergePolicyConfig(initial, { executorDrivers: { codex: null } })).toThrow(ZodError)
+    expect(() => mergePolicyConfig(initial, { sourcePolicies: ['invalid'] })).toThrow(ZodError)
   })
 })
