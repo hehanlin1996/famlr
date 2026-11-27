@@ -7,6 +7,7 @@ import type { Tickets } from './tickets.ts'
 import { DomainError } from './errors.ts'
 import { isoTime, key } from './ids.ts'
 import {
+  inheritAssignmentConfig,
   latestAssignment,
   runningAssignment,
 } from './model.ts'
@@ -24,6 +25,8 @@ export type DecisionOutcome
     title: string
     scope: string
     slug?: string
+    driver?: string
+    model?: string
     acknowledgement?: string
     matchedRules?: string[]
     reasons?: Reason[]
@@ -220,6 +223,8 @@ export class Evals {
     const assignment: Assignment = {
       id: key('asg', ticket.id, '1', now),
       state: 'queued',
+      ...(outcome.driver !== undefined && { driver: outcome.driver }),
+      ...(outcome.model !== undefined && { model: outcome.model }),
       createdAt: now,
     }
     ticket.assignments.push(assignment)
@@ -261,6 +266,8 @@ export class Evals {
       scope: outcome.scope,
       slug: outcome.slug,
       mandate,
+      driver: outcome.driver,
+      model: outcome.model,
     })
     this.enqueueAcceptAssignment({ ticket, trigger, outcome, now })
 
@@ -431,6 +438,7 @@ export class Evals {
       const assignment: Assignment = {
         id: key('asg', ticketId, String(updated.assignments.length + 1), now),
         state: 'queued',
+        ...inheritAssignmentConfig(latestAssignment(updated)),
         createdAt: now,
       }
       updated.assignments.push(assignment)

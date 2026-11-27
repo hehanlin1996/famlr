@@ -4,6 +4,7 @@ import type { Replies } from './replies.ts'
 import { DomainError } from './errors.ts'
 import { isoTime, key, threadKey } from './ids.ts'
 import {
+  inheritAssignmentConfig,
   isLiveTicket,
   latestAssignment,
   runningAssignment,
@@ -84,6 +85,25 @@ export class Tickets {
     return returnedTriggerIds
   }
 
+  private collectTriggerInputs(ticketId: string, trigger: Trigger, triggerIds: string[]): TicketInput[] {
+    const inputs: TicketInput[] = []
+    for (const tid of triggerIds) {
+      const t = this.deps.repo.triggers.get(tid) ?? (tid === trigger.id ? trigger : undefined)
+      if (!t) {
+        continue
+      }
+      inputs.push({
+        id: key('input', ticketId, t.id),
+        kind: 'trigger',
+        triggerId: t.id,
+        text: t.text,
+        at: t.at,
+        isOwner: t.isOwner,
+      })
+    }
+    return inputs
+  }
+
   require(ticketId: string): Ticket {
     const ticket = this.deps.repo.tickets.get(ticketId)
     if (!ticket) {
@@ -95,27 +115,14 @@ export class Tickets {
   createFromTrigger(
     trigger: Trigger,
     triggerIds: string[],
-    options: { title: string, scope: string, slug?: string, mandate?: Mandate },
+    options: { title: string, scope: string, slug?: string, mandate?: Mandate, driver?: string, model?: string },
   ): Ticket {
     const now = isoTime(this.deps.now())
     const ticketId = key('ticket', trigger.id)
     const slug = options.slug ?? slugify(options.title)
 
     const allTriggerIds = triggerIds.length > 0 ? triggerIds : [trigger.id]
-    const inputs: TicketInput[] = []
-    for (const tid of allTriggerIds) {
-      const t = this.deps.repo.triggers.get(tid) ?? (tid === trigger.id ? trigger : undefined)
-      if (!t)
-        continue
-      inputs.push({
-        id: key('input', ticketId, t.id),
-        kind: 'trigger',
-        triggerId: t.id,
-        text: t.text,
-        at: t.at,
-        isOwner: t.isOwner,
-      })
-    }
+    const inputs = this.collectTriggerInputs(ticketId, trigger, allTriggerIds)
 
     const ticket: Ticket = {
       id: ticketId,
@@ -136,7 +143,14 @@ export class Tickets {
     }
 
     this.deps.repo.tickets.save(ticket)
-    this.deps.events.emit({ type: 'ticket.created', ticketId, slug, at: now })
+    this.deps.events.emit({
+      type: 'ticket.created',
+      ticketId,
+      slug,
+      ...(options.driver !== undefined && { driver: options.driver }),
+      ...(options.model !== undefined && { model: options.model }),
+      at: now,
+    })
 
     for (const reference of trigger.threads) {
       this.bindThread(ticketId, reference, true)
@@ -362,6 +376,7 @@ export class Tickets {
     const assignment: Assignment = {
       id: key('asg', ticketId, String(latest.assignments.length + 1), now),
       state: 'queued',
+      ...inheritAssignmentConfig(latestAssignment(latest)),
       createdAt: now,
     }
     latest.assignments.push(assignment)

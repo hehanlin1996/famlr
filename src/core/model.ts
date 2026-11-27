@@ -235,6 +235,16 @@ export function latestAssignment(ticket: Ticket): Assignment | undefined {
 }
 
 /**
+ * Extracts driver and model configuration to inherit from a previous assignment.
+ */
+export function inheritAssignmentConfig(previous?: Assignment): Pick<Assignment, 'driver' | 'model'> {
+  return {
+    ...(previous?.driver !== undefined && { driver: previous.driver }),
+    ...(previous?.model !== undefined && { model: previous.model }),
+  }
+}
+
+/**
  * Returns the most recent running assignment on the ticket, if any.
  */
 export function runningAssignment(ticket: Ticket): Assignment | undefined {

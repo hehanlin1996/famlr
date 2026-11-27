@@ -6,6 +6,7 @@ import type {
   PaneMetadata,
   TerminalHost,
 } from '../../src/agent/terminal-host.ts'
+import type { SourceRecord } from '../../src/store/index.ts'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -13,11 +14,13 @@ import path from 'node:path'
 import process from 'node:process'
 import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { BusClient } from '../../src/bus/client.ts'
+import { BusClient, BusError } from '../../src/bus/client.ts'
+import { BusServer } from '../../src/bus/server.ts'
+import { Engine } from '../../src/core/index.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
 import { McpServer } from '../../src/mcp/server.ts'
 import { createMcpTools } from '../../src/mcp/tools.ts'
-import { DurableOutbox, EffectsQueue, openSqliteStore, PolicyConfigSchema } from '../../src/store/index.ts'
+import { buildPolicyView, DurableOutbox, EffectsQueue, openSqliteStore, PolicyConfigSchema } from '../../src/store/index.ts'
 
 interface RecordedPrompt {
   agentName: string
@@ -739,4 +742,144 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
       await daemon.stop()
     }
   })
+
+  it('merges partial executorDrivers via famlr_configure without clobbering existing fields', async () => {
+    const host = new FakeTerminalHost()
+    daemon = new FamlrDaemon({ famlrHome: temporaryDirectory, host, evalWindowMs: 5000, passIntervalMs: 5000 })
+    await daemon.start()
+
+    const mcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
+    await mcp.call('initialize', { protocolVersion: '2024-11-05' })
+    mcp.notify('notifications/initialized')
+
+    await mcp.callTool('famlr_configure', {
+      target: 'policy',
+      policy: {
+        ownerOpenId: 'ou_owner',
+        executorDrivers: { codex: { enabled: false, defaultModel: 'o3' } },
+      },
+    })
+    await mcp.callTool('famlr_configure', {
+      target: 'policy',
+      policy: {
+        executorDrivers: { codex: { description: 'Tests only' } },
+      },
+    })
+
+    const saved = daemon.store.policyVersions.current()?.value
+    expect(saved?.executorDrivers?.codex).toEqual({
+      enabled: false,
+      defaultModel: 'o3',
+      description: 'Tests only',
+    })
+    mcp.close()
+  })
+
+  it('rejects unknown, uninstalled, disabled, and disabled-default drivers in BusServer.handleRpcRoute', async () => {
+    const store = openSqliteStore(path.join(temporaryDirectory, 'bus.sqlite'))
+    const outbox = new DurableOutbox(store)
+    const socketPath = path.join(temporaryDirectory, 'bus-driver.sock')
+    const defaultPolicy = PolicyConfigSchema.parse({ ownerOpenId: 'ou_owner' })
+    store.policyVersions.save(defaultPolicy, 'test')
+    store.sources.save({
+      id: 'feishu',
+      title: 'Feishu',
+      kind: 'daemon',
+      command: '',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+    const getPolicyView = () => {
+      const current = store.policyVersions.current()?.value ?? defaultPolicy
+      const sources = new Map<string, SourceRecord>(store.sources.list().map(s => [s.id, s]))
+      return buildPolicyView(current, sources)
+    }
+    const engine = new Engine({
+      repo: store,
+      policy: {
+        sourceMode: s => getPolicyView().sourceMode(s),
+        policyRevision: () => getPolicyView().policyRevision(),
+        isOwner: a => getPolicyView().isOwner(a),
+        canControlTicket: (a, t) => getPolicyView().canControlTicket(a, t),
+        resolveScope: (s, m) => getPolicyView().resolveScope(s, m),
+        gate: (t, c) => getPolicyView().gate(t, c),
+        admitsInferred: r => getPolicyView().admitsInferred(r),
+        revalidate: (m, a) => getPolicyView().revalidate(m, a),
+        isPaused: () => getPolicyView().isPaused(),
+        maxConcurrentExecutors: () => getPolicyView().maxConcurrentExecutors(),
+      },
+      assessor: { enqueue: () => {}, cancel: () => {} },
+      executor: { startTicket: () => {}, deliverInputs: () => {}, stopTicket: () => {}, resumeTicket: () => {} },
+      outbox,
+    })
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      detectInstalledDrivers: () => new Set(['claude', 'codex']),
+      unlinkStaleSocket: true,
+    })
+    await server.listen(socketPath)
+    const client = new BusClient(socketPath)
+
+    try {
+      await client.submitTrigger({
+        id: 'trig-drv-1',
+        source: 'feishu',
+        threads: [{ source: 'feishu', id: 'th-1' }],
+        actor: { source: 'feishu', id: 'ou_owner' },
+        isOwner: true,
+        addressed: 'direct',
+        strength: 'explicit',
+        text: 'Run something',
+      })
+      engine.evaluateDue()
+      await assertInvalidDriverCases(client, store)
+    }
+    finally {
+      await server.close()
+      store.close()
+    }
+  })
 })
+
+async function assertInvalidDriverCases(client: BusClient, store: ReturnType<typeof openSqliteStore>): Promise<void> {
+  const expectInvalidDriver = async (driver: string | undefined, expectedAvailable: string) => {
+    const outcome = { kind: 'accept', title: 'T', scope: 'S', ...(driver !== undefined && { driver }) }
+    try {
+      await client.rpc({ method: 'route', triggerId: 'trig-drv-1', outcome } as never)
+      expect.unreachable('Expected invalidDriver BusError')
+    }
+    catch (error) {
+      expect(error).toBeInstanceOf(BusError)
+      expect((error as BusError).code).toBe('invalidDriver')
+      expect((error as BusError).message).toContain(expectedAvailable)
+    }
+  }
+
+  await expectInvalidDriver('unknown-cli', 'claude, codex')
+  await expectInvalidDriver('agy', 'claude, codex')
+
+  await client.rpc({
+    method: 'configure',
+    target: 'policy',
+    policy: { executorDrivers: { codex: { enabled: false } } },
+  })
+  await expectInvalidDriver('codex', 'claude')
+
+  await client.rpc({
+    method: 'configure',
+    target: 'policy',
+    policy: { executorDrivers: { claude: { enabled: false }, codex: { enabled: true } } },
+  })
+  await expectInvalidDriver(undefined, 'codex')
+
+  const accepted = await client.rpc<{ ticketId: string }>({
+    method: 'route',
+    triggerId: 'trig-drv-1',
+    outcome: { kind: 'accept', title: 'T', scope: 'S', driver: 'codex' },
+  })
+  expect(store.tickets.get(accepted.ticketId)?.assignments[0].driver).toBe('codex')
+}
