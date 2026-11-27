@@ -11,7 +11,16 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { AgyDriver, ClaudeDriver, CodexDriver } from '../../src/agent/driver.ts'
+import {
+  AgyDriver,
+  asDriverKind,
+  ClaudeDriver,
+  CodexDriver,
+  detectInstalledDrivers,
+  DRIVER_KINDS,
+  resolveAvailableExecutorDrivers,
+  resolveExecutorModel,
+} from '../../src/agent/driver.ts'
 import {
   composeExecutorPrompt,
   composeMainPrompt,
@@ -940,5 +949,50 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(executorPrompt).toContain('- topics: git-ops')
     expect(executorPrompt).toContain('## Post-Ticket Wiki Learning')
     expect(executorPrompt).toContain('git -C <wikiDir> add --')
+  })
+
+  it('detects installed drivers, resolves available drivers, and resolves executor models without cross-driver leakage', () => {
+    expect(DRIVER_KINDS).toEqual(['claude', 'codex', 'agy'])
+    expect(asDriverKind('codex')).toBe('codex')
+    expect(asDriverKind('unknown')).toBeUndefined()
+
+    const customDetected = detectInstalledDrivers(bin => bin === 'claude' || bin === 'codex')
+    expect([...customDetected]).toEqual(['claude', 'codex'])
+
+    const binDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-path-'))
+    const previousPath = process.env.PATH
+    try {
+      fs.writeFileSync(path.join(binDirectory, 'claude'), '#!/bin/sh\n', { mode: 0o755 })
+      fs.mkdirSync(path.join(binDirectory, 'codex'))
+      fs.writeFileSync(path.join(binDirectory, 'agy'), '#!/bin/sh\n', { mode: 0o644 })
+      process.env.PATH = binDirectory
+      const pathDetected = detectInstalledDrivers()
+      expect([...pathDetected]).toEqual(['claude'])
+    }
+    finally {
+      process.env.PATH = previousPath
+      fs.rmSync(binDirectory, { recursive: true, force: true })
+    }
+
+    const configuredPolicy = PolicyConfigSchema.parse({
+      defaultExecutorDriver: 'agy',
+      defaultExecutorModel: 'agy-default-model',
+      executorDrivers: {
+        claude: { enabled: true, defaultModel: 'claude-sonnet' },
+        codex: { enabled: false, defaultModel: 'o3' },
+      },
+    })
+    expect(resolveAvailableExecutorDrivers(configuredPolicy, new Set(['claude', 'codex', 'agy']))).toEqual(['claude', 'agy'])
+    expect(resolveAvailableExecutorDrivers(configuredPolicy, new Set(['codex']))).toEqual([])
+
+    expect(resolveExecutorModel(configuredPolicy, 'claude', 'claude-opus')).toBe('claude-opus')
+    expect(resolveExecutorModel(configuredPolicy, 'claude')).toBe('claude-sonnet')
+    expect(resolveExecutorModel(configuredPolicy, 'agy')).toBe('agy-default-model')
+
+    const noCodexModelPolicy = PolicyConfigSchema.parse({
+      defaultExecutorDriver: 'agy',
+      defaultExecutorModel: 'agy-default-model',
+    })
+    expect(resolveExecutorModel(noCodexModelPolicy, 'codex')).toBeUndefined()
   })
 })

@@ -71,6 +71,14 @@ export const SourcePolicySchema = z.object({
 
 export type SourcePolicy = z.infer<typeof SourcePolicySchema>
 
+export const ExecutorDriverPolicySchema = z.object({
+  enabled: z.boolean().default(true),
+  defaultModel: z.string().min(1).optional(),
+  description: z.string().optional(),
+})
+
+export type ExecutorDriverPolicy = z.infer<typeof ExecutorDriverPolicySchema>
+
 export const PolicyConfigSchema = z.object({
   ownerOpenId: z.string().default(''),
   paused: z.boolean().default(false),
@@ -81,12 +89,47 @@ export const PolicyConfigSchema = z.object({
   defaultMainModel: z.string().min(1).optional(),
   defaultExecutorDriver: z.string().min(1).default('claude'),
   defaultExecutorModel: z.string().min(1).optional(),
+  executorDrivers: z.partialRecord(z.enum(['claude', 'codex', 'agy']), ExecutorDriverPolicySchema).optional(),
   acceptMode: z.enum(['off', 'observe', 'auto']).default('observe'),
   sourcePolicies: z.record(z.string(), SourcePolicySchema).default({}),
   rules: z.array(PolicyRuleSchema).default([]),
 })
 
 export type PolicyConfig = z.infer<typeof PolicyConfigSchema>
+
+function mergePerKeyRecord(currentMap: unknown, incomingMap: unknown): unknown {
+  if (incomingMap === undefined) {
+    return currentMap
+  }
+  const incomingRecord = asRecord(incomingMap)
+  if (!incomingRecord) {
+    return incomingMap
+  }
+  const currentRecord = asRecord(currentMap) ?? {}
+  const merged: Record<string, unknown> = { ...currentRecord }
+  for (const [key, entry] of Object.entries(incomingRecord)) {
+    const existingEntry = asRecord(currentRecord[key])
+    const incomingEntry = asRecord(entry)
+    merged[key] = existingEntry && incomingEntry
+      ? { ...existingEntry, ...incomingEntry }
+      : entry
+  }
+  return merged
+}
+
+/**
+ * Merges a partial policy patch into an existing PolicyConfig and validates the result.
+ */
+export function mergePolicyConfig(current: PolicyConfig, patch: Record<string, unknown>): PolicyConfig {
+  const sourcePolicies = mergePerKeyRecord(current.sourcePolicies, patch.sourcePolicies)
+  const executorDrivers = mergePerKeyRecord(current.executorDrivers, patch.executorDrivers)
+  return PolicyConfigSchema.parse({
+    ...current,
+    ...patch,
+    sourcePolicies,
+    ...(executorDrivers !== undefined && { executorDrivers }),
+  })
+}
 
 export const SourceHealthSchema = z.object({
   ok: z.boolean(),
