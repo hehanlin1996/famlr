@@ -814,4 +814,78 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(host.submittedPrompts).toHaveLength(promptCountBefore)
     expect(manager.isBusy()).toBe(false)
   })
+
+  it('passes trigger context metadata to worker envelope and respects feishu.enabled in executor prompt', async () => {
+    const { engine } = createHarness()
+    const tr1: Trigger = {
+      ...makeTrigger('trg_ctx_1', 'Check quoted message', { threadId: 'oc_grp:om_root' }),
+      meta: {
+        chatId: 'oc_grp',
+        messageId: 'om_msg_1',
+        parentId: 'om_parent_0',
+        feishuThreadId: 'omt_thread_1',
+      },
+    }
+    engine.receive(tr1)
+    nowMs += 100
+    engine.evaluateDue()
+    await effects.drain()
+
+    const accepted = engine.decide(tr1.id, {
+      kind: 'accept',
+      title: 'Context check',
+      slug: 'context-check',
+      scope: 'Inspect context',
+    })
+    const ticketId = accepted.ticketId!
+    await effects.drain()
+
+    const startPrompt = host.submittedPrompts.find(p => p.agentName === `worker-${ticketId}`)
+    expect(startPrompt?.text).toContain('[Context Metadata]')
+    expect(startPrompt?.text).toContain('chatId: oc_grp')
+    expect(startPrompt?.text).toContain('messageId: om_msg_1')
+    expect(startPrompt?.text).toContain('parentId: om_parent_0')
+    expect(startPrompt?.text).toContain('feishuThreadId: omt_thread_1')
+
+    const executorLaunch = host.specs.get(`worker-${ticketId}`)
+    expect(executorLaunch).toBeDefined()
+    const promptFlagIndex = executorLaunch!.args.indexOf('--append-system-prompt-file')
+    expect(promptFlagIndex).toBeGreaterThanOrEqual(0)
+    const executorRulesPath = executorLaunch!.args[promptFlagIndex + 1]
+    expect(fs.readFileSync(executorRulesPath, 'utf8')).toContain('feishuScope:')
+    expect(fs.readFileSync(executorRulesPath, 'utf8')).toContain('lark-cli im +messages-mget')
+
+    // Deliver follow-up input with new trigger metadata
+    const tr2: Trigger = {
+      ...makeTrigger('trg_ctx_2', 'Another reply', { threadId: 'oc_grp:om_root' }),
+      meta: {
+        chatId: 'oc_grp',
+        messageId: 'om_msg_2',
+        parentId: 'om_msg_1',
+        feishuThreadId: 'omt_thread_1',
+      },
+    }
+    host.panes.get(`worker-${ticketId}`)!.state = 'idle'
+    engine.receive(tr2)
+    await effects.drain()
+
+    const followupPrompt = host.submittedPrompts.findLast(p => p.agentName === `worker-${ticketId}`)
+    expect(followupPrompt?.text).toContain('messageId: om_msg_2')
+    expect(followupPrompt?.text).toContain('parentId: om_msg_1')
+
+    // When feishu source is disabled, renderFeishuScopeSummary omits feishuScope
+    store.sources.save({
+      id: 'feishu',
+      title: 'Feishu',
+      kind: 'daemon',
+      command: '',
+      mode: 'auto',
+      enabled: false,
+      config: {},
+    })
+    const disabledPrompt = composeExecutorPrompt(wikiDirectory, store.tickets.get(ticketId)!, policy, {
+      sources: store.sources.list(),
+    })
+    expect(disabledPrompt).not.toContain('feishuScope:')
+  })
 })

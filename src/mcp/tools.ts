@@ -6,7 +6,7 @@ import {
   DecisionOutcomeSchema,
   ThreadRefSchema as ThreadReferenceSchema,
 } from '../bus/protocol.ts'
-import { PolicyConfigSchema, SourceRecordSchema } from '../store/index.ts'
+import { SourceRecordSchema } from '../store/index.ts'
 
 export type McpRole = 'main' | 'executor' | 'cli'
 
@@ -84,7 +84,7 @@ const QueryArgumentsSchema = z.object({
 
 const ConfigureArgumentsSchema = z.object({
   target: z.enum(['policy', 'source', 'deleteSource']),
-  policy: PolicyConfigSchema.partial().optional(),
+  policy: z.record(z.string(), z.unknown()).optional(),
   source: SourceRecordSchema.optional(),
   id: z.string().optional(),
   actor: z.string().optional(),
