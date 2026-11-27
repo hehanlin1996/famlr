@@ -122,6 +122,68 @@ export class BusServer {
     return buildPolicyView(policy, sources, revision)
   }
 
+  private resolveEffectiveTriggerMode(trigger: Trigger, policyView: PolicyView): string {
+    if (trigger.mode !== undefined) {
+      return trigger.mode
+    }
+    const gate = policyView.gate(trigger)
+    return gate.allow ? gate.mode : policyView.sourceMode(trigger.source)
+  }
+
+  private hasOwnDispositionFanout(disposition: ReturnType<BusServerOptions['store']['triggers']['getDisposition']>): boolean {
+    const fanout = disposition?.fanout ?? []
+    const contextSet = new Set(disposition?.context)
+    return fanout.some(id => !contextSet.has(id))
+  }
+
+  private computeShouldReact(
+    trigger: Trigger,
+    status: 'stored' | 'duplicate' | 'filtered',
+    policyView: PolicyView,
+  ): boolean {
+    if (status !== 'stored' || trigger.human === false || trigger.meta.cardAction !== undefined) {
+      return false
+    }
+    const disposition = this.options.store.triggers.getDisposition(trigger.id)
+    if (this.hasOwnDispositionFanout(disposition)) {
+      return true
+    }
+    if (disposition?.evalId === undefined || disposition.evalId === '') {
+      return false
+    }
+    return this.resolveEffectiveTriggerMode(trigger, policyView) !== 'observe'
+  }
+
+  private buildTriggerFromInput(
+    item: ReturnType<typeof PostTriggersRequestSchema.parse> extends infer R
+      ? R extends { triggers: Array<infer T> } ? T : never
+      : never,
+    policyView: PolicyView,
+    now: string,
+  ): Trigger {
+    const isDerivedOwner = policyView.isOwner(item.actor)
+    const fallbackId = item.externalId !== undefined && item.externalId !== ''
+      ? key(item.source, item.externalId)
+      : `trig-${randomUUID()}`
+    return {
+      id: item.id ?? fallbackId,
+      source: item.source,
+      externalId: item.externalId,
+      threads: item.threads,
+      actor: item.actor,
+      isOwner: item.source === 'local' ? (item.isOwner ?? isDerivedOwner) : isDerivedOwner,
+      strength: item.strength,
+      ...(item.addressed !== undefined && { addressed: item.addressed }),
+      ...(item.human !== undefined && { human: item.human }),
+      ...(item.scope !== undefined && { scope: item.scope }),
+      at: item.at ?? now,
+      text: item.text,
+      channel: item.channel,
+      mode: item.mode,
+      meta: item.meta,
+    }
+  }
+
   private async handlePostTriggers(request: IncomingMessage, response: ServerResponse): Promise<void> {
     const raw = await readJsonBody(request)
     const parsed = PostTriggersRequestSchema.parse(raw)
@@ -130,29 +192,10 @@ export class BusServer {
     const now = new Date().toISOString()
 
     const results = list.map((item) => {
-      const isDerivedOwner = policyView.isOwner(item.actor)
-      const fallbackId = item.externalId !== undefined && item.externalId !== ''
-        ? key(item.source, item.externalId)
-        : `trig-${randomUUID()}`
-      const trigger: Trigger = {
-        id: item.id ?? fallbackId,
-        source: item.source,
-        externalId: item.externalId,
-        threads: item.threads,
-        actor: item.actor,
-        isOwner: item.source === 'local' ? (item.isOwner ?? isDerivedOwner) : isDerivedOwner,
-        strength: item.strength,
-        ...(item.addressed !== undefined && { addressed: item.addressed }),
-        ...(item.human !== undefined && { human: item.human }),
-        ...(item.scope !== undefined && { scope: item.scope }),
-        at: item.at ?? now,
-        text: item.text,
-        channel: item.channel,
-        mode: item.mode,
-        meta: item.meta,
-      }
+      const trigger = this.buildTriggerFromInput(item, policyView, now)
       const status = this.options.engine.receive(trigger)
-      return { id: trigger.id, status }
+      const shouldReact = this.computeShouldReact(trigger, status, policyView)
+      return { id: trigger.id, status, ...(shouldReact && { shouldReact: true }) }
     })
 
     sendJson(response, 200, { results })

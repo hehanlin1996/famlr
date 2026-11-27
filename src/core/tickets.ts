@@ -234,11 +234,18 @@ export class Tickets {
       return
     const ticket = this.require(ticketId)
     const cKey = threadKey(trigger.channel.thread)
-    const isExists = ticket.channels.some(
+    const existing = ticket.channels.find(
       c => c.source === trigger.channel!.source && threadKey(c.thread) === cKey,
     )
-    if (!isExists) {
+    if (!existing) {
       ticket.channels.push(trigger.channel)
+      ticket.updatedAt = isoTime(this.deps.now())
+      this.deps.repo.tickets.save(ticket)
+      return
+    }
+    if (trigger.human !== false && trigger.channel.replyTo !== undefined && trigger.channel.replyTo !== '') {
+      existing.replyTo = trigger.channel.replyTo
+      existing.meta = { ...existing.meta, reactToMessageId: trigger.channel.replyTo }
       ticket.updatedAt = isoTime(this.deps.now())
       this.deps.repo.tickets.save(ticket)
     }
