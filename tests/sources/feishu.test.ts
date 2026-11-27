@@ -912,4 +912,325 @@ describe('feishu source', () => {
     })
     expect(withoutParent?.meta).not.toHaveProperty('parentId')
   })
+
+  it('adds OnIt on eligible inbound/polled messages, skips backfill, awaits OnIt before DONE, and resolves follow-up om_2', async () => {
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
+    store.sources.save({
+      id: 'feishu',
+      title: 'Feishu',
+      kind: 'daemon',
+      command: 'famlr internal source-feishu',
+      mode: 'auto',
+      config: { ownerOpenId: 'ou_owner', botOpenId: 'ou_bot', allowedChats: ['oc_chat_1'] },
+      enabled: true,
+    })
+
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    const client = new BusClient(socketPath)
+    const reactionEvents: Array<{ messageId: string, emoji: string }> = []
+    const { promise: slowOnItGate, resolve: releaseSlowOnIt } = Promise.withResolvers<void>()
+
+    const recordReaction = async (arguments_: string[]): Promise<void> => {
+      const parameters = JSON.parse(arguments_[arguments_.indexOf('--params') + 1] ?? '{}') as { message_id: string }
+      const data = JSON.parse(arguments_[arguments_.indexOf('--data') + 1] ?? '{}') as {
+        reaction_type: { emoji_type: string }
+      }
+      if (parameters.message_id === 'om_live_fast' && data.reaction_type.emoji_type === 'OnIt') {
+        await slowOnItGate
+      }
+      reactionEvents.push({ messageId: parameters.message_id, emoji: data.reaction_type.emoji_type })
+    }
+
+    const runner = new MockLarkRunner()
+    runner.execHandler = async (arguments_) => {
+      if (arguments_[0] === 'im' && arguments_[1] === '+chat-messages-list') {
+        const isBackfill = arguments_.includes('--start')
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            messages: isBackfill
+              ? [
+                  {
+                    message_id: 'om_backfill_only',
+                    chat_id: 'oc_chat_1',
+                    chat_type: 'p2p',
+                    sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+                    message_type: 'text',
+                    content: '{"text":"backfill msg"}',
+                    create_time: String(Date.now() - 120_000),
+                  },
+                ]
+              : [
+                  {
+                    message_id: 'om_polled_2',
+                    root_id: 'om_root_poll',
+                    chat_id: 'oc_chat_1',
+                    chat_type: 'group',
+                    sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+                    message_type: 'text',
+                    content: '{"text":"polled followup"}',
+                    create_time: String(Date.now()),
+                  },
+                ],
+          }),
+          stderr: '',
+        }
+      }
+      if (arguments_[0] === 'im' && arguments_[1] === 'reactions' && arguments_[2] === 'create') {
+        await recordReaction(arguments_)
+        return { exitCode: 0, stdout: '{}', stderr: '' }
+      }
+      if (arguments_.includes('+messages-reply')) {
+        return { exitCode: 0, stdout: JSON.stringify({ message_id: 'om_reply_sent' }), stderr: '' }
+      }
+      return { exitCode: 0, stdout: '{}', stderr: '' }
+    }
+
+    const daemon = new FeishuSourceDaemon({
+      client,
+      config: FeishuSourceConfigSchema.parse({
+        ownerOpenId: 'ou_owner',
+        botOpenId: 'ou_bot',
+        allowedChats: ['oc_chat_1'],
+        topicPollIntervalMs: 0,
+      }),
+      runner,
+      outboxPollMs: 25,
+    })
+    await daemon.start()
+    cleanups.push(async () => daemon.stop())
+
+    // Backfill ran on startup for om_backfill_only -> MUST NOT add OnIt
+    expect(reactionEvents.some(event_ => event_.messageId === 'om_backfill_only')).toBe(false)
+
+    // 1. Live stream message om_live_fast + fast direct_reply race: DONE must wait for OnIt
+    const messageConsume = runner.spawnCalls.find(c => c.eventKey === 'im.message.receive_v1')!
+    messageConsume.handle.emitEvent({
+      event: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_live_fast',
+          chat_id: 'oc_chat_1',
+          chat_type: 'p2p',
+          message_type: 'text',
+          content: '{"text":"fast question"}',
+          create_time: String(Date.now()),
+        },
+      },
+    })
+
+    await new Promise(r => setTimeout(r, 40))
+    outbox.enqueue({
+      idempotencyKey: 'idem-fast-direct-reply',
+      channel: {
+        source: 'feishu',
+        thread: { source: 'feishu', id: 'oc_chat_1:om_live_fast' },
+        replyTo: 'om_live_fast',
+      },
+      kind: 'direct_reply',
+      text: 'Quick answer',
+      at: new Date().toISOString(),
+    })
+
+    // Give outbox poller time to deliver reply while OnIt is still in-flight
+    await new Promise(r => setTimeout(r, 80))
+    expect(outbox.status('idem-fast-direct-reply')?.status).toBe('sent')
+    expect(reactionEvents.filter(event_ => event_.messageId === 'om_live_fast')).toEqual([])
+
+    // Now release OnIt -> OnIt completes first, then DONE runs
+    releaseSlowOnIt()
+    await new Promise(r => setTimeout(r, 60))
+    expect(reactionEvents.filter(event_ => event_.messageId === 'om_live_fast')).toEqual([
+      { messageId: 'om_live_fast', emoji: 'OnIt' },
+      { messageId: 'om_live_fast', emoji: 'DONE' },
+    ])
+
+    // 2. Topic poll + follow-up om_2 target resolution on ticket result
+    const pollThread = { source: 'feishu', id: 'oc_chat_1:om_root_poll' }
+    const pollThreadKey = key('thread', 'feishu', 'oc_chat_1:om_root_poll')
+    store.tickets.save({
+      id: 'tkt_react_followup',
+      slug: 'react-followup',
+      title: 'Follow-up ticket',
+      scope: 'test',
+      origin: { triggerId: 'tr_0', triggerIds: ['tr_0'] },
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      channels: [{ source: 'feishu', thread: pollThread, replyTo: 'om_root_poll' }],
+      inputs: [],
+      undelivered: [],
+      assignments: [{ id: 'asg_react_1', state: 'running', createdAt: new Date().toISOString() }],
+    })
+    store.threads.save({
+      key: pollThreadKey,
+      ref: pollThread,
+      createdAt: new Date().toISOString(),
+      subscriptions: ['tkt_react_followup'],
+      context: [],
+      pending: [],
+      meta: {},
+    })
+
+    await daemon.pollSubscribedTopicsOnce()
+    await new Promise(r => setTimeout(r, 50))
+    expect(reactionEvents).toContainEqual({ messageId: 'om_polled_2', emoji: 'OnIt' })
+
+    // Outbox result with stale replyTo (om_root_poll) resolves to updated ticket reactToMessageId (om_polled_2)
+    outbox.enqueue({
+      idempotencyKey: 'idem-result-followup',
+      ticketId: 'tkt_react_followup',
+      channel: {
+        source: 'feishu',
+        thread: pollThread,
+        replyTo: 'om_root_poll',
+      },
+      kind: 'result',
+      text: 'Final result',
+      at: new Date().toISOString(),
+    })
+
+    await new Promise(r => setTimeout(r, 80))
+    expect(outbox.status('idem-result-followup')?.status).toBe('sent')
+    expect(reactionEvents).toContainEqual({ messageId: 'om_polled_2', emoji: 'DONE' })
+    expect(reactionEvents.some(event_ => event_.messageId === 'om_root_poll' && event_.emoji === 'DONE')).toBe(false)
+  })
+
+  it('disables reactions on missing_scope with a single reaction notice without failing delivery', async () => {
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
+    store.sources.save({
+      id: 'feishu',
+      title: 'Feishu',
+      kind: 'daemon',
+      command: 'famlr internal source-feishu',
+      mode: 'auto',
+      config: { ownerOpenId: 'ou_owner', botOpenId: 'ou_bot', allowedChats: ['oc_chat_1'] },
+      enabled: true,
+    })
+
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    const client = new BusClient(socketPath)
+    let reactionAttempts = 0
+    const runner = new MockLarkRunner()
+    runner.execHandler = async (arguments_) => {
+      if (arguments_[0] === 'im' && arguments_[1] === 'reactions' && arguments_[2] === 'create') {
+        reactionAttempts += 1
+        return {
+          exitCode: 3,
+          stdout: '',
+          stderr: JSON.stringify({
+            ok: false,
+            error: {
+              type: 'auth',
+              subtype: 'missing_scope',
+              message: 'missing scope im:message.reaction:write',
+              missing_scopes: ['im:message.reaction:write'],
+            },
+          }),
+        }
+      }
+      if (arguments_.includes('+messages-reply')) {
+        return { exitCode: 0, stdout: JSON.stringify({ message_id: 'om_reply_ok' }), stderr: '' }
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ messages: [] }), stderr: '' }
+    }
+
+    const daemon = new FeishuSourceDaemon({
+      client,
+      config: FeishuSourceConfigSchema.parse({
+        ownerOpenId: 'ou_owner',
+        botOpenId: 'ou_bot',
+        allowedChats: [],
+        topicPollIntervalMs: 0,
+      }),
+      runner,
+      outboxPollMs: 25,
+    })
+    await daemon.start()
+    cleanups.push(async () => daemon.stop())
+
+    const messageConsume = runner.spawnCalls.find(c => c.eventKey === 'im.message.receive_v1')!
+    messageConsume.handle.emitEvent({
+      event: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_scope_1',
+          chat_id: 'oc_chat_1',
+          chat_type: 'p2p',
+          message_type: 'text',
+          content: '{"text":"first msg"}',
+          create_time: String(Date.now()),
+        },
+      },
+    })
+    await new Promise(r => setTimeout(r, 60))
+
+    // Second message + outbox delivery after reactionsDisabled=true -> no further reaction attempts, delivery succeeds
+    messageConsume.handle.emitEvent({
+      event: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_scope_2',
+          chat_id: 'oc_chat_1',
+          chat_type: 'p2p',
+          message_type: 'text',
+          content: '{"text":"second msg"}',
+          create_time: String(Date.now()),
+        },
+      },
+    })
+    outbox.enqueue({
+      idempotencyKey: 'idem-scope-delivery',
+      channel: {
+        source: 'feishu',
+        thread: { source: 'feishu', id: 'oc_chat_1:om_scope_1' },
+        replyTo: 'om_scope_1',
+      },
+      kind: 'direct_reply',
+      text: 'Delivered despite missing reaction scope',
+      at: new Date().toISOString(),
+    })
+
+    await new Promise(r => setTimeout(r, 80))
+    expect(reactionAttempts).toBe(1)
+    expect(outbox.status('idem-scope-delivery')?.status).toBe('sent')
+
+    const cursor = (await client.getCursor('feishu')) as {
+      notices?: Array<{ phase?: string, subtype?: string, missingScopes?: string[] }>
+    } | null
+    const reactionNotices = cursor?.notices?.filter(n => n.phase === 'reaction') ?? []
+    expect(reactionNotices).toHaveLength(1)
+    expect(reactionNotices[0]).toMatchObject({
+      phase: 'reaction',
+      subtype: 'missing_scope',
+      missingScopes: ['im:message.reaction:write'],
+    })
+  })
 })

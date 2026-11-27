@@ -64,7 +64,7 @@ export type NormalizedFeishuCardAction
 
 interface FeishuNotice {
   at: string
-  phase: 'backfill' | 'stream'
+  phase: 'backfill' | 'stream' | 'reaction'
   subtype: string
   message: string
   missingScopes?: string[]
@@ -794,11 +794,14 @@ export class FeishuSourceDaemon {
   private readonly onFatalError?: (error: Error) => void
 
   private readonly consumers: ActiveConsumer[] = []
+  private readonly pendingReactions = new Map<string, Promise<void>>()
   private outboxTimer?: NodeJS.Timeout
   private topicPollTimer?: NodeJS.Timeout
   private outboxInFlight = false
   private topicPollInFlight = false
   private stopped = false
+  private reactionsDisabled = false
+  private cursorChain: Promise<void> = Promise.resolve()
   private runtimeBotOpenId?: string
   private runtimeBotAppId?: string
 
@@ -831,7 +834,26 @@ export class FeishuSourceDaemon {
     return { botOpenId, ...(botAppId !== undefined && { botAppId }) }
   }
 
-  private async fetchAndCacheBotIdentity(existing: FeishuCursor): Promise<void> {
+  private async updateCursorSerialized(
+    updater: (existing: FeishuCursor) => FeishuCursor | undefined | Promise<FeishuCursor | undefined>,
+  ): Promise<void> {
+    const previous = this.cursorChain
+    const { promise: nextChain, resolve: release } = Promise.withResolvers<void>()
+    this.cursorChain = nextChain
+    await previous
+    try {
+      const existing = ((await this.client.getCursor('feishu')) as FeishuCursor | null) ?? {}
+      const next = await updater(existing)
+      if (next !== undefined) {
+        await this.client.setCursor('feishu', next)
+      }
+    }
+    finally {
+      release()
+    }
+  }
+
+  private async fetchAndCacheBotIdentity(): Promise<void> {
     const result = await this.runner.exec(['api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot'])
     if (result.exitCode !== 0) {
       return
@@ -842,10 +864,10 @@ export class FeishuSourceDaemon {
     }
     this.runtimeBotOpenId = identity.botOpenId
     this.runtimeBotAppId = identity.botAppId
-    await this.client.setCursor('feishu', {
+    await this.updateCursorSerialized(existing => ({
       ...existing,
       ...identity,
-    })
+    }))
   }
 
   private async detectBotIdentity(): Promise<void> {
@@ -859,7 +881,7 @@ export class FeishuSourceDaemon {
         this.runtimeBotAppId = existing.botAppId
         return
       }
-      await this.fetchAndCacheBotIdentity(existing)
+      await this.fetchAndCacheBotIdentity()
     }
     catch {
       // non-fatal bot identity probe failure
@@ -972,13 +994,11 @@ export class FeishuSourceDaemon {
 
   private async updateBackfillCursor(endIso: string, notices: FeishuNotice[]): Promise<void> {
     try {
-      const existing = ((await this.client.getCursor('feishu')) as FeishuCursor | null) ?? {}
-      const nextCursor: FeishuCursor = {
+      await this.updateCursorSerialized(existing => ({
         ...existing,
         lastBackfillAt: endIso,
         ...(notices.length > 0 && { notices: [...(existing.notices ?? []).slice(-9), ...notices] }),
-      }
-      await this.client.setCursor('feishu', nextCursor)
+      }))
     }
     catch {
       // non-fatal cursor update failure
@@ -1125,7 +1145,10 @@ export class FeishuSourceDaemon {
     if (!trigger) {
       return
     }
-    await this.client.submitTrigger(trigger)
+    const result = await this.client.submitTrigger(trigger)
+    if (trigger.human !== false && trigger.meta.cardAction === undefined) {
+      void this.maybeReactInbound(asString(trigger.meta.messageId), result.shouldReact)
+    }
   }
 
   private async handleCardActionEvent(payload: unknown): Promise<void> {
@@ -1226,6 +1249,17 @@ export class FeishuSourceDaemon {
     return { triggers, hasNewMessages }
   }
 
+  private reactToEligibleTriggers(
+    triggers: Trigger[],
+    results: Array<{ shouldReact?: boolean }>,
+  ): void {
+    for (const [index, trigger] of triggers.entries()) {
+      if (trigger.human !== false && trigger.meta.cardAction === undefined) {
+        void this.maybeReactInbound(asString(trigger.meta.messageId), results[index]?.shouldReact)
+      }
+    }
+  }
+
   private async pollSingleTopic(
     thread: Thread,
     parsedReference: { chatId: string, rootId: string },
@@ -1258,7 +1292,8 @@ export class FeishuSourceDaemon {
     })
 
     if (triggers.length > 0) {
-      await this.client.submitTriggers(triggers)
+      const response = await this.client.submitTriggers(triggers)
+      this.reactToEligibleTriggers(triggers, response.results)
     }
     const isChanged = seenMap[thread.key] === undefined || hasNewMessages
     if (isChanged) {
@@ -1305,6 +1340,160 @@ export class FeishuSourceDaemon {
     }, this.outboxPollMs)
   }
 
+  private isReactionPermissionError(result: LarkCommandResult, errorInfo: ParsedLarkError): boolean {
+    const combined = `${result.stderr}\n${result.stdout}\n${errorInfo.message}`
+    return errorInfo.subtype === 'missing_scope'
+      || /missing_scope|permission denied|99991672|99991663/i.test(combined)
+  }
+
+  private async appendReactionNotice(errorInfo: ParsedLarkError): Promise<void> {
+    const isMissingScope = errorInfo.subtype === 'missing_scope' || /missing_scope/i.test(errorInfo.message)
+    const notice: FeishuNotice = {
+      at: new Date().toISOString(),
+      phase: 'reaction',
+      subtype: isMissingScope ? 'missing_scope' : 'permission_denied',
+      message: errorInfo.message,
+      ...(errorInfo.missingScopes && { missingScopes: errorInfo.missingScopes }),
+    }
+    try {
+      await this.updateCursorSerialized(existing => ({
+        ...existing,
+        notices: [...(existing.notices ?? []).slice(-9), notice],
+      }))
+    }
+    catch {
+      // non-fatal notice write failure
+    }
+  }
+
+  private async addReactionSafe(messageId: string, emojiType: 'OnIt' | 'DONE'): Promise<void> {
+    if (messageId === '' || this.reactionsDisabled) {
+      return
+    }
+    try {
+      const result = await this.runner.exec([
+        'im',
+        'reactions',
+        'create',
+        '--as',
+        'bot',
+        '--params',
+        JSON.stringify({ message_id: messageId }),
+        '--data',
+        JSON.stringify({ reaction_type: { emoji_type: emojiType } }),
+        '--format',
+        'json',
+      ])
+      if (result.exitCode === 0) {
+        return
+      }
+      const errorInfo = parseLarkErrorEnvelope(result)
+      if (!this.reactionsDisabled && this.isReactionPermissionError(result, errorInfo)) {
+        this.reactionsDisabled = true
+        await this.appendReactionNotice(errorInfo)
+      }
+    }
+    catch {
+      // never fail message delivery on reaction errors
+    }
+  }
+
+  private async maybeReactInbound(messageId: string | undefined, shouldReact?: boolean): Promise<void> {
+    if (shouldReact !== true || messageId === undefined || messageId === '' || this.reactionsDisabled) {
+      return
+    }
+    const reactionPromise = this.addReactionSafe(messageId, 'OnIt')
+    this.pendingReactions.set(messageId, reactionPromise)
+    try {
+      await reactionPromise
+    }
+    finally {
+      if (this.pendingReactions.get(messageId) === reactionPromise) {
+        this.pendingReactions.delete(messageId)
+      }
+    }
+  }
+
+  private async lookupTicketReactTarget(ticketId: string): Promise<string | undefined> {
+    try {
+      const ticket = await this.client.rpc<Ticket>({
+        method: 'query',
+        target: 'ticket',
+        id: ticketId,
+      })
+      const matching = ticket.channels?.find(c => c.source === 'feishu')
+      const ticketTarget = asString(matching?.meta?.reactToMessageId) ?? matching?.replyTo
+      return ticketTarget !== undefined && ticketTarget !== '' ? ticketTarget : undefined
+    }
+    catch {
+      return undefined
+    }
+  }
+
+  private async resolveReactTargetMessageId(row: OutboxRow): Promise<string | undefined> {
+    const fromMeta = asString(row.message.channel.meta?.reactToMessageId)
+    if (fromMeta !== undefined && fromMeta !== '') {
+      return fromMeta
+    }
+    if (row.ticketId !== undefined && row.ticketId !== '') {
+      const fromTicket = await this.lookupTicketReactTarget(row.ticketId)
+      if (fromTicket !== undefined) {
+        return fromTicket
+      }
+    }
+    return extractReplyTarget(row)
+  }
+
+  private async maybeReactCompletion(row: OutboxRow): Promise<void> {
+    if (this.reactionsDisabled || (row.kind !== 'direct_reply' && row.kind !== 'result')) {
+      return
+    }
+    const messageId = await this.resolveReactTargetMessageId(row)
+    if (messageId === undefined || messageId === '') {
+      return
+    }
+    const pending = this.pendingReactions.get(messageId)
+    if (pending) {
+      await pending
+    }
+    await this.addReactionSafe(messageId, 'DONE')
+  }
+
+  private buildReplyCommandArguments(row: OutboxRow, messageId: string): string[] {
+    const idempotencyKey = row.id.length > 50 ? key('feishu-idem', row.id) : row.id
+    const cardJson = asString(row.message.channel.meta?.cardJson)
+    if (cardJson === undefined) {
+      return [
+        'im',
+        '+messages-reply',
+        '--as',
+        'bot',
+        '--message-id',
+        messageId,
+        '--markdown',
+        row.message.text,
+        '--reply-in-thread',
+        '--idempotency-key',
+        idempotencyKey,
+      ]
+    }
+    return [
+      'im',
+      '+messages-reply',
+      '--as',
+      'bot',
+      '--message-id',
+      messageId,
+      '--msg-type',
+      'interactive',
+      '--content',
+      cardJson,
+      '--reply-in-thread',
+      '--idempotency-key',
+      idempotencyKey,
+    ]
+  }
+
   private async deliverOutboxRow(row: OutboxRow): Promise<void> {
     const messageId = extractReplyTarget(row)
     if (messageId === undefined) {
@@ -1315,42 +1504,13 @@ export class FeishuSourceDaemon {
       return
     }
 
-    const idempotencyKey = row.id.length > 50 ? key('feishu-idem', row.id) : row.id
-    const cardJson = asString(row.message.channel.meta?.cardJson)
-    const arguments_ = cardJson === undefined
-      ? [
-          'im',
-          '+messages-reply',
-          '--as',
-          'bot',
-          '--message-id',
-          messageId,
-          '--markdown',
-          row.message.text,
-          '--reply-in-thread',
-          '--idempotency-key',
-          idempotencyKey,
-        ]
-      : [
-          'im',
-          '+messages-reply',
-          '--as',
-          'bot',
-          '--message-id',
-          messageId,
-          '--msg-type',
-          'interactive',
-          '--content',
-          cardJson,
-          '--reply-in-thread',
-          '--idempotency-key',
-          idempotencyKey,
-        ]
+    const arguments_ = this.buildReplyCommandArguments(row, messageId)
 
     try {
       const result = await this.runner.exec(arguments_)
       if (result.exitCode === 0) {
         await this.client.settleOutbox(row.id, { status: 'sent' })
+        await this.maybeReactCompletion(row)
         return
       }
 
@@ -1480,7 +1640,7 @@ export class FeishuSourceDaemon {
       const seenMap = { ...cursor.seenTopicMessages }
       const isCursorChanged = await this.pollTopicTargets(threadsResult.items, eligibleIds, seenMap)
       if (isCursorChanged) {
-        await this.client.setCursor('feishu', { ...cursor, seenTopicMessages: seenMap })
+        await this.updateCursorSerialized(existing => ({ ...existing, seenTopicMessages: seenMap }))
       }
     }
     catch (error) {

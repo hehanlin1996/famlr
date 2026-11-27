@@ -56,6 +56,7 @@ export const PostTriggersRequestSchema = z.union([
 export const TriggerResultSchema = z.object({
   id: z.string(),
   status: z.enum(['stored', 'duplicate', 'filtered']),
+  shouldReact: z.boolean().optional(),
 })
 
 export const PostTriggersResponseSchema = z.object({

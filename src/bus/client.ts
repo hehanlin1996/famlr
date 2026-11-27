@@ -104,7 +104,7 @@ export class BusClient {
 
   async submitTrigger(
     trigger: TriggerInput,
-  ): Promise<{ id: string, status: 'stored' | 'duplicate' | 'filtered' }> {
+  ): Promise<{ id: string, status: 'stored' | 'duplicate' | 'filtered', shouldReact?: boolean }> {
     const response = await this.submitTriggers([trigger])
     return response.results[0]
   }

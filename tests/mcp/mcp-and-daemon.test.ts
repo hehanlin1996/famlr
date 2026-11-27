@@ -505,4 +505,146 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
 
     mcp.close()
   })
+
+  it('computes shouldReact eligibility matrix in BusServer.handlePostTriggers', async () => {
+    const host = new FakeTerminalHost()
+    daemon = new FamlrDaemon({
+      famlrHome: temporaryDirectory,
+      host,
+      evalWindowMs: 5000,
+      passIntervalMs: 5000,
+    })
+    await daemon.start()
+
+    const mcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
+    await mcp.callTool('famlr_configure', {
+      target: 'policy',
+      policy: { ownerOpenId: 'ou_owner' },
+    })
+    await mcp.callTool('famlr_configure', {
+      target: 'source',
+      source: {
+        id: 'feishu',
+        title: 'Feishu',
+        kind: 'daemon',
+        command: '',
+        mode: 'auto',
+        config: { ownerOpenId: 'ou_owner', directMessages: true },
+        enabled: true,
+      },
+    })
+    await mcp.callTool('famlr_configure', {
+      target: 'source',
+      source: {
+        id: 'feishu-obs',
+        title: 'Feishu Observe',
+        kind: 'daemon',
+        command: '',
+        mode: 'observe',
+        config: { ownerOpenId: 'ou_owner', directMessages: true },
+        enabled: true,
+      },
+    })
+
+    const client = new BusClient(daemon.socketPath)
+
+    // 1. Stored human in auto mode -> shouldReact: true
+    const humanResult = await client.submitTrigger({
+      id: 'trig-react-human',
+      source: 'feishu',
+      threads: [{ source: 'feishu', id: 'oc_1:om_1' }],
+      actor: { source: 'feishu', id: 'ou_owner', name: 'Owner' },
+      isOwner: true,
+      addressed: 'direct',
+      strength: 'explicit',
+      human: true,
+      text: 'do work',
+      channel: { source: 'feishu', thread: { source: 'feishu', id: 'oc_1:om_1' }, replyTo: 'om_1' },
+      meta: { messageId: 'om_1' },
+    })
+    expect(humanResult).toEqual({ id: 'trig-react-human', status: 'stored', shouldReact: true })
+
+    // 2. Duplicate -> shouldReact omitted
+    const dupResult = await client.submitTrigger({
+      id: 'trig-react-human',
+      source: 'feishu',
+      threads: [{ source: 'feishu', id: 'oc_1:om_1' }],
+      actor: { source: 'feishu', id: 'ou_owner', name: 'Owner' },
+      isOwner: true,
+      addressed: 'direct',
+      strength: 'explicit',
+      human: true,
+      text: 'do work',
+      meta: { messageId: 'om_1' },
+    })
+    expect(dupResult.status).toBe('duplicate')
+    expect(dupResult.shouldReact).toBeUndefined()
+
+    // 3. Bot / human: false -> shouldReact omitted
+    const botResult = await client.submitTrigger({
+      id: 'trig-react-bot',
+      source: 'feishu',
+      threads: [{ source: 'feishu', id: 'oc_1:om_bot' }],
+      actor: { source: 'feishu', id: 'ou_bot', name: 'Bot' },
+      addressed: 'direct',
+      strength: 'explicit',
+      human: false,
+      text: 'bot msg',
+      meta: { messageId: 'om_bot' },
+    })
+    expect(botResult.shouldReact).toBeUndefined()
+
+    // 4. cardAction -> shouldReact omitted
+    const cardResult = await client.submitTrigger({
+      id: 'trig-react-card',
+      source: 'feishu',
+      threads: [{ source: 'feishu', id: 'oc_1:om_card' }],
+      actor: { source: 'feishu', id: 'ou_owner', name: 'Owner' },
+      isOwner: true,
+      addressed: 'direct',
+      strength: 'explicit',
+      human: true,
+      text: 'card click',
+      meta: { messageId: 'om_card', cardAction: { action: 'approve' } },
+    })
+    expect(cardResult.shouldReact).toBeUndefined()
+
+    // 5. observe mode -> shouldReact omitted
+    const observeResult = await client.submitTrigger({
+      id: 'trig-react-observe',
+      source: 'feishu-obs',
+      threads: [{ source: 'feishu-obs', id: 'oc_obs:om_obs' }],
+      actor: { source: 'feishu-obs', id: 'ou_owner', name: 'Owner' },
+      isOwner: true,
+      addressed: 'direct',
+      strength: 'explicit',
+      human: true,
+      text: 'just observing',
+      meta: { messageId: 'om_obs' },
+    })
+    expect(observeResult.status).toBe('stored')
+    expect(observeResult.shouldReact).toBeUndefined()
+
+    // 6. Fanned out to an own ticket -> shouldReact: true
+    const accepted = await mcp.callTool('famlr_route', {
+      triggerId: 'trig-react-human',
+      outcome: { kind: 'accept', title: 'React ticket', scope: 'Handle om_1' },
+    }) as { ticketId: string }
+    expect(accepted.ticketId).toBeTruthy()
+
+    const followupResult = await client.submitTrigger({
+      id: 'trig-react-followup',
+      source: 'feishu',
+      threads: [{ source: 'feishu', id: 'oc_1:om_1' }],
+      actor: { source: 'feishu', id: 'ou_owner', name: 'Owner' },
+      isOwner: true,
+      strength: 'explicit',
+      human: true,
+      text: 'follow up om_2',
+      channel: { source: 'feishu', thread: { source: 'feishu', id: 'oc_1:om_1' }, replyTo: 'om_2' },
+      meta: { messageId: 'om_2' },
+    })
+    expect(followupResult).toEqual({ id: 'trig-react-followup', status: 'stored', shouldReact: true })
+    mcp.close()
+  })
 })
