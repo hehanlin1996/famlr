@@ -5,8 +5,9 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 import { PassThrough } from 'node:stream'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BusClient } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
 import { Engine, key, threadKey } from '../../src/core/index.ts'
@@ -1232,5 +1233,126 @@ describe('feishu source', () => {
       subtype: 'missing_scope',
       missingScopes: ['im:message.reaction:write'],
     })
+  })
+
+  it('emits structured lifecycle logs and forwards lark-cli consumer stderr immediately', async () => {
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
+    store.sources.save({
+      id: 'feishu',
+      title: 'Feishu',
+      kind: 'daemon',
+      command: 'famlr internal source-feishu',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+    const server = new BusServer({ store, outbox, engine, policyView: getPolicyView })
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+    })
+
+    const stderrLogs: string[] = []
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+      stderrLogs.push(typeof chunk === 'string' ? chunk : String(chunk))
+      return true
+    })
+
+    try {
+      const client = new BusClient(socketPath)
+      const runner = new MockLarkRunner()
+      runner.execHandler = (arguments_) => {
+        if (arguments_.includes('reactions')) {
+          return { exitCode: 1, stdout: '', stderr: 'reaction temporary error' }
+        }
+        if (arguments_.includes('+messages-reply')) {
+          return { exitCode: 0, stdout: JSON.stringify({ message_id: 'om_reply_log' }), stderr: '' }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ messages: [] }), stderr: '' }
+      }
+
+      const daemon = new FeishuSourceDaemon({
+        client,
+        config: FeishuSourceConfigSchema.parse({
+          ownerOpenId: 'ou_owner',
+          botOpenId: 'ou_bot',
+          allowedChats: [],
+          topicPollIntervalMs: 0,
+        }),
+        runner,
+        outboxPollMs: 25,
+      })
+      await daemon.start()
+      cleanups.push(async () => daemon.stop())
+
+      const messageConsume = runner.spawnCalls.find(c => c.eventKey === 'im.message.receive_v1')!
+      // Forwarded immediately even after consumer is already ready
+      messageConsume.handle.stderr.write('ws reconnecting after ready\n')
+
+      // Skipped (bot's own message)
+      messageConsume.handle.emitEvent({
+        event: {
+          sender: { sender_id: { open_id: 'ou_bot' }, sender_type: 'app' },
+          message: {
+            message_id: 'om_bot_skip',
+            chat_id: 'oc_chat_1',
+            chat_type: 'p2p',
+            message_type: 'text',
+            content: '{"text":"ignore me"}',
+            create_time: String(Date.now()),
+          },
+        },
+      })
+
+      // Stored human message -> triggers reaction failure log
+      messageConsume.handle.emitEvent({
+        event: {
+          sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+          message: {
+            message_id: 'om_log_1',
+            chat_id: 'oc_chat_1',
+            chat_type: 'p2p',
+            message_type: 'text',
+            content: '{"text":"hello log"}',
+            create_time: String(Date.now()),
+          },
+        },
+      })
+
+      // Outbox delivery
+      outbox.enqueue({
+        idempotencyKey: 'idem-log-delivery',
+        channel: {
+          source: 'feishu',
+          thread: { source: 'feishu', id: 'oc_chat_1:om_log_1' },
+          replyTo: 'om_log_1',
+        },
+        kind: 'direct_reply',
+        text: 'Reply logged',
+        at: new Date().toISOString(),
+      })
+
+      await new Promise(r => setTimeout(r, 100))
+      await daemon.stop()
+
+      const joined = stderrLogs.join('')
+      expect(joined).toContain('[feishu] daemon.start')
+      expect(joined).toContain('[feishu] consumer.spawn eventKey=im.message.receive_v1')
+      expect(joined).toContain('[feishu] consumer.ready eventKey=im.message.receive_v1')
+      expect(joined).toContain('[feishu] consumer.stderr eventKey=im.message.receive_v1 line="ws reconnecting after ready"')
+      expect(joined).toContain('[feishu] ws.ready')
+      expect(joined).toContain('[feishu] pollers.started')
+      expect(joined).toContain('[feishu] trigger.skipped kind=message')
+      expect(joined).toContain('[feishu] trigger.inbound kind=message')
+      expect(joined).toContain('status=stored')
+      expect(joined).toContain('[feishu] reaction.failed messageId=om_log_1')
+      expect(joined).toContain('[feishu] outbox.sent outboxId=idem-log-delivery')
+      expect(joined).toContain('[feishu] daemon.stop')
+    }
+    finally {
+      stderrSpy.mockRestore()
+    }
   })
 })

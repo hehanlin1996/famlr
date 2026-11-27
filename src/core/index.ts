@@ -11,6 +11,7 @@ export { DomainError, type DomainErrorCode } from './errors.ts'
 export { type DecisionOutcome, Evals } from './evals.ts'
 export { isoTime, key, threadKey } from './ids.ts'
 export { Intake } from './intake.ts'
+export { formatLogLine, logStderr } from './log.ts'
 export { MemoryRepositories } from './memory-repo.ts'
 export {
   type AcceptMode,

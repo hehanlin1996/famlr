@@ -11,7 +11,7 @@ import { PassThrough } from 'node:stream'
 import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
 import { BusClient } from '../bus/client.ts'
-import { isoTime, key } from '../core/index.ts'
+import { isoTime, key, logStderr } from '../core/index.ts'
 
 export const FeishuChatRuleSchema = z.object({
   mode: z.enum(['mention_only', 'all_messages']).default('mention_only'),
@@ -978,7 +978,8 @@ export class FeishuSourceDaemon {
 
       const triggers = this.normalizeBackfillItems(result.stdout, chatId)
       if (triggers.length > 0) {
-        await this.client.submitTriggers(triggers)
+        const response = await this.client.submitTriggers(triggers)
+        logStderr('feishu', 'trigger.backfill', { chatId, count: response.results.length })
       }
       return undefined
     }
@@ -1041,7 +1042,10 @@ export class FeishuSourceDaemon {
       try {
         const payload = JSON.parse(trimmed) as unknown
         void onEvent(payload).catch((error) => {
-          console.error(`[feishu] failed to handle ${eventKey}:`, error)
+          logStderr('feishu', 'consumer.handle_error', {
+            eventKey,
+            error: error instanceof Error ? error.message : String(error),
+          })
         })
       }
       catch {
@@ -1065,6 +1069,30 @@ export class FeishuSourceDaemon {
     })
   }
 
+  private attachConsumerStderr(
+    consumer: ActiveConsumer,
+    options: {
+      stderrLines: string[]
+      isSettled: () => boolean
+      onReady: () => void
+    },
+  ): void {
+    const { eventKey, handle } = consumer
+    const stderrRl = readline.createInterface({ input: handle.stderr, crlfDelay: Infinity })
+    stderrRl.on('line', (line) => {
+      logStderr('feishu', 'consumer.stderr', { eventKey, line })
+      if (!options.isSettled()) {
+        if (options.stderrLines.length < 50) {
+          options.stderrLines.push(line)
+        }
+        if (line.includes('[event] ready')) {
+          logStderr('feishu', 'consumer.ready', { eventKey })
+          options.onReady()
+        }
+      }
+    })
+  }
+
   private async awaitReadyOrFailure(
     consumer: ActiveConsumer,
   ): Promise<ActiveConsumer> {
@@ -1072,13 +1100,13 @@ export class FeishuSourceDaemon {
     return new Promise<ActiveConsumer>((resolve, reject) => {
       let isSettled = false
       const stderrLines: string[] = []
-      const stderrRl = readline.createInterface({ input: handle.stderr, crlfDelay: Infinity })
 
       const timer = setTimeout(() => {
         if (isSettled) {
           return
         }
         isSettled = true
+        logStderr('feishu', 'consumer.timeout', { eventKey, timeoutMs: this.readyTimeoutMs })
         stdinKeepAlive.end()
         handle.kill('SIGTERM')
         reject(new Error(`Timed out waiting for [event] ready on ${eventKey}`))
@@ -1093,16 +1121,18 @@ export class FeishuSourceDaemon {
         reject(new Error(`lark-cli event consume ${eventKey} failed before ready: ${reason}`))
       }
 
-      stderrRl.on('line', (line) => {
-        stderrLines.push(line)
-        if (!isSettled && line.includes('[event] ready')) {
+      this.attachConsumerStderr(consumer, {
+        stderrLines,
+        isSettled: () => isSettled,
+        onReady: () => {
           isSettled = true
           clearTimeout(timer)
           resolve(consumer)
-        }
+        },
       })
 
       handle.once('error', (error) => {
+        logStderr('feishu', 'consumer.error', { eventKey, error: error.message, settled: isSettled })
         if (!isSettled) {
           failBeforeReady(error.message)
           return
@@ -1113,6 +1143,7 @@ export class FeishuSourceDaemon {
         }
       })
       handle.once('exit', (code) => {
+        logStderr('feishu', 'consumer.exit', { eventKey, code: code ?? 'null', settled: isSettled })
         if (!isSettled) {
           failBeforeReady(`exit=${code ?? 'null'} ${stderrLines.join(' | ')}`)
           return
@@ -1129,6 +1160,7 @@ export class FeishuSourceDaemon {
     eventKey: string,
     onEvent: (payload: unknown) => Promise<void>,
   ): Promise<ActiveConsumer> {
+    logStderr('feishu', 'consumer.spawn', { eventKey })
     const handle = this.runner.spawnConsume(eventKey, ['--as', 'bot'])
     const stdinKeepAlive = new PassThrough()
     if (handle.stdin) {
@@ -1143,9 +1175,16 @@ export class FeishuSourceDaemon {
   private async handleMessageEvent(payload: unknown): Promise<void> {
     const trigger = normalizeFeishuMessageEvent(payload, this.effectiveConfig())
     if (!trigger) {
+      logStderr('feishu', 'trigger.skipped', { kind: 'message', reason: 'ignored_or_unaddressed' })
       return
     }
     const result = await this.client.submitTrigger(trigger)
+    logStderr('feishu', 'trigger.inbound', {
+      kind: 'message',
+      triggerId: result.id,
+      status: result.status,
+      messageId: asString(trigger.meta.messageId),
+    })
     if (trigger.human !== false && trigger.meta.cardAction === undefined) {
       void this.maybeReactInbound(asString(trigger.meta.messageId), result.shouldReact)
     }
@@ -1154,6 +1193,7 @@ export class FeishuSourceDaemon {
   private async handleCardActionEvent(payload: unknown): Promise<void> {
     const action = normalizeFeishuCardAction(payload, this.effectiveConfig())
     if (!action) {
+      logStderr('feishu', 'trigger.skipped', { kind: 'card_action', reason: 'ignored_or_invalid' })
       return
     }
 
@@ -1178,7 +1218,12 @@ export class FeishuSourceDaemon {
       return
     }
 
-    await this.client.submitTrigger(action.trigger)
+    const result = await this.client.submitTrigger(action.trigger)
+    logStderr('feishu', 'trigger.inbound', {
+      kind: 'card_action',
+      triggerId: result.id,
+      status: result.status,
+    })
   }
 
   private scheduleTopicPoll(): void {
@@ -1293,6 +1338,14 @@ export class FeishuSourceDaemon {
 
     if (triggers.length > 0) {
       const response = await this.client.submitTriggers(triggers)
+      for (const [index, resultItem] of response.results.entries()) {
+        logStderr('feishu', 'trigger.inbound', {
+          kind: 'topic_poll',
+          triggerId: resultItem.id,
+          status: resultItem.status,
+          messageId: asString(triggers[index]?.meta.messageId),
+        })
+      }
       this.reactToEligibleTriggers(triggers, response.results)
     }
     const isChanged = seenMap[thread.key] === undefined || hasNewMessages
@@ -1388,13 +1441,24 @@ export class FeishuSourceDaemon {
         return
       }
       const errorInfo = parseLarkErrorEnvelope(result)
+      logStderr('feishu', 'reaction.failed', {
+        messageId,
+        emojiType,
+        exitCode: result.exitCode,
+        subtype: errorInfo.subtype,
+        error: errorInfo.message,
+      })
       if (!this.reactionsDisabled && this.isReactionPermissionError(result, errorInfo)) {
         this.reactionsDisabled = true
         await this.appendReactionNotice(errorInfo)
       }
     }
-    catch {
-      // never fail message delivery on reaction errors
+    catch (error) {
+      logStderr('feishu', 'reaction.failed', {
+        messageId,
+        emojiType,
+        error: error instanceof Error ? error.message : String(error),
+      })
     }
   }
 
@@ -1497,18 +1561,15 @@ export class FeishuSourceDaemon {
   private async deliverOutboxRow(row: OutboxRow): Promise<void> {
     const messageId = extractReplyTarget(row)
     if (messageId === undefined) {
-      await this.client.settleOutbox(row.id, {
-        status: 'gone',
-        reason: 'Missing Feishu replyTo message_id',
-      })
+      logStderr('feishu', 'outbox.gone', { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, reason: 'missing_reply_to' })
+      await this.client.settleOutbox(row.id, { status: 'gone', reason: 'Missing Feishu replyTo message_id' })
       return
     }
 
-    const arguments_ = this.buildReplyCommandArguments(row, messageId)
-
     try {
-      const result = await this.runner.exec(arguments_)
+      const result = await this.runner.exec(this.buildReplyCommandArguments(row, messageId))
       if (result.exitCode === 0) {
+        logStderr('feishu', 'outbox.sent', { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId })
         await this.client.settleOutbox(row.id, { status: 'sent' })
         await this.maybeReactCompletion(row)
         return
@@ -1516,22 +1577,27 @@ export class FeishuSourceDaemon {
 
       const { withdrawn, message } = checkWithdrawnReplyError(result)
       if (withdrawn) {
+        logStderr('feishu', 'outbox.gone', { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId, reason: message })
         await this.client.settleOutbox(row.id, { status: 'gone', reason: message })
         return
       }
 
+      logStderr('feishu', 'outbox.retry', { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId, error: message })
       await this.client.settleOutbox(row.id, { status: 'retry', error: message })
     }
     catch (error) {
-      await this.client.settleOutbox(row.id, {
-        status: 'retry',
-        error: error instanceof Error ? error.message : String(error),
-      })
+      const message = error instanceof Error ? error.message : String(error)
+      logStderr('feishu', 'outbox.retry', { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId, error: message })
+      await this.client.settleOutbox(row.id, { status: 'retry', error: message })
     }
   }
 
   async start(): Promise<void> {
     this.stopped = false
+    logStderr('feishu', 'daemon.start', {
+      outboxPollMs: this.outboxPollMs,
+      topicPollIntervalMs: this.config.topicPollIntervalMs,
+    })
     await this.detectBotIdentity()
     await this.runStartupBackfill()
 
@@ -1543,6 +1609,9 @@ export class FeishuSourceDaemon {
       const cardConsumer = await this.spawnAndAwaitReady('card.action.trigger', async payload =>
         this.handleCardActionEvent(payload))
       this.consumers.push(cardConsumer)
+      logStderr('feishu', 'ws.ready', {
+        consumers: this.consumers.map(c => c.eventKey).join(','),
+      })
     }
     catch (error) {
       await this.stop()
@@ -1551,10 +1620,15 @@ export class FeishuSourceDaemon {
 
     this.scheduleOutboxPoll()
     this.scheduleTopicPoll()
+    logStderr('feishu', 'pollers.started', {
+      outboxPollMs: this.outboxPollMs,
+      topicPollIntervalMs: this.config.topicPollIntervalMs,
+    })
   }
 
   async stop(): Promise<void> {
     this.stopped = true
+    logStderr('feishu', 'daemon.stop')
     if (this.outboxTimer) {
       clearTimeout(this.outboxTimer)
       this.outboxTimer = undefined
@@ -1614,7 +1688,9 @@ export class FeishuSourceDaemon {
     }
     catch (error) {
       if (!this.stopped) {
-        console.error('[feishu] outbox poll failed:', error)
+        logStderr('feishu', 'outbox.poll_failed', {
+          error: error instanceof Error ? error.message : String(error),
+        })
       }
     }
     finally {
@@ -1645,7 +1721,9 @@ export class FeishuSourceDaemon {
     }
     catch (error) {
       if (!this.stopped) {
-        console.error('[feishu] topic poll failed:', error)
+        logStderr('feishu', 'topic.poll_failed', {
+          error: error instanceof Error ? error.message : String(error),
+        })
       }
     }
     finally {
@@ -1737,7 +1815,9 @@ async function runDirectFeishuCli(): Promise<void> {
     await runFeishuSourceCli()
   }
   catch (error) {
-    console.error(error instanceof Error ? error.message : String(error))
+    logStderr('feishu', 'cli.error', {
+      error: error instanceof Error ? error.message : String(error),
+    })
     process.exitCode = 1
   }
 }

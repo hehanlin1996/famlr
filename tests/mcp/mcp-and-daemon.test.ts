@@ -10,8 +10,9 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 import { PassThrough } from 'node:stream'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BusClient } from '../../src/bus/client.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
 import { McpServer } from '../../src/mcp/server.ts'
@@ -646,5 +647,96 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     })
     expect(followupResult).toEqual({ id: 'trig-react-followup', status: 'stored', shouldReact: true })
     mcp.close()
+  })
+
+  it('emits structured lifecycle logs from FamlrDaemon and SourceSupervisor', async () => {
+    const host = new FakeTerminalHost()
+    daemon = new FamlrDaemon({
+      famlrHome: temporaryDirectory,
+      host,
+      evalWindowMs: 20,
+      passIntervalMs: 30,
+    })
+
+    const stderrLogs: string[] = []
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+      stderrLogs.push(typeof chunk === 'string' ? chunk : String(chunk))
+      return true
+    })
+
+    try {
+      await daemon.start()
+      daemon.store.policyVersions.save(
+        PolicyConfigSchema.parse({ ownerOpenId: 'ou_owner', mainAgent: 'claude' }),
+        'test',
+      )
+
+      const mcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
+      await mcp.call('initialize', { protocolVersion: '2024-11-05' })
+      mcp.notify('notifications/initialized')
+
+      // Add a failing daemon source via famlr_configure so policy.reload + SourceSupervisor logs fire
+      const childScript = String.raw`process.stderr.write('child stderr line\n'); process.exit(2)`
+      await mcp.callTool('famlr_configure', {
+        target: 'source',
+        source: {
+          id: 'noisy-source',
+          title: 'Noisy Source',
+          kind: 'daemon',
+          command: `${process.execPath} -e "${childScript}"`,
+          mode: 'auto',
+          config: {},
+          enabled: true,
+        },
+      })
+
+      const client = new BusClient(daemon.socketPath)
+
+      await client.submitTrigger({
+        id: 'trig-log-1',
+        source: 'noisy-source',
+        threads: [{ source: 'noisy-source', id: 'thread-log-1' }],
+        actor: { source: 'noisy-source', id: 'ou_owner', name: 'Owner' },
+        isOwner: true,
+        addressed: 'direct',
+        strength: 'explicit',
+        text: 'Run logged ticket',
+      })
+
+      await waitFor(() => stderrLogs.join('').includes('[daemon] eval.started'))
+
+      const routeResult = await mcp.callTool('famlr_route', {
+        triggerId: 'trig-log-1',
+        outcome: { kind: 'accept', title: 'Logged ticket', scope: 'Verify lifecycle logs' },
+      }) as { ticketId: string }
+
+      await waitFor(() => stderrLogs.join('').includes('[supervisor] source.backoff'))
+      daemon.engine.stopTicket(routeResult.ticketId, 'Done')
+
+      mcp.close()
+      await daemon.stop()
+
+      const joined = stderrLogs.join('')
+      expect(joined).toContain('[daemon] startup')
+      expect(joined).toContain('[daemon] policy.reload')
+      expect(joined).toContain('[daemon] eval.started')
+      expect(joined).toContain('[daemon] eval.decided')
+      expect(joined).toContain(`[daemon] ticket.start ticketId=${routeResult.ticketId}`)
+      expect(joined).toContain(`[daemon] ticket.close ticketId=${routeResult.ticketId}`)
+      expect(joined).toContain('[daemon] shutdown.start')
+      expect(joined).toContain('[daemon] shutdown.complete')
+      expect(joined).toContain('[supervisor] source.spawn sourceId=noisy-source')
+      expect(joined).toContain('[supervisor] source.exit sourceId=noisy-source')
+      expect(joined).toContain('[supervisor] source.backoff sourceId=noisy-source')
+
+      const sourceLogPath = path.join(temporaryDirectory, 'logs', 'sources', 'noisy-source.log')
+      const sourceLog = fs.readFileSync(sourceLogPath, 'utf8')
+      expect(sourceLog).toContain('child stderr line')
+      expect(sourceLog).toContain('[supervisor] source.spawn sourceId=noisy-source')
+    }
+    finally {
+      stderrSpy.mockRestore()
+      await daemon.stop()
+    }
   })
 })

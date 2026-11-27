@@ -10,7 +10,7 @@ import { AgyDriver, ClaudeDriver, CodexDriver } from '../agent/driver.ts'
 import { SessionManager } from '../agent/session-manager.ts'
 import { HerdrHost } from '../agent/terminal-host.ts'
 import { BusServer } from '../bus/server.ts'
-import { Engine } from '../core/index.ts'
+import { Engine, logStderr } from '../core/index.ts'
 import {
   buildPolicyView,
   DurableOutbox,
@@ -146,6 +146,39 @@ function findEarliestEvalDeadlineMs(store: SqliteStore): number {
     }
   }
   return earliestMs
+}
+
+function logDomainEvent(event: DomainEvent): void {
+  if (event.type === 'eval.started') {
+    logStderr('daemon', 'eval.started', {
+      evalId: event.evalId,
+      threadKey: event.threadKey,
+      triggers: event.triggerIds.length,
+    })
+    return
+  }
+  if (event.type === 'eval.decided') {
+    logStderr('daemon', 'eval.decided', {
+      evalId: event.evalId,
+      decisionId: event.decisionId,
+      kind: event.kind,
+      ticketId: event.ticketId,
+    })
+    return
+  }
+  if (event.type === 'ticket.created') {
+    logStderr('daemon', 'ticket.start', {
+      ticketId: event.ticketId,
+      slug: event.slug,
+    })
+    return
+  }
+  if (event.type === 'ticket.ended') {
+    logStderr('daemon', 'ticket.close', {
+      ticketId: event.ticketId,
+      reason: event.reason,
+    })
+  }
 }
 
 /**
@@ -285,6 +318,7 @@ export class FamlrDaemon {
         evalTimeoutMs: () => getPolicy().evalTimeoutMs,
       },
       events: (event) => {
+        logDomainEvent(event)
         const notice = noticeFromDomainEvent(event, store)
         if (notice) {
           effects.enqueue('main.notice', notice.key, { text: notice.text })
@@ -311,6 +345,7 @@ export class FamlrDaemon {
       policyView: getPolicyView,
       unlinkStaleSocket: true,
       onPolicyOrSourcesChanged: () => {
+        logStderr('daemon', 'policy.reload', { revision: store.policyVersions.revision() })
         engineReference.policyChanged()
         supervisor.sync()
         this.scheduleImmediatePass()
@@ -360,6 +395,12 @@ export class FamlrDaemon {
 
     this.started = true
     this.installSignalHandlers()
+    logStderr('daemon', 'startup', {
+      pid: process.pid,
+      famlrHome: this.famlrHome,
+      socketPath: this.socketPath,
+      policyRevision: arguments_.store.policyVersions.revision(),
+    })
 
     this.scheduleImmediatePass()
     this.passTimer = setInterval(() => {
@@ -405,6 +446,7 @@ export class FamlrDaemon {
   }
 
   private async cleanupOnFailedStart(): Promise<void> {
+    logStderr('daemon', 'startup.failed', { pid: process.pid })
     this.started = false
     if (this.passTimer)
       clearInterval(this.passTimer)
@@ -576,6 +618,7 @@ export class FamlrDaemon {
       return
     }
     this.started = false
+    logStderr('daemon', 'shutdown.start', { pid: process.pid })
     this.removeSignalHandlers()
 
     if (this.passTimer) {
@@ -608,5 +651,6 @@ export class FamlrDaemon {
     this._busServer = undefined
 
     releaseLockFile(this.lockPath)
+    logStderr('daemon', 'shutdown.complete', { pid: process.pid })
   }
 }
