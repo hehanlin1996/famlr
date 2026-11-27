@@ -5,10 +5,12 @@ import type {
   PaneMetadata,
   TerminalHost,
 } from '../../src/agent/terminal-host.ts'
+import type { LarkCommandResult, LarkConsumeHandle, LarkRunner } from '../../src/sources/feishu.ts'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BusClient } from '../../src/bus/client.ts'
 import {
@@ -19,7 +21,9 @@ import {
   runSendCommand,
 } from '../../src/cli/commands.ts'
 import { initFamlrHome } from '../../src/cli/init.ts'
+import { queryTrace } from '../../src/cli/trace.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
+import { FeishuSourceConfigSchema, FeishuSourceDaemon } from '../../src/sources/feishu.ts'
 import { runLocalOutboxDrainer, sendLocalMessage } from '../../src/sources/local.ts'
 import { openSqliteStore } from '../../src/store/index.ts'
 
@@ -524,4 +528,182 @@ describe('famlr E2E acceptance loops', () => {
       verifyStore.close()
     }
   })
+
+  it('loop 5: v0.3 Feishu context metadata, OnIt/DONE follow-up reactions, wiki index, and trace', async () => {
+    const home = makeHome()
+    await initFamlrHome(home)
+    fs.writeFileSync(path.join(home, 'wiki', 'wiki', 'projects', 'demo.md'), '# Demo Project\n', 'utf8')
+
+    const socketPath = path.join(home, 'famlr.sock')
+    const client = new BusClient(socketPath)
+    const reactions: Array<{ messageId: string, emoji: string }> = []
+    const handles: Record<string, E2EConsumeHandle> = {}
+    const runner = makeE2ELarkRunner(reactions, handles)
+
+    let activeTicketId: string | undefined
+    const host = new ScriptedTerminalHost(async (agentName, text) => {
+      if (agentName === 'famlr-main') {
+        const triggerId = extractCandidateId(text)
+        if (triggerId === undefined)
+          return
+        if (text.includes('请看上下文')) {
+          const accepted = await client.rpc<{ ok: true, ticketId?: string }>({
+            method: 'route',
+            triggerId,
+            outcome: { kind: 'accept', title: 'v0.3 联调', scope: '验证上下文与表情', acknowledgement: '收到' },
+          })
+          activeTicketId = accepted.ticketId
+          return
+        }
+        await client.rpc({ method: 'route', triggerId, outcome: { kind: 'ignore' } })
+        return
+      }
+      if (activeTicketId !== undefined && text.includes('om_v3_2')) {
+        await client.rpc({
+          method: 'reply',
+          request: {
+            ticketId: activeTicketId,
+            channel: { source: 'feishu', thread: { source: 'feishu', id: 'oc_v3_chat:om_v3_1' } },
+            purpose: 'result',
+            text: '已处理完成',
+          },
+        })
+      }
+    })
+
+    const daemon = new FamlrDaemon({ famlrHome: home, host, evalWindowMs: 15, passIntervalMs: 40 })
+    daemons.push(daemon)
+    await daemon.start()
+    const feishuConfig = FeishuSourceConfigSchema.parse({
+      botOpenId: 'ou_bot_1',
+      ownerOpenId: 'ou_human_1',
+      chats: { oc_v3_chat: { mode: 'all_messages' } },
+      topicPollIntervalMs: 0,
+    })
+    await client.rpc({
+      method: 'configure',
+      target: 'policy',
+      policy: {
+        ownerOpenId: 'ou_human_1',
+        acceptMode: 'auto',
+      },
+    })
+    await client.rpc({
+      method: 'configure',
+      target: 'source',
+      source: {
+        id: 'feishu',
+        title: 'Built-in Feishu',
+        kind: 'manual',
+        command: '',
+        mode: 'auto',
+        enabled: true,
+        config: feishuConfig,
+      },
+    })
+    const feishu = new FeishuSourceDaemon({ client, config: feishuConfig, runner, outboxPollMs: 40 })
+    const startPromise = feishu.start()
+    try {
+      await waitFor(() => handles['im.message.receive_v1'] !== undefined)
+      handles['im.message.receive_v1'].emitReady('im.message.receive_v1')
+      await waitFor(() => handles['card.action.trigger'] !== undefined)
+      handles['card.action.trigger'].emitReady('card.action.trigger')
+      await startPromise
+      handles['im.message.receive_v1'].emitEvent(makeFeishuMessage('om_v3_1', '请看上下文', { parentId: 'om_v3_parent', threadId: 'omt_v3_1' }))
+      await waitFor(() => reactions.some(r => r.messageId === 'om_v3_1' && r.emoji === 'OnIt'))
+
+      await waitFor(() => activeTicketId !== undefined && host.submittedPrompts.some(p => p.agentName !== 'famlr-main'))
+      const workerDirectory = path.join(home, 'runtime', `worker-${activeTicketId}`)
+      const promptName = fs.readdirSync(workerDirectory).find(name => name.endsWith('.md'))
+      const workerPrompt = fs.readFileSync(path.join(workerDirectory, promptName ?? ''), 'utf8')
+      expect(workerPrompt).toContain('## Wiki Index')
+      expect(workerPrompt).toContain('demo')
+      await waitFor(() => host.submittedPrompts.some(p => p.agentName !== 'famlr-main' && p.text.includes('parentId: om_v3_parent')))
+
+      handles['im.message.receive_v1'].emitEvent(makeFeishuMessage('om_v3_2', '补充说明', { rootId: 'om_v3_1', parentId: 'om_v3_1', threadId: 'omt_v3_1' }))
+      await waitFor(() => reactions.some(r => r.messageId === 'om_v3_2' && r.emoji === 'DONE'))
+
+      const trace1 = queryTrace({ famlrHome: home, id: 'om_v3_1' })
+      const trace2 = queryTrace({ famlrHome: home, id: 'om_v3_2' })
+      expect(trace1.traces[0]?.decision?.kind).toBe('accept')
+      expect(trace2.traces[0]?.outbox.some(row => row.kind === 'result')).toBe(true)
+    }
+    finally {
+      await feishu.stop()
+    }
+  })
 })
+
+class E2EConsumeHandle implements LarkConsumeHandle {
+  private readonly exitListeners: Array<(code: number | null, signal: NodeJS.Signals | null) => void> = []
+  readonly stdout = new PassThrough()
+  readonly stderr = new PassThrough()
+  readonly stdin = new PassThrough()
+
+  once(event: 'exit' | 'error', listener: ((code: number | null, signal: NodeJS.Signals | null) => void) | ((error: Error) => void)): this {
+    if (event === 'exit')
+      this.exitListeners.push(listener as (code: number | null, signal: NodeJS.Signals | null) => void)
+    return this
+  }
+
+  emitReady(eventKey: string): void {
+    this.stderr.write(`[event] ready event_key=${eventKey}\n`)
+  }
+
+  emitEvent(payload: unknown): void {
+    this.stdout.write(`${JSON.stringify(payload)}\n`)
+  }
+
+  kill(signal?: NodeJS.Signals): boolean {
+    this.stdout.end()
+    this.stderr.end()
+    for (const listener of this.exitListeners.splice(0))
+      listener(0, signal ?? 'SIGTERM')
+    return true
+  }
+}
+
+function makeE2ELarkRunner(
+  reactions: Array<{ messageId: string, emoji: string }>,
+  handles: Record<string, E2EConsumeHandle>,
+): LarkRunner {
+  return {
+    exec: async (arguments_): Promise<LarkCommandResult> => {
+      if (arguments_[1] === 'reactions' && arguments_[2] === 'create') {
+        const parametersIndex = arguments_.indexOf('--params')
+        const dataIndex = arguments_.indexOf('--data')
+        const parameters = JSON.parse(arguments_[parametersIndex + 1] ?? '{}') as { message_id?: string }
+        const data = JSON.parse(arguments_[dataIndex + 1] ?? '{}') as { reaction_type?: { emoji_type?: string } }
+        reactions.push({ messageId: parameters.message_id ?? '', emoji: data.reaction_type?.emoji_type ?? '' })
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ code: 0, data: { message_id: 'om_bot_reply' } }), stderr: '' }
+    },
+    spawnConsume: (eventKey) => {
+      const handle = new E2EConsumeHandle()
+      handles[eventKey] = handle
+      return handle
+    },
+  }
+}
+
+function makeFeishuMessage(
+  messageId: string,
+  text: string,
+  options?: { rootId?: string, parentId?: string, threadId?: string },
+): unknown {
+  return {
+    sender: { sender_id: { open_id: 'ou_human_1' }, sender_type: 'user' },
+    message: {
+      message_id: messageId,
+      chat_id: 'oc_v3_chat',
+      chat_type: 'group',
+      message_type: 'text',
+      content: JSON.stringify({ text: `@_user_1 ${text}` }),
+      mentions: [{ id: { open_id: 'ou_bot_1' }, key: '@_user_1', name: 'famlr' }],
+      create_time: String(Date.now()),
+      ...(options?.rootId !== undefined && { root_id: options.rootId }),
+      ...(options?.parentId !== undefined && { parent_id: options.parentId }),
+      ...(options?.threadId !== undefined && { thread_id: options.threadId }),
+    },
+  }
+}
