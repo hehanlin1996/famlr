@@ -15,6 +15,7 @@ import {
   policyShow,
   resolveFamlrHome,
   runInternalCommand,
+  runLogsCommand,
   runSendCommand,
   sourcesDisable,
   sourcesEnable,
@@ -27,6 +28,7 @@ import {
   ticketsStop,
 } from './commands.ts'
 import { initFamlrHome } from './init.ts'
+import { runTraceCommand } from './trace.ts'
 
 const HELP_TEXT = `famlr - Personal assistant & task orchestrator
 
@@ -40,6 +42,8 @@ Commands:
   tickets [list | show <id> | stop <id> | retry <id>]
   sources [list | show <id> | logs <id> | enable <id> | disable <id>]
   policy [show | pause | resume | history | rollback <rev>]
+  trace [<id>] [--limit <n>] [--json]
+  logs [<target>] [--lines <n>] [-f | --follow]
   attach [main | <ticket-id>]
   internal <hook-event | source-cron | source-feishu>
 `
@@ -246,6 +250,41 @@ async function handlePolicyCommand(famlrHome: string, sub: string | undefined, t
   throw new Error(`Unknown policy action: ${action}`)
 }
 
+async function handleTraceCommand(famlrHome: string, sub: string | undefined, tail: string[]): Promise<number> {
+  const arguments_ = [sub, ...tail].filter((x): x is string => Boolean(x))
+  let id: string | undefined
+  let limit = 10
+  let isJson = false
+
+  for (let index = 0; index < arguments_.length; index += 1) {
+    const token = arguments_[index]
+    if (token === '--json') {
+      isJson = true
+      continue
+    }
+    if (token === '--limit') {
+      const parsed = Number(arguments_.at(index + 1))
+      if (!Number.isFinite(parsed) || parsed <= 0) {
+        throw new Error(`Invalid --limit value: ${arguments_.at(index + 1) ?? ''}`)
+      }
+      limit = Math.floor(parsed)
+      index += 1
+      continue
+    }
+    if (id === undefined && !token.startsWith('-')) {
+      id = token
+    }
+  }
+
+  return runTraceCommand({ famlrHome, id, limit, json: isJson })
+}
+
+async function handleLogsCommand(famlrHome: string, sub: string | undefined, tail: string[]): Promise<number> {
+  const arguments_ = [sub, ...tail].filter((x): x is string => Boolean(x))
+  await runLogsCommand(famlrHome, arguments_)
+  return 0
+}
+
 type CommandHandler = (famlrHome: string, sub: string | undefined, tail: string[]) => Promise<number>
 
 const COMMAND_HANDLERS: Record<string, CommandHandler> = {
@@ -255,6 +294,8 @@ const COMMAND_HANDLERS: Record<string, CommandHandler> = {
   tickets: handleTicketsCommand,
   sources: handleSourcesCommand,
   policy: handlePolicyCommand,
+  trace: handleTraceCommand,
+  logs: handleLogsCommand,
   attach: async (_famlrHome, sub) => attachAgent(sub ?? 'main'),
   internal: async (famlrHome, sub, tail) => {
     if (sub === undefined || sub === '')
