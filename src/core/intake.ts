@@ -1,17 +1,63 @@
-import type { Assignment, Trigger } from './model.ts'
+import type { Assignment, Thread, Ticket, Trigger, TriggerDisposition } from './model.ts'
 import type { PartDependencies } from './part.ts'
 import type { Replies } from './replies.ts'
 import type { Tickets } from './tickets.ts'
-import { isoTime, key } from './ids.ts'
+import { isoTime, key, threadKey } from './ids.ts'
 import {
-  followupOwners,
   latestAssignment,
   runningAssignment,
 } from './model.ts'
-import { enqueueForEval, updateDisposition } from './part.ts'
+import { enqueueForEval, hasOwnThreadTickets, isHandedBackFromTicket, updateDisposition } from './part.ts'
+
+interface ReachedTarget {
+  ticket: Ticket
+  isOwn: boolean
+}
+
+function resolveAddressedKind(trigger: Trigger): Trigger['addressed'] {
+  if (trigger.addressed !== undefined) {
+    return trigger.addressed
+  }
+  const isTrustedBuiltIn = trigger.source === 'local' || trigger.source === 'cron'
+  return isTrustedBuiltIn && trigger.strength !== 'inferred' ? 'direct' : undefined
+}
+
+function normalizeIncomingTrigger(trigger: Trigger): Trigger {
+  const at = isoTime(trigger.at)
+  const isHuman = trigger.human ?? true
+  const addressed = resolveAddressedKind(trigger)
+  return {
+    ...trigger,
+    at,
+    human: isHuman,
+    ...(addressed !== undefined && { addressed }),
+  }
+}
+
+function isTicketStopped(ticket: Ticket): boolean {
+  return ticket.ended?.reason === 'stopped' || ticket.ended?.byOwner === true
+}
+
+function canReachTicket(options: {
+  dependencies: PartDependencies
+  ticket: Ticket
+  normalized: Trigger
+  isContext: boolean
+}): boolean {
+  const { dependencies, ticket, normalized, isContext } = options
+  if (isTicketStopped(ticket)) {
+    return false
+  }
+  if (ticket.ended === undefined) {
+    return true
+  }
+  return normalized.human !== false
+    && !isContext
+    && dependencies.policy.revalidate(ticket.mandate, normalized.actor).ok
+}
 
 /**
- * Owns trigger ingestion, deduplication, gate filtering, and follow-up fanout vs Eval queueing.
+ * Owns trigger ingestion, deduplication, gate filtering, and two-stage follow-up fanout vs Eval queueing.
  */
 export class Intake {
   private readonly deps: PartDependencies
@@ -24,7 +70,47 @@ export class Intake {
     this.replies = replies
   }
 
-  private deliverOrResumeFollowup(ticketId: string, normalized: Trigger, at: string): void {
+  private collectThreadTargets(
+    thread: Thread,
+    normalized: Trigger,
+    reached: Map<string, ReachedTarget>,
+  ): void {
+    const contextSet = new Set(thread.context)
+    for (const ticketId of thread.subscriptions) {
+      if (isHandedBackFromTicket(this.deps, ticketId, normalized.id)) {
+        continue
+      }
+      const ticket = this.deps.repo.tickets.get(ticketId)
+      const isContext = contextSet.has(ticketId)
+      if (!ticket || !canReachTicket({ dependencies: this.deps, ticket, normalized, isContext })) {
+        continue
+      }
+      const existing = reached.get(ticketId)
+      reached.set(ticketId, {
+        ticket,
+        isOwn: (existing?.isOwn ?? false) || !isContext,
+      })
+    }
+  }
+
+  private collectReachedTickets(normalized: Trigger): Map<string, ReachedTarget> {
+    const reached = new Map<string, ReachedTarget>()
+    for (const reference of normalized.threads) {
+      const thread = this.deps.repo.threads.get(threadKey(reference))
+      if (thread) {
+        this.collectThreadTargets(thread, normalized, reached)
+      }
+    }
+    return reached
+  }
+
+  private deliverOrResumeFollowup(options: {
+    ticketId: string
+    normalized: Trigger
+    at: string
+    isOwn: boolean
+  }): void {
+    const { ticketId, normalized, at, isOwn } = options
     const ticket = this.tickets.require(ticketId)
     this.tickets.appendChannel(ticketId, normalized)
 
@@ -43,7 +129,7 @@ export class Intake {
       isOwner: normalized.isOwner,
     })
 
-    const currentTicket = normalized.isOwner
+    const currentTicket = isOwn && normalized.human !== false
       ? this.tickets.markAttentionAnswered(ticketId, at)
       : updated
 
@@ -52,7 +138,7 @@ export class Intake {
       return
     }
 
-    if (latestAssignment(currentTicket)?.state !== 'queued') {
+    if ((isOwn || normalized.human !== false) && latestAssignment(currentTicket)?.state !== 'queued') {
       const now = isoTime(this.deps.now())
       const assignment: Assignment = {
         id: key('asg', ticketId, String(currentTicket.assignments.length + 1), now),
@@ -66,13 +152,54 @@ export class Intake {
     }
   }
 
+  private fanoutToReached(
+    reached: Map<string, ReachedTarget>,
+    normalized: Trigger,
+    at: string,
+  ): boolean {
+    if (reached.size === 0) {
+      return false
+    }
+    const fanout = [...reached].map(([id]) => id)
+    const context = fanout.filter(id => reached.get(id)?.isOwn !== true)
+    updateDisposition(this.deps, {
+      triggerId: normalized.id,
+      patch: {
+        fanout,
+        ...(context.length > 0 && { context }),
+      },
+      at,
+    })
+    for (const [ticketId, target] of reached) {
+      this.deliverOrResumeFollowup({ ticketId, normalized, at, isOwn: target.isOwn })
+    }
+    return normalized.human !== false && fanout.some(id => reached.get(id)?.isOwn === true)
+  }
+
+  private filterTrigger(options: {
+    triggerId: string
+    reasons: NonNullable<TriggerDisposition['filtered']>
+    at: string
+    hasFanout: boolean
+  }): 'stored' | 'filtered' {
+    const { triggerId, reasons, at, hasFanout } = options
+    updateDisposition(this.deps, { triggerId, patch: { filtered: reasons }, at })
+    this.deps.events.emit({
+      type: 'trigger.filtered',
+      triggerId,
+      reasons,
+      at,
+    })
+    return hasFanout ? 'stored' : 'filtered'
+  }
+
   receive(trigger: Trigger): 'stored' | 'duplicate' | 'filtered' {
     if (this.deps.repo.triggers.get(trigger.id)) {
       return 'duplicate'
     }
 
-    const at = isoTime(trigger.at)
-    const normalized: Trigger = { ...trigger, at }
+    const normalized = normalizeIncomingTrigger(trigger)
+    const { at } = normalized
     this.deps.repo.triggers.save(normalized)
     this.deps.events.emit({
       type: 'trigger.received',
@@ -81,29 +208,39 @@ export class Intake {
       at,
     })
 
-    const gate = this.deps.policy.gate(normalized)
-    if (!gate.allow) {
-      updateDisposition(this.deps, { triggerId: normalized.id, patch: { filtered: gate.reasons }, at })
-      this.deps.events.emit({
-        type: 'trigger.filtered',
+    const scope = this.deps.policy.resolveScope(normalized.source, normalized.meta)
+    if (!scope.listened) {
+      return this.filterTrigger({
         triggerId: normalized.id,
-        reasons: gate.reasons,
+        reasons: [{ code: 'filtered_scope', detail: scope.reason ?? 'Source or scope is not listened' }],
         at,
+        hasFanout: false,
       })
-      return 'filtered'
     }
 
-    const owners = followupOwners(normalized, this.deps.repo)
-    if (owners.length > 0) {
-      updateDisposition(this.deps, { triggerId: normalized.id, patch: { fanout: owners }, at })
-      for (const ticketId of owners) {
-        this.deliverOrResumeFollowup(ticketId, normalized, at)
-      }
+    const reached = this.collectReachedTickets(normalized)
+    const isOwnedByWorker = this.fanoutToReached(reached, normalized, at)
+    if (isOwnedByWorker) {
       return 'stored'
     }
 
+    const gate = this.deps.policy.gate(normalized, {
+      hasOwnTickets: hasOwnThreadTickets(this.deps, normalized.threads),
+    })
+    if (!gate.allow || gate.mode === 'off') {
+      const reasons = gate.allow
+        ? [{ code: 'filtered_policy' as const, detail: `Mode is off for ${normalized.source}` }]
+        : gate.reasons
+      return this.filterTrigger({
+        triggerId: normalized.id,
+        reasons,
+        at,
+        hasFanout: reached.size > 0,
+      })
+    }
+
     const primaryReference = normalized.threads[0] ?? { source: normalized.source, id: normalized.id }
-    enqueueForEval(this.deps, { reference: primaryReference, triggerId: normalized.id, at })
+    enqueueForEval(this.deps, { reference: primaryReference, triggerId: normalized.id, at, gate })
     return 'stored'
   }
 }

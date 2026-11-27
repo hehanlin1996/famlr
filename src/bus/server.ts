@@ -113,11 +113,13 @@ export class BusServer {
     if (this.options.policyView) {
       return this.options.policyView()
     }
-    const policy = this.options.store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
+    const current = this.options.store.policyVersions.current()
+    const policy = current?.value ?? PolicyConfigSchema.parse({})
+    const revision = current?.revision ?? 1
     const sources = new Map<string, SourceRecord>(
       this.options.store.sources.list().map(s => [s.id, s]),
     )
-    return buildPolicyView(policy, sources)
+    return buildPolicyView(policy, sources, revision)
   }
 
   private async handlePostTriggers(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -140,6 +142,9 @@ export class BusServer {
         actor: item.actor,
         isOwner: item.source === 'local' ? (item.isOwner ?? isDerivedOwner) : isDerivedOwner,
         strength: item.strength,
+        ...(item.addressed !== undefined && { addressed: item.addressed }),
+        ...(item.human !== undefined && { human: item.human }),
+        ...(item.scope !== undefined && { scope: item.scope }),
         at: item.at ?? now,
         text: item.text,
         channel: item.channel,
@@ -291,7 +296,14 @@ export class BusServer {
     }
     const { store } = this.options
     const current = store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
-    const merged = PolicyConfigSchema.parse({ ...current, ...request.policy })
+    const mergedSourcePolicies = request.policy.sourcePolicies === undefined
+      ? current.sourcePolicies
+      : { ...current.sourcePolicies, ...request.policy.sourcePolicies }
+    const merged = PolicyConfigSchema.parse({
+      ...current,
+      ...request.policy,
+      sourcePolicies: mergedSourcePolicies,
+    })
     const version = store.policyVersions.save(merged, request.actor ?? 'rpc')
     this.options.onPolicyOrSourcesChanged?.()
     return version
@@ -333,15 +345,30 @@ export class BusServer {
     }
   }
 
+  private assertTicketControlAuthorized(
+    actor: Extract<RpcRequest, { method: 'policyAction' }>['actor'],
+    ticketId: string,
+  ): void {
+    if (!actor) {
+      return
+    }
+    const ticket = this.options.store.tickets.get(ticketId)
+    if (!this.resolvePolicyView().canControlTicket(actor, ticket)) {
+      throw new HttpError(403, 'forbidden', 'Actor is not authorized to control this ticket')
+    }
+  }
+
   private handleRpcPolicyAction(request: Extract<RpcRequest, { method: 'policyAction' }>): unknown {
     const { engine } = this.options
     switch (request.action) {
       case 'stopTicket': {
         const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
+        this.assertTicketControlAuthorized(request.actor, ticketId)
         return engine.stopTicket(ticketId, request.reason)
       }
       case 'retryTicket': {
         const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
+        this.assertTicketControlAuthorized(request.actor, ticketId)
         return engine.retryTicket(ticketId)
       }
       case 'reevaluate': {

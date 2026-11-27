@@ -174,6 +174,10 @@ export class Engine {
   reevaluate(triggerId: string): boolean {
     return this.deps.repo.atomic(() => this.evals.reevaluate(triggerId))
   }
+
+  policyChanged(): void {
+    this.deps.repo.atomic(() => this.evals.policyChanged())
+  }
 }
 
 export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>

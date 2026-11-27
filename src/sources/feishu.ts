@@ -1,5 +1,5 @@
 import type { Writable } from 'node:stream'
-import type { Thread, ThreadReference, Trigger } from '../core/index.ts'
+import type { ActorReference, AddressedKind, Thread, Ticket, Trigger } from '../core/index.ts'
 import type { OutboxRow, PolicyConfig, SourceRecord } from '../store/index.ts'
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
@@ -13,14 +13,25 @@ import { z } from 'zod'
 import { BusClient } from '../bus/client.ts'
 import { isoTime, key } from '../core/index.ts'
 
+export const FeishuChatRuleSchema = z.object({
+  mode: z.enum(['mention_only', 'all_messages']).default('mention_only'),
+  name: z.string().optional(),
+})
+
+export type FeishuChatRule = z.infer<typeof FeishuChatRuleSchema>
+
 export const FeishuSourceConfigSchema = z.object({
   larkCliBin: z.string().min(1).default('lark-cli'),
   larkCliProfile: z.string().min(1).optional(),
   botOpenId: z.string().optional(),
   botAppId: z.string().optional(),
   ownerOpenId: z.string().default(''),
+  directMessages: z.boolean().default(true),
+  chats: z.record(z.string(), FeishuChatRuleSchema).default({}),
+  otherChats: z.enum(['off', 'mention_only']).default('mention_only'),
   allowedChats: z.array(z.string()).default([]),
   backfillWindowHours: z.number().positive().default(24),
+  topicPollIntervalMs: z.number().int().nonnegative().default(15_000),
 })
 
 export type FeishuSourceConfig = z.infer<typeof FeishuSourceConfigSchema>
@@ -47,8 +58,8 @@ export interface LarkRunner {
 }
 
 export type NormalizedFeishuCardAction
-  = | { kind: 'stop_ticket', ticketId: string }
-    | { kind: 'retry_ticket', ticketId: string }
+  = | { kind: 'stop_ticket', ticketId: string, actor: ActorReference }
+    | { kind: 'retry_ticket', ticketId: string, actor: ActorReference }
     | { kind: 'trigger', trigger: Trigger }
 
 interface FeishuNotice {
@@ -62,6 +73,9 @@ interface FeishuNotice {
 interface FeishuCursor {
   lastBackfillAt?: string
   notices?: FeishuNotice[]
+  botOpenId?: string
+  botAppId?: string
+  seenTopicMessages?: Record<string, string[]>
 }
 
 interface ActiveConsumer {
@@ -307,21 +321,25 @@ function isBotIdentity(
   return senderId === config.botAppId || senderAppId === config.botAppId
 }
 
-function resolveValidSenderId(
+interface ResolvedSender {
+  senderId: string
+  isHuman: boolean
+}
+
+function resolveSender(
   sender: Record<string, unknown> | undefined,
   root: Record<string, unknown>,
   config: FeishuSourceConfig,
-): string | undefined {
+): ResolvedSender | undefined {
   const senderRec = sender ?? {}
   const senderType = pickFirstString(senderRec.sender_type, root.sender_type)
-  if (senderType === 'bot' || senderType === 'app') {
-    return undefined
-  }
+  const isHuman = senderType !== 'bot' && senderType !== 'app'
 
   const senderIdObject = asRecord(senderRec.sender_id) ?? {}
   const senderId = pickFirstString(
     senderIdObject.open_id,
     senderRec.id,
+    senderIdObject.app_id,
     senderIdObject.user_id,
     root.sender_id,
   )
@@ -330,7 +348,49 @@ function resolveValidSenderId(
   }
 
   const senderAppId = asString(senderIdObject.app_id)
-  return isBotIdentity(senderId, senderAppId, config) ? undefined : senderId
+  if (isBotIdentity(senderId, senderAppId, config)) {
+    return undefined
+  }
+  return { senderId, isHuman }
+}
+
+function resolveMentionOpenId(mentionRecord: Record<string, unknown>): string | undefined {
+  const idRecord = asRecord(mentionRecord.id)
+  if (idRecord) {
+    return pickFirstString(idRecord.open_id, idRecord.user_id)
+  }
+  return asString(mentionRecord.id)
+}
+
+function normalizeMentions(
+  message: Record<string, unknown>,
+  rawText: string,
+  config: FeishuSourceConfig,
+): { text: string, isBotMentioned: boolean } {
+  const mentions = Array.isArray(message.mentions) ? message.mentions : []
+  let text = rawText
+  let isBotMentioned = false
+
+  for (const item of mentions) {
+    const rec = asRecord(item)
+    if (!rec) {
+      continue
+    }
+    const mentionKey = asString(rec.key)
+    if (mentionKey === '@_all') {
+      continue
+    }
+    const mentionName = asString(rec.name)
+    if (mentionKey !== undefined && mentionName !== undefined) {
+      text = text.split(mentionKey).join(`@${mentionName}`)
+    }
+    const mentionOpenId = resolveMentionOpenId(rec)
+    if (config.botOpenId !== undefined && config.botOpenId !== '' && mentionOpenId === config.botOpenId) {
+      isBotMentioned = true
+    }
+  }
+
+  return { text, isBotMentioned }
 }
 
 interface MessageTriggerParameters {
@@ -344,10 +404,14 @@ interface MessageTriggerParameters {
   at: string
   text: string
   isOwner: boolean
+  isHuman: boolean
+  addressed?: AddressedKind
+  scope: string
+  isDirect: boolean
 }
 
 function buildMessageTrigger(parameters: MessageTriggerParameters): Trigger {
-  const thread: ThreadReference = {
+  const thread = {
     source: 'feishu',
     id: `${parameters.chatId}:${parameters.rootId ?? parameters.messageId}`,
   }
@@ -362,7 +426,10 @@ function buildMessageTrigger(parameters: MessageTriggerParameters): Trigger {
       ...(parameters.senderName !== undefined && { name: parameters.senderName }),
     },
     isOwner: parameters.isOwner,
+    human: parameters.isHuman,
     strength: 'explicit',
+    ...(parameters.addressed !== undefined && { addressed: parameters.addressed }),
+    scope: parameters.scope,
     at: parameters.at,
     text: parameters.text,
     channel: {
@@ -371,6 +438,7 @@ function buildMessageTrigger(parameters: MessageTriggerParameters): Trigger {
       replyTo: parameters.messageId,
       meta: {
         chatId: parameters.chatId,
+        direct: parameters.isDirect,
         ...(parameters.rootId !== undefined && { rootId: parameters.rootId }),
         ...(parameters.chatType !== undefined && { chatType: parameters.chatType }),
       },
@@ -378,14 +446,26 @@ function buildMessageTrigger(parameters: MessageTriggerParameters): Trigger {
     meta: {
       chatId: parameters.chatId,
       messageId: parameters.messageId,
+      direct: parameters.isDirect,
+      ...(parameters.chatType !== undefined && { chatType: parameters.chatType }),
       ...(parameters.rootId !== undefined && { rootId: parameters.rootId }),
       ...(parameters.feishuThreadId !== undefined && { feishuThreadId: parameters.feishuThreadId }),
     },
   }
 }
 
-function isAllowedFeishuChat(chatId: string, config: FeishuSourceConfig): boolean {
-  return config.allowedChats.length === 0 || config.allowedChats.includes(chatId)
+function resolveChatListeningScope(
+  chatType: string | undefined,
+  chatId: string,
+  config: FeishuSourceConfig,
+): { isDirect: boolean, scope: string } | undefined {
+  if (chatType === 'p2p') {
+    return config.directMessages ? { isDirect: true, scope: 'direct' } : undefined
+  }
+  if (Object.hasOwn(config.chats, chatId) || config.allowedChats.includes(chatId)) {
+    return { isDirect: false, scope: chatId }
+  }
+  return config.otherChats === 'mention_only' ? { isDirect: false, scope: 'other_chats' } : undefined
 }
 
 function unwrapMessagePayload(raw: unknown): {
@@ -409,6 +489,13 @@ function unwrapMessagePayload(raw: unknown): {
  * Normalizes a Feishu `im.message.receive_v1` event or `im +chat-messages-list` item
  * into a `Trigger`, dropping bot self-echoes and enforcing owner & allowed-chat rules.
  */
+function resolveMessageAddressed(isDirect: boolean, isBotMentioned: boolean): AddressedKind | undefined {
+  if (isDirect) {
+    return 'direct'
+  }
+  return isBotMentioned ? 'mention' : undefined
+}
+
 export function normalizeFeishuMessageEvent(
   raw: unknown,
   config: FeishuSourceConfig,
@@ -419,35 +506,48 @@ export function normalizeFeishuMessageEvent(
   }
 
   const { root, header, message, sender } = unwrapped
-  const senderId = resolveValidSenderId(sender, root, config)
+  const resolvedSender = resolveSender(sender, root, config)
   const messageId = asString(message.message_id)
   const chatId = asString(message.chat_id)
-  if (senderId === undefined || messageId === undefined || chatId === undefined) {
+  if (!resolvedSender || messageId === undefined || chatId === undefined) {
     return undefined
   }
-  if (!isAllowedFeishuChat(chatId, config)) {
+
+  const chatType = asString(message.chat_type)
+  const chatScope = resolveChatListeningScope(chatType, chatId, config)
+  if (!chatScope) {
     return undefined
   }
 
   const messageType = pickFirstString(message.message_type, message.msg_type)
-  const senderRec = sender ?? {}
+  const rawText = extractMessageText(message, messageType)
+  const { text, isBotMentioned } = normalizeMentions(message, rawText, config)
+  const isOwner = resolvedSender.isHuman
+    && config.ownerOpenId !== ''
+    && resolvedSender.senderId === config.ownerOpenId
+
   return buildMessageTrigger({
     messageId,
     chatId,
-    senderId,
-    senderName: asString(senderRec.name),
+    senderId: resolvedSender.senderId,
+    senderName: asString(sender?.name),
     rootId: asString(message.root_id),
-    chatType: asString(message.chat_type),
+    chatType,
     feishuThreadId: asString(message.thread_id),
     at: parseFeishuTimestamp(message.create_time ?? header.create_time),
-    text: extractMessageText(message, messageType),
-    isOwner: config.ownerOpenId !== '' && senderId === config.ownerOpenId,
+    text,
+    isOwner,
+    isHuman: resolvedSender.isHuman,
+    addressed: resolveMessageAddressed(chatScope.isDirect, isBotMentioned),
+    scope: chatScope.scope,
+    isDirect: chatScope.isDirect,
   })
 }
 
 interface CardActionTriggerParameters {
   eventId?: string
   operatorId: string
+  isOwner: boolean
   chatId: string
   messageId: string
   rootId?: string
@@ -457,7 +557,7 @@ interface CardActionTriggerParameters {
 }
 
 function buildCardActionTrigger(parameters: CardActionTriggerParameters): Trigger {
-  const thread: ThreadReference = {
+  const thread = {
     source: 'feishu',
     id: `${parameters.chatId}:${parameters.rootId ?? parameters.messageId}`,
   }
@@ -470,7 +570,9 @@ function buildCardActionTrigger(parameters: CardActionTriggerParameters): Trigge
       source: 'feishu',
       id: parameters.operatorId,
     },
-    isOwner: true,
+    isOwner: parameters.isOwner,
+    human: true,
+    addressed: 'direct',
     strength: 'explicit',
     at: parameters.at,
     text: parameters.text,
@@ -494,15 +596,16 @@ function buildCardActionTrigger(parameters: CardActionTriggerParameters): Trigge
 function matchCardTicketAction(
   actionKind: string | undefined,
   ticketId: string | undefined,
+  actor: ActorReference,
 ): NormalizedFeishuCardAction | undefined {
   if (ticketId === undefined) {
     return undefined
   }
   if (actionKind === 'stop_ticket' || actionKind === 'stopTicket') {
-    return { kind: 'stop_ticket', ticketId }
+    return { kind: 'stop_ticket', ticketId, actor }
   }
   if (actionKind === 'retry_ticket' || actionKind === 'retryTicket') {
-    return { kind: 'retry_ticket', ticketId }
+    return { kind: 'retry_ticket', ticketId, actor }
   }
   return undefined
 }
@@ -511,13 +614,14 @@ interface NormalizedCardTriggerInput {
   event: Record<string, unknown>
   root: Record<string, unknown>
   operatorId: string
+  isOwner: boolean
   action: Record<string, unknown>
   value: Record<string, unknown>
   actionKind: string | undefined
 }
 
 function buildNormalizedCardTrigger(input: NormalizedCardTriggerInput): NormalizedFeishuCardAction {
-  const { event, root, operatorId, action, value, actionKind } = input
+  const { event, root, operatorId, isOwner, action, value, actionKind } = input
   const header = asRecord(root.header) ?? {}
   const context = asRecord(event.context) ?? asRecord(root.context) ?? {}
   const chatId = pickFirstString(context.open_chat_id, context.chat_id, value.chatId) ?? 'card'
@@ -530,6 +634,7 @@ function buildNormalizedCardTrigger(input: NormalizedCardTriggerInput): Normaliz
     trigger: buildCardActionTrigger({
       eventId: pickFirstString(header.event_id, root.event_id),
       operatorId,
+      isOwner,
       chatId,
       messageId,
       rootId: pickFirstString(context.root_id, value.rootId),
@@ -540,12 +645,11 @@ function buildNormalizedCardTrigger(input: NormalizedCardTriggerInput): Normaliz
   }
 }
 
-function unwrapOwnerCardAction(
+function unwrapCardAction(
   raw: unknown,
-  config: FeishuSourceConfig,
 ): { event: Record<string, unknown>, root: Record<string, unknown>, operatorId: string } | undefined {
   const root = asRecord(raw)
-  if (!root || config.ownerOpenId === '') {
+  if (!root) {
     return undefined
   }
 
@@ -557,7 +661,7 @@ function unwrapOwnerCardAction(
     event.operator_id,
     root.operator_id,
   )
-  if (operatorId !== config.ownerOpenId) {
+  if (operatorId === undefined) {
     return undefined
   }
 
@@ -565,14 +669,13 @@ function unwrapOwnerCardAction(
 }
 
 /**
- * Normalizes a Feishu `card.action.trigger` event, rejecting any click where
- * `operator_id !== config.ownerOpenId`.
+ * Normalizes a Feishu `card.action.trigger` event with operator identity for Bus-side authorization.
  */
 export function normalizeFeishuCardAction(
   raw: unknown,
   config: FeishuSourceConfig,
 ): NormalizedFeishuCardAction | undefined {
-  const unwrapped = unwrapOwnerCardAction(raw, config)
+  const unwrapped = unwrapCardAction(raw)
   if (!unwrapped) {
     return undefined
   }
@@ -582,12 +685,14 @@ export function normalizeFeishuCardAction(
   const value = asRecord(action.value) ?? asRecord(root.value) ?? {}
   const actionKind = pickFirstString(value.kind, value.action, value.type)
   const ticketId = pickFirstString(value.ticketId, value.ticket_id)
-  const ticketAction = matchCardTicketAction(actionKind, ticketId)
+  const actor: ActorReference = { source: 'feishu', id: operatorId }
+  const ticketAction = matchCardTicketAction(actionKind, ticketId, actor)
   if (ticketAction) {
     return ticketAction
   }
 
-  return buildNormalizedCardTrigger({ event, root, operatorId, action, value, actionKind })
+  const isOwner = config.ownerOpenId !== '' && operatorId === config.ownerOpenId
+  return buildNormalizedCardTrigger({ event, root, operatorId, isOwner, action, value, actionKind })
 }
 
 interface ParsedLarkError {
@@ -687,8 +792,12 @@ export class FeishuSourceDaemon {
 
   private readonly consumers: ActiveConsumer[] = []
   private outboxTimer?: NodeJS.Timeout
+  private topicPollTimer?: NodeJS.Timeout
   private outboxInFlight = false
+  private topicPollInFlight = false
   private stopped = false
+  private runtimeBotOpenId?: string
+  private runtimeBotAppId?: string
 
   constructor(options: FeishuSourceDaemonOptions) {
     this.client = options.client
@@ -699,9 +808,68 @@ export class FeishuSourceDaemon {
     this.onFatalError = options.onFatalError
   }
 
+  private effectiveConfig(): FeishuSourceConfig {
+    return {
+      ...this.config,
+      ...(this.runtimeBotOpenId !== undefined && { botOpenId: this.runtimeBotOpenId }),
+      ...(this.runtimeBotAppId !== undefined && { botAppId: this.runtimeBotAppId }),
+    }
+  }
+
+  private parseBotIdentity(stdout: string): { botOpenId: string, botAppId?: string } | undefined {
+    const parsed = parseJsonRecord(stdout)
+    const dataRecord = asRecord(parsed?.data)
+    const botRecord = asRecord(parsed?.bot) ?? asRecord(dataRecord?.bot) ?? parsed
+    const botOpenId = asString(botRecord?.open_id)
+    if (botOpenId === undefined) {
+      return undefined
+    }
+    const botAppId = asString(botRecord?.app_id)
+    return { botOpenId, ...(botAppId !== undefined && { botAppId }) }
+  }
+
+  private async fetchAndCacheBotIdentity(existing: FeishuCursor): Promise<void> {
+    const result = await this.runner.exec(['api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot'])
+    if (result.exitCode !== 0) {
+      return
+    }
+    const identity = this.parseBotIdentity(result.stdout)
+    if (!identity) {
+      return
+    }
+    this.runtimeBotOpenId = identity.botOpenId
+    this.runtimeBotAppId = identity.botAppId
+    await this.client.setCursor('feishu', {
+      ...existing,
+      ...identity,
+    })
+  }
+
+  private async detectBotIdentity(): Promise<void> {
+    if (this.config.botOpenId !== undefined && this.config.botOpenId !== '') {
+      return
+    }
+    try {
+      const existing = ((await this.client.getCursor('feishu')) as FeishuCursor | null) ?? {}
+      if (existing.botOpenId !== undefined && existing.botOpenId !== '') {
+        this.runtimeBotOpenId = existing.botOpenId
+        this.runtimeBotAppId = existing.botAppId
+        return
+      }
+      await this.fetchAndCacheBotIdentity(existing)
+    }
+    catch {
+      // non-fatal bot identity probe failure
+    }
+  }
+
   private async discoverBackfillChats(): Promise<string[]> {
-    if (this.config.allowedChats.length > 0) {
-      return [...this.config.allowedChats]
+    const configured = new Set<string>([
+      ...this.config.allowedChats,
+      ...Object.keys(this.config.chats),
+    ])
+    if (configured.size > 0) {
+      return [...configured]
     }
     try {
       const result = await this.client.rpc<{ items: Thread[] }>({
@@ -743,10 +911,11 @@ export class FeishuSourceDaemon {
   private normalizeBackfillItems(stdout: string, chatId: string): Trigger[] {
     const parsed = JSON.parse(stdout || '{}') as Record<string, unknown>
     const triggers: Trigger[] = []
+    const effective = this.effectiveConfig()
     for (const item of extractBackfillItems(parsed)) {
       const itemRec = asRecord(item)
       const payload = itemRec && itemRec.chat_id === undefined ? { ...itemRec, chat_id: chatId } : item
-      const normalized = normalizeFeishuMessageEvent(payload, this.config)
+      const normalized = normalizeFeishuMessageEvent(payload, effective)
       if (normalized) {
         triggers.push(normalized)
       }
@@ -949,7 +1118,7 @@ export class FeishuSourceDaemon {
   }
 
   private async handleMessageEvent(payload: unknown): Promise<void> {
-    const trigger = normalizeFeishuMessageEvent(payload, this.config)
+    const trigger = normalizeFeishuMessageEvent(payload, this.effectiveConfig())
     if (!trigger) {
       return
     }
@@ -957,7 +1126,7 @@ export class FeishuSourceDaemon {
   }
 
   private async handleCardActionEvent(payload: unknown): Promise<void> {
-    const action = normalizeFeishuCardAction(payload, this.config)
+    const action = normalizeFeishuCardAction(payload, this.effectiveConfig())
     if (!action) {
       return
     }
@@ -967,6 +1136,7 @@ export class FeishuSourceDaemon {
         method: 'policyAction',
         action: 'stopTicket',
         ticketId: action.ticketId,
+        actor: action.actor,
         reason: 'Stopped via Feishu card action',
       })
       return
@@ -977,11 +1147,148 @@ export class FeishuSourceDaemon {
         method: 'policyAction',
         action: 'retryTicket',
         ticketId: action.ticketId,
+        actor: action.actor,
       })
       return
     }
 
     await this.client.submitTrigger(action.trigger)
+  }
+
+  private scheduleTopicPoll(): void {
+    if (this.stopped || this.config.topicPollIntervalMs <= 0) {
+      return
+    }
+    this.topicPollTimer = setTimeout(() => {
+      void this.pollSubscribedTopicsOnce().finally(() => {
+        this.scheduleTopicPoll()
+      })
+    }, this.config.topicPollIntervalMs)
+  }
+
+  private parseTopicThreadRef(thread: Thread): { chatId: string, rootId: string } | undefined {
+    if (thread.ref.source !== 'feishu') {
+      return undefined
+    }
+    const colonIndex = thread.ref.id.indexOf(':')
+    if (colonIndex <= 0 || colonIndex + 1 >= thread.ref.id.length) {
+      return undefined
+    }
+    const chatId = thread.ref.id.slice(0, colonIndex)
+    const rootId = thread.ref.id.slice(colonIndex + 1)
+    if (chatId === 'card' || rootId === '') {
+      return undefined
+    }
+    return { chatId, rootId }
+  }
+
+  private isTicketEligibleForTopicPoll(ticket: Ticket, nowMs: number): boolean {
+    if (ticket.ended === undefined) {
+      return true
+    }
+    if (ticket.ended.reason === 'stopped' || ticket.ended.byOwner === true) {
+      return false
+    }
+    const endedMs = Date.parse(ticket.ended.at)
+    return Number.isFinite(endedMs) && nowMs - endedMs <= 86_400_000
+  }
+
+  private collectNewTopicTriggers(options: {
+    items: unknown[]
+    parsedReference: { chatId: string, rootId: string }
+    seen: Set<string>
+  }): { triggers: Trigger[], hasNewMessages: boolean } {
+    const { items, parsedReference, seen } = options
+    const effective = this.effectiveConfig()
+    const triggers: Trigger[] = []
+    let hasNewMessages = false
+
+    for (const item of items) {
+      const rec = asRecord(item)
+      const messageId = asString(rec?.message_id)
+      if (!rec || messageId === undefined || asString(rec.root_id) !== parsedReference.rootId) {
+        continue
+      }
+      if (seen.has(messageId)) {
+        continue
+      }
+      seen.add(messageId)
+      hasNewMessages = true
+      const payload = rec.chat_id === undefined ? { ...rec, chat_id: parsedReference.chatId } : rec
+      const normalized = normalizeFeishuMessageEvent(payload, effective)
+      if (normalized) {
+        triggers.push(normalized)
+      }
+    }
+    return { triggers, hasNewMessages }
+  }
+
+  private async pollSingleTopic(
+    thread: Thread,
+    parsedReference: { chatId: string, rootId: string },
+    seenMap: Record<string, string[]>,
+  ): Promise<boolean> {
+    const result = await this.runner.exec([
+      'im',
+      '+chat-messages-list',
+      '--as',
+      'bot',
+      '--chat-id',
+      parsedReference.chatId,
+      '--order',
+      'asc',
+      '--page-all',
+      '--format',
+      'json',
+    ])
+    if (result.exitCode !== 0) {
+      return false
+    }
+
+    const existingSeen = seenMap[thread.key] ?? [parsedReference.rootId]
+    const seen = new Set<string>(existingSeen)
+    const parsed = JSON.parse(result.stdout || '{}') as Record<string, unknown>
+    const { triggers, hasNewMessages } = this.collectNewTopicTriggers({
+      items: extractBackfillItems(parsed),
+      parsedReference,
+      seen,
+    })
+
+    if (triggers.length > 0) {
+      await this.client.submitTriggers(triggers)
+    }
+    const isChanged = seenMap[thread.key] === undefined || hasNewMessages
+    if (isChanged) {
+      seenMap[thread.key] = [...seen].slice(-200)
+    }
+    return isChanged
+  }
+
+  private findPollableTopicTarget(
+    thread: Thread,
+    eligibleIds: Set<string>,
+  ): { chatId: string, rootId: string } | undefined {
+    const contextSet = new Set(thread.context)
+    const hasOwnEligible = thread.subscriptions.some(id => !contextSet.has(id) && eligibleIds.has(id))
+    return hasOwnEligible ? this.parseTopicThreadRef(thread) : undefined
+  }
+
+  private async pollTopicTargets(
+    threads: Thread[],
+    eligibleIds: Set<string>,
+    seenMap: Record<string, string[]>,
+  ): Promise<boolean> {
+    let isCursorChanged = false
+    for (const thread of threads) {
+      if (this.stopped) {
+        break
+      }
+      const parsedReference = this.findPollableTopicTarget(thread, eligibleIds)
+      if (parsedReference && await this.pollSingleTopic(thread, parsedReference, seenMap)) {
+        isCursorChanged = true
+      }
+    }
+    return isCursorChanged
   }
 
   private scheduleOutboxPoll(): void {
@@ -1062,6 +1369,7 @@ export class FeishuSourceDaemon {
 
   async start(): Promise<void> {
     this.stopped = false
+    await this.detectBotIdentity()
     await this.runStartupBackfill()
 
     try {
@@ -1079,6 +1387,7 @@ export class FeishuSourceDaemon {
     }
 
     this.scheduleOutboxPoll()
+    this.scheduleTopicPoll()
   }
 
   async stop(): Promise<void> {
@@ -1086,6 +1395,10 @@ export class FeishuSourceDaemon {
     if (this.outboxTimer) {
       clearTimeout(this.outboxTimer)
       this.outboxTimer = undefined
+    }
+    if (this.topicPollTimer) {
+      clearTimeout(this.topicPollTimer)
+      this.topicPollTimer = undefined
     }
 
     const active = [...this.consumers]
@@ -1143,6 +1456,37 @@ export class FeishuSourceDaemon {
     }
     finally {
       this.outboxInFlight = false
+    }
+  }
+
+  async pollSubscribedTopicsOnce(): Promise<void> {
+    if (this.stopped || this.topicPollInFlight) {
+      return
+    }
+    this.topicPollInFlight = true
+    try {
+      const [threadsResult, ticketsResult] = await Promise.all([
+        this.client.rpc<{ items: Thread[] }>({ method: 'query', target: 'threads', limit: 200 }),
+        this.client.rpc<{ items: Ticket[] }>({ method: 'query', target: 'tickets', limit: 200 }),
+      ])
+      const nowMs = Date.now()
+      const eligibleIds = new Set(
+        ticketsResult.items.filter(t => this.isTicketEligibleForTopicPoll(t, nowMs)).map(t => t.id),
+      )
+      const cursor = ((await this.client.getCursor('feishu')) as FeishuCursor | null) ?? {}
+      const seenMap = { ...cursor.seenTopicMessages }
+      const isCursorChanged = await this.pollTopicTargets(threadsResult.items, eligibleIds, seenMap)
+      if (isCursorChanged) {
+        await this.client.setCursor('feishu', { ...cursor, seenTopicMessages: seenMap })
+      }
+    }
+    catch (error) {
+      if (!this.stopped) {
+        console.error('[feishu] topic poll failed:', error)
+      }
+    }
+    finally {
+      this.topicPollInFlight = false
     }
   }
 }

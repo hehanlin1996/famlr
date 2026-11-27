@@ -1,5 +1,5 @@
 import type { Assignment, Candidate, Ticket, TicketInput, Trigger } from '../core/index.ts'
-import type { PolicyConfig } from '../store/index.ts'
+import type { PolicyConfig, SourceRecord } from '../store/index.ts'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
@@ -34,14 +34,53 @@ function renderPolicyRules(rules: PolicyConfig['rules']): string[] {
   return lines
 }
 
-function renderPolicySection(policy: PolicyConfig): string {
+function renderSourcePolicies(sourcePolicies: PolicyConfig['sourcePolicies']): string[] {
+  const entries = Object.entries(sourcePolicies)
+  if (entries.length === 0) {
+    return ['- sourcePolicies: default (owner only, unlisted ignored)']
+  }
+  const lines = ['- sourcePolicies:']
+  for (const [source, policy] of entries) {
+    lines.push(
+      `  - ${source}: allowedActors=[${policy.allowedActors.join(', ')}], allowedBots=[${policy.allowedBots.join(', ')}], admissionRows=${Object.keys(policy.admission).length}`,
+    )
+  }
+  return lines
+}
+
+function renderFeishuScopeSummary(sources?: SourceRecord[]): string[] {
+  const feishu = sources?.find(s => s.id === 'feishu')
+  if (!feishu) {
+    return []
+  }
+  const config = feishu.config
+  const otherChats = config.otherChats === 'off' ? 'off' : 'mention_only'
+  const areDirectMessagesEnabled = typeof config.directMessages === 'boolean' ? config.directMessages : true
+  const chatsObject = typeof config.chats === 'object' && config.chats !== null && !Array.isArray(config.chats)
+    ? (config.chats as Record<string, { mode?: string, name?: string }>)
+    : {}
+  const chatEntries = Object.entries(chatsObject).map(
+    ([id, rule]) => `${rule.name ?? id}(${id}): ${rule.mode ?? 'mention_only'}`,
+  )
+  return [
+    `- feishuScope: directMessages=${areDirectMessagesEnabled}, otherChats=${otherChats}`,
+    ...(chatEntries.length > 0 ? [`- feishuChats: ${chatEntries.join('; ')}`] : []),
+  ]
+}
+
+function renderPolicySection(policy: PolicyConfig, sources?: SourceRecord[]): string {
   const lines: string[] = [
     '## Policy & Proactive Rules (from SQLite PolicyConfig)',
     `- paused: ${policy.paused}`,
+    `- acceptMode: ${policy.acceptMode}`,
     `- maxWorkers: ${policy.maxWorkers}`,
     `- defaultMainDriver: ${policy.defaultMainDriver}`,
+    ...(policy.defaultMainModel === undefined ? [] : [`- defaultMainModel: ${policy.defaultMainModel}`]),
     `- defaultExecutorDriver: ${policy.defaultExecutorDriver}`,
+    ...(policy.defaultExecutorModel === undefined ? [] : [`- defaultExecutorModel: ${policy.defaultExecutorModel}`]),
     renderQuietHours(policy.quietHours),
+    ...renderSourcePolicies(policy.sourcePolicies),
+    ...renderFeishuScopeSummary(sources),
     ...renderPolicyRules(policy.rules),
   ]
 
@@ -117,12 +156,12 @@ const DEFAULT_EXECUTOR_FALLBACK = [
 export function composeMainPrompt(
   wikiDirectory: string,
   policy: PolicyConfig,
-  options?: { basePromptPath?: string, famlrHome?: string },
+  options?: { basePromptPath?: string, famlrHome?: string, sources?: SourceRecord[] },
 ): string {
   const base = resolveDefaultPrompt('main.md', DEFAULT_MAIN_FALLBACK, options?.basePromptPath)
   const paths = renderWorkspacePaths(wikiDirectory, options?.famlrHome)
   const wiki = renderWikiIdentity(wikiDirectory)
-  const policyText = renderPolicySection(policy)
+  const policyText = renderPolicySection(policy, options?.sources)
   return [base, paths, wiki, policyText].filter(Boolean).join('\n\n')
 }
 
@@ -166,7 +205,15 @@ export function formatCandidateEnvelope(candidate: Candidate, triggers: Trigger[
   if (triggers.length > 0) {
     lines.push('triggers:')
     for (const t of triggers) {
-      lines.push(`- [${t.id}] source=${t.source} isOwner=${t.isOwner} at=${t.at}: ${t.text}`)
+      const details = [
+        `source=${t.source}`,
+        `isOwner=${t.isOwner}`,
+        `human=${t.human ?? true}`,
+        ...(t.addressed === undefined ? [] : [`addressed=${t.addressed}`]),
+        ...(t.scope === undefined ? [] : [`scope=${t.scope}`]),
+        `at=${t.at}`,
+      ].join(' ')
+      lines.push(`- [${t.id}] ${details}: ${t.text}`)
     }
   }
 

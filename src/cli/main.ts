@@ -34,7 +34,7 @@ Usage:
   famlr [--home <dir>] <command> [options]
 
 Commands:
-  init [--owner-open-id <ou_xxx>] [--enable-feishu]
+  init [--owner-open-id <ou_xxx>] [--enable-feishu] [--lark-profile <profile>]
   daemon <start [--foreground] | stop | restart | status>
   send "<message>" [--thread <id>] [--wait | --no-wait] [--timeout <ms>]
   tickets [list | show <id> | stop <id> | retry <id>]
@@ -73,8 +73,9 @@ function getFlagValue(arguments_: string[], flag: string): string | undefined {
 async function handleInitCommand(famlrHome: string, sub: string | undefined, tail: string[]): Promise<number> {
   const allArguments = [sub, ...tail].filter((x): x is string => Boolean(x))
   const ownerOpenId = getFlagValue(allArguments, '--owner-open-id')
+  const larkCliProfile = getFlagValue(allArguments, '--lark-profile')
   const enableFeishu = allArguments.includes('--enable-feishu') ? true : undefined
-  const result = await initFamlrHome(famlrHome, { ownerOpenId, enableFeishu })
+  const result = await initFamlrHome(famlrHome, { ownerOpenId, enableFeishu, larkCliProfile })
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
   return 0
 }

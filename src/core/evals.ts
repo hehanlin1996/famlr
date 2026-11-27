@@ -1,4 +1,4 @@
-import type { Assignment, Decision, Thread, Ticket, Trigger } from './model.ts'
+import type { Assignment, Decision, Mandate, Thread, Ticket, Trigger } from './model.ts'
 import type { PartDependencies } from './part.ts'
 import type { Candidate } from './ports.ts'
 import type { Reason, ReasonCode } from './reasons.ts'
@@ -10,7 +10,7 @@ import {
   latestAssignment,
   runningAssignment,
 } from './model.ts'
-import { effectiveModeForTrigger, enqueueForEval, updateDisposition } from './part.ts'
+import { effectiveModeForTrigger, enqueueForEval, hasOwnThreadTickets, updateDisposition } from './part.ts'
 
 export type DecisionOutcome
   = | {
@@ -105,6 +105,25 @@ export class Evals {
     this.deps.repo.threads.save(freshThread)
   }
 
+  private buildPendingEvaluationFields(triggerId: string): Partial<NonNullable<Thread['evaluating']>> {
+    const firstTrigger = this.deps.repo.triggers.get(triggerId)
+    if (!firstTrigger) {
+      return {}
+    }
+    const gate = this.deps.policy.gate(firstTrigger, {
+      hasOwnTickets: hasOwnThreadTickets(this.deps, firstTrigger.threads),
+    })
+    if (!gate.allow) {
+      return {}
+    }
+    return {
+      ...(gate.strength !== undefined && { strength: gate.strength }),
+      ...(gate.basis !== undefined && { basis: gate.basis }),
+      ...(gate.cell !== undefined && { cell: gate.cell }),
+      ...(gate.scope !== undefined && { scope: gate.scope }),
+    }
+  }
+
   private promotePending(thread: Thread, now: string): void {
     if (thread.pending.length === 0) {
       return
@@ -120,6 +139,8 @@ export class Evals {
       startedAt: now,
       deadlineAt: new Date(deadlineMs).toISOString(),
       attempts: 0,
+      policyRevision: this.deps.policy.policyRevision(),
+      ...this.buildPendingEvaluationFields(triggerIds[0]),
     }
     for (const tid of triggerIds) {
       updateDisposition(this.deps, { triggerId: tid, patch: { evalId }, at: now })
@@ -133,31 +154,69 @@ export class Evals {
     })
   }
 
-  private buildAcceptDecision(options: {
-    thread: Thread
+  private buildMandateForAccept(options: {
     event_: NonNullable<Thread['evaluating']>
     trigger: Trigger
+    strength: NonNullable<Trigger['strength']>
+    matchedRules: string[]
+    now: string
+  }): Mandate {
+    const { event_, trigger, strength, matchedRules, now } = options
+    return {
+      policyRevision: event_.policyRevision ?? this.deps.policy.policyRevision(),
+      source: trigger.source,
+      scope: event_.scope ?? trigger.scope ?? 'default',
+      ...(Object.keys(trigger.meta).length > 0 && { scopeMeta: { ...trigger.meta } }),
+      ...(event_.cell !== undefined && { cell: event_.cell }),
+      strength,
+      basis: event_.basis ?? (trigger.isOwner ? 'owner' : 'listed'),
+      actorId: trigger.actor.id,
+      matchedRules,
+      at: now,
+    }
+  }
+
+  private guardInferredAccept(options: {
+    event_: NonNullable<Thread['evaluating']>
+    trigger: Trigger
+    strength: NonNullable<Trigger['strength']>
+    matchedRules: string[]
     outcome: Extract<DecisionOutcome, { kind: 'accept' }>
     now: string
-  }): Decision {
-    const { thread, event_, trigger, outcome, now } = options
+  }): Decision | undefined {
+    const { event_, trigger, strength, matchedRules, outcome, now } = options
     if (effectiveModeForTrigger(this.deps, trigger) === 'observe') {
       return {
         id: key('dec', event_.id),
         evalId: event_.id,
-        threadKey: thread.key,
+        threadKey: event_.threadKey,
         kind: 'would_accept',
-        matchedRules: outcome.matchedRules ?? [],
+        matchedRules,
         reasons: outcome.reasons ?? [{ code: 'would_accept' }],
         at: now,
       }
     }
+    if (strength === 'inferred' && !this.deps.policy.admitsInferred(matchedRules)) {
+      return {
+        id: key('dec', event_.id),
+        evalId: event_.id,
+        threadKey: event_.threadKey,
+        kind: 'ignore',
+        matchedRules,
+        reasons: [{ code: 'no_rule_matched', detail: 'Inferred accept requires enabled matching rules' }],
+        at: now,
+      }
+    }
+    return undefined
+  }
 
-    const ticket = this.tickets.createFromTrigger(trigger, event_.triggerIds, {
-      title: outcome.title,
-      scope: outcome.scope,
-      slug: outcome.slug,
-    })
+  private enqueueAcceptAssignment(options: {
+    ticket: Ticket
+    trigger: Trigger
+    outcome: Extract<DecisionOutcome, { kind: 'accept' }>
+    now: string
+  }): void {
+    const { ticket, trigger, outcome, now } = options
     const assignment: Assignment = {
       id: key('asg', ticket.id, '1', now),
       state: 'queued',
@@ -179,17 +238,78 @@ export class Evals {
     }
 
     this.deps.executor.startTicket(ticket.id, assignment.id)
+  }
+
+  private buildAcceptDecision(options: {
+    thread: Thread
+    event_: NonNullable<Thread['evaluating']>
+    trigger: Trigger
+    outcome: Extract<DecisionOutcome, { kind: 'accept' }>
+    now: string
+  }): Decision {
+    const { thread, event_, trigger, outcome, now } = options
+    const strength = event_.strength ?? trigger.strength
+    const matchedRules = outcome.matchedRules ?? []
+    const blocked = this.guardInferredAccept({ event_, trigger, strength, matchedRules, outcome, now })
+    if (blocked) {
+      return blocked
+    }
+
+    const mandate = this.buildMandateForAccept({ event_, trigger, strength, matchedRules, now })
+    const ticket = this.tickets.createFromTrigger(trigger, event_.triggerIds, {
+      title: outcome.title,
+      scope: outcome.scope,
+      slug: outcome.slug,
+      mandate,
+    })
+    this.enqueueAcceptAssignment({ ticket, trigger, outcome, now })
 
     return {
       id: key('dec', event_.id),
       evalId: event_.id,
       threadKey: thread.key,
       kind: 'accept',
-      matchedRules: outcome.matchedRules ?? [],
+      matchedRules,
       reasons: outcome.reasons ?? [{ code: 'accepted' }],
       ticketId: ticket.id,
       at: now,
     }
+  }
+
+  private guardInferredOutcome(options: {
+    event_: NonNullable<Thread['evaluating']>
+    trigger: Trigger
+    outcome: DecisionOutcome
+    now: string
+  }): Decision | undefined {
+    const { event_, trigger, outcome, now } = options
+    const strength = event_.strength ?? trigger.strength
+    if (strength !== 'inferred') {
+      return undefined
+    }
+    if (outcome.kind === 'direct_reply') {
+      return {
+        id: key('dec', event_.id),
+        evalId: event_.id,
+        threadKey: event_.threadKey,
+        kind: 'ignore',
+        matchedRules: outcome.matchedRules ?? [],
+        reasons: [{ code: 'inferred_cannot_reply', detail: 'Inferred candidates cannot send direct replies' }],
+        at: now,
+      }
+    }
+    if (outcome.kind === 'stop') {
+      return {
+        id: key('dec', event_.id),
+        evalId: event_.id,
+        threadKey: event_.threadKey,
+        kind: 'ignore',
+        matchedRules: outcome.matchedRules ?? [],
+        reasons: [{ code: 'stop_not_explicit', detail: 'Inferred candidates cannot stop tickets' }],
+        at: now,
+      }
+    }
+    return undefined
   }
 
   private buildDecision(options: {
@@ -200,6 +320,10 @@ export class Evals {
     now: string
   }): Decision {
     const { thread, event_, trigger, outcome, now } = options
+    const blocked = this.guardInferredOutcome({ event_, trigger, outcome, now })
+    if (blocked) {
+      return blocked
+    }
     if (outcome.kind === 'direct_reply') {
       if (trigger.channel !== undefined) {
         this.replies.send({
@@ -276,6 +400,27 @@ export class Evals {
     return trigger
   }
 
+  private reassessForPolicyChange(thread: Thread, event_: NonNullable<Thread['evaluating']>, now: string): Decision {
+    const decision: Decision = {
+      id: key('dec', event_.id),
+      evalId: event_.id,
+      threadKey: thread.key,
+      kind: 'unavailable',
+      matchedRules: [],
+      reasons: [{ code: 'policy_changed', detail: 'Policy changed during evaluation; re-evaluating' }],
+      at: now,
+    }
+    this.deps.repo.decisions.save(decision)
+    thread.pending = [
+      ...event_.triggerIds,
+      ...thread.pending.filter(id => !event_.triggerIds.includes(id)),
+    ]
+    this.deps.repo.threads.save(thread)
+    this.settleEval(thread, decision, now)
+    this.deps.assessor.cancel(event_.id)
+    return decision
+  }
+
   private deliverOrResumeAttached(ticketId: string, updated: Ticket, inputId: string): void {
     if (runningAssignment(updated)) {
       this.deps.executor.deliverInputs(ticketId, [inputId])
@@ -295,6 +440,67 @@ export class Evals {
     }
   }
 
+  private isAssessorExtendingDeadline(
+    event_: NonNullable<Thread['evaluating']>,
+    nowMs: number,
+    evalTimeoutMs: number,
+  ): boolean {
+    const hardMaxMs = Math.max(evalTimeoutMs * 6, 600_000)
+    return event_.attempts >= 1
+      && this.deps.assessor.isBusy?.() === true
+      && nowMs - Date.parse(event_.startedAt) < hardMaxMs
+  }
+
+  private evaluateThreadDue(options: {
+    thread: Thread
+    nowString: string
+    nowMs: number
+    isPaused: boolean
+    shiftMs: number
+    evalTimeoutMs: number
+  }): void {
+    const { thread, nowString, nowMs, isPaused, shiftMs, evalTimeoutMs } = options
+    const event_ = thread.evaluating
+    if (event_ === undefined || (event_.finishedAt !== undefined && event_.finishedAt !== '')) {
+      return
+    }
+    if (isPaused) {
+      const currentDeadlineMs = Date.parse(event_.deadlineAt)
+      const targetMs = Math.max(currentDeadlineMs, nowMs + shiftMs)
+      event_.deadlineAt = new Date(targetMs).toISOString()
+      this.deps.repo.threads.save(thread)
+      return
+    }
+    if (Date.parse(event_.deadlineAt) > nowMs) {
+      return
+    }
+    if (this.isAssessorExtendingDeadline(event_, nowMs, evalTimeoutMs)) {
+      event_.deadlineAt = new Date(nowMs + evalTimeoutMs).toISOString()
+      this.deps.repo.threads.save(thread)
+      return
+    }
+    if (event_.attempts < 2) {
+      const candidate = this.buildCandidate(event_)
+      event_.attempts += 1
+      event_.deadlineAt = new Date(nowMs + evalTimeoutMs).toISOString()
+      this.deps.repo.threads.save(thread)
+      this.deps.assessor.enqueue({ ...candidate, deadlineAt: event_.deadlineAt })
+      return
+    }
+    const decision: Decision = {
+      id: key('dec', event_.id),
+      evalId: event_.id,
+      threadKey: thread.key,
+      kind: 'unavailable',
+      matchedRules: [],
+      reasons: [{ code: 'timeout' }],
+      at: nowString,
+    }
+    this.deps.repo.decisions.save(decision)
+    this.settleEval(thread, decision, nowString)
+    this.deps.assessor.cancel(event_.id)
+  }
+
   evaluateDue(): void {
     const nowString = isoTime(this.deps.now())
     const nowMs = Date.parse(nowString)
@@ -304,44 +510,14 @@ export class Evals {
     const evalTimeoutMs = typeof rawTimeout === 'function' ? rawTimeout() : rawTimeout
 
     for (const thread of this.deps.repo.threads.list()) {
-      const event_ = thread.evaluating
-      if (event_ === undefined || (event_.finishedAt !== undefined && event_.finishedAt !== '')) {
-        continue
-      }
-
-      if (isPaused) {
-        const currentDeadlineMs = Date.parse(event_.deadlineAt)
-        const targetMs = Math.max(currentDeadlineMs, nowMs + shiftMs)
-        event_.deadlineAt = new Date(targetMs).toISOString()
-        this.deps.repo.threads.save(thread)
-        continue
-      }
-
-      if (Date.parse(event_.deadlineAt) > nowMs) {
-        continue
-      }
-
-      if (event_.attempts < 2) {
-        const candidate = this.buildCandidate(event_)
-        event_.attempts += 1
-        event_.deadlineAt = new Date(nowMs + evalTimeoutMs).toISOString()
-        this.deps.repo.threads.save(thread)
-        this.deps.assessor.enqueue({ ...candidate, deadlineAt: event_.deadlineAt })
-      }
-      else {
-        const decision: Decision = {
-          id: key('dec', event_.id),
-          evalId: event_.id,
-          threadKey: thread.key,
-          kind: 'unavailable',
-          matchedRules: [],
-          reasons: [{ code: 'timeout' }],
-          at: nowString,
-        }
-        this.deps.repo.decisions.save(decision)
-        this.settleEval(thread, decision, nowString)
-        this.deps.assessor.cancel(event_.id)
-      }
+      this.evaluateThreadDue({
+        thread,
+        nowString,
+        nowMs,
+        isPaused,
+        shiftMs,
+        evalTimeoutMs,
+      })
     }
   }
 
@@ -364,6 +540,20 @@ export class Evals {
     }
   }
 
+  policyChanged(): void {
+    const currentRevision = this.deps.policy.policyRevision()
+    const now = isoTime(this.deps.now())
+    for (const thread of this.deps.repo.threads.list()) {
+      const event_ = thread.evaluating
+      if (event_ === undefined || (event_.finishedAt !== undefined && event_.finishedAt !== '')) {
+        continue
+      }
+      if (event_.policyRevision !== undefined && event_.policyRevision !== currentRevision) {
+        this.reassessForPolicyChange(thread, event_, now)
+      }
+    }
+  }
+
   decide(triggerId: string, outcome: DecisionOutcome): Decision {
     const trigger = this.deps.repo.triggers.get(triggerId)
     if (!trigger) {
@@ -376,6 +566,10 @@ export class Evals {
     }
 
     const now = isoTime(this.deps.now())
+    if (event_.policyRevision !== undefined && event_.policyRevision !== this.deps.policy.policyRevision()) {
+      return this.reassessForPolicyChange(thread, event_, now)
+    }
+
     const decision = this.buildDecision({ thread, event_, trigger, outcome, now })
 
     this.deps.repo.decisions.save(decision)

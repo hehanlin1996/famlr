@@ -81,9 +81,9 @@ describe('core primitives, followupOwners, ticketStage, and MemoryRepositories',
     repo.triggers.saveDisposition('tr_1', { fanout: ['tk_1'], at: tk.updatedAt })
     repo.triggers.saveDisposition('tr_hb', { handbacks: ['tk_1'], at: tk.updatedAt })
 
-    expect(followupOwners({ id: 'tr_1', isOwner: true, threads: [{ source: 'feishu', id: 'c1:m1' }] }, repo)).toEqual(['tk_1'])
-    expect(followupOwners({ id: 'tr_1', isOwner: false, threads: [{ source: 'feishu', id: 'c1:m1' }] }, repo)).toEqual([])
-    expect(followupOwners({ id: 'tr_hb', isOwner: true, threads: [{ source: 'feishu', id: 'c1:m1' }] }, repo)).toEqual([])
+    expect(followupOwners({ id: 'tr_1', human: true, threads: [{ source: 'feishu', id: 'c1:m1' }] }, repo)).toEqual(['tk_1'])
+    expect(followupOwners({ id: 'tr_1', human: false, threads: [{ source: 'feishu', id: 'c1:m1' }] }, repo)).toEqual([])
+    expect(followupOwners({ id: 'tr_hb', human: true, threads: [{ source: 'feishu', id: 'c1:m1' }] }, repo)).toEqual([])
   })
 
   it('ranks ticketStage strictly in precedence order and computes canRetry and predicates', () => {

@@ -9,7 +9,7 @@ import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BusClient } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
-import { Engine, key } from '../../src/core/index.ts'
+import { Engine, key, threadKey } from '../../src/core/index.ts'
 import {
   FeishuSourceConfigSchema,
   FeishuSourceDaemon,
@@ -133,8 +133,13 @@ function makeTestEnvironment() {
     repo: store,
     policy: {
       sourceMode: s => getPolicyView().sourceMode(s),
+      policyRevision: () => getPolicyView().policyRevision(),
       isOwner: a => getPolicyView().isOwner(a),
-      gate: t => getPolicyView().gate(t),
+      canControlTicket: (a, t) => getPolicyView().canControlTicket(a, t),
+      resolveScope: (s, m) => getPolicyView().resolveScope(s, m),
+      gate: (t, c) => getPolicyView().gate(t, c),
+      admitsInferred: r => getPolicyView().admitsInferred(r),
+      revalidate: (m, a) => getPolicyView().revalidate(m, a),
       isPaused: () => getPolicyView().isPaused(),
       maxConcurrentExecutors: () => getPolicyView().maxConcurrentExecutors(),
     },
@@ -164,24 +169,26 @@ describe('feishu source', () => {
       allowedChats: ['oc_chat_1'],
     })
 
-    // 1. sender_type === 'bot' is dropped
-    expect(
-      normalizeFeishuMessageEvent(
-        {
-          event: {
-            sender: { sender_id: { open_id: 'ou_someone' }, sender_type: 'bot' },
-            message: {
-              message_id: 'om_1',
-              chat_id: 'oc_chat_1',
-              message_type: 'text',
-              content: '{"text":"echo"}',
-              create_time: '1700000000000',
-            },
+    // 1. External bot passes through with human: false (filtered at PolicyView allowedBots gate, not Source)
+    const externalBotTrigger = normalizeFeishuMessageEvent(
+      {
+        event: {
+          sender: { sender_id: { open_id: 'ou_other_bot', app_id: 'cli_other_bot' }, sender_type: 'app' },
+          message: {
+            message_id: 'om_1',
+            chat_id: 'oc_chat_1',
+            chat_type: 'group',
+            message_type: 'text',
+            content: '{"text":"CI failed"}',
+            create_time: '1700000000000',
           },
         },
-        config,
-      ),
-    ).toBeUndefined()
+      },
+      config,
+    )
+    expect(externalBotTrigger).toBeDefined()
+    expect(externalBotTrigger!.human).toBe(false)
+    expect(externalBotTrigger!.isOwner).toBe(false)
 
     // 2. sender_id === botOpenId is dropped even if sender_type is user
     expect(
@@ -273,7 +280,7 @@ describe('feishu source', () => {
     })
   })
 
-  it('normalizeFeishuCardAction rejects non-owner clicks and translates owner actions', () => {
+  it('normalizeFeishuCardAction forwards operator actor for Bus-side auth and translates actions', () => {
     const config = FeishuSourceConfigSchema.parse({
       larkCliProfile: 'cli_test_profile_001',
       ownerOpenId: 'ou_owner',
@@ -281,7 +288,7 @@ describe('feishu source', () => {
     })
     expect(config.larkCliProfile).toBe('cli_test_profile_001')
 
-    // Non-owner click rejected
+    // Non-owner click forwards operator actor for Bus-side PolicyView.canControlTicket check
     expect(
       normalizeFeishuCardAction(
         {
@@ -293,7 +300,7 @@ describe('feishu source', () => {
         },
         config,
       ),
-    ).toBeUndefined()
+    ).toEqual({ kind: 'stop_ticket', ticketId: 'tkt_1', actor: { source: 'feishu', id: 'ou_other' } })
 
     // Owner stop_ticket
     expect(
@@ -307,7 +314,7 @@ describe('feishu source', () => {
         },
         config,
       ),
-    ).toEqual({ kind: 'stop_ticket', ticketId: 'tkt_1' })
+    ).toEqual({ kind: 'stop_ticket', ticketId: 'tkt_1', actor: { source: 'feishu', id: 'ou_owner' } })
 
     // Owner retry_ticket
     expect(
@@ -321,7 +328,7 @@ describe('feishu source', () => {
         },
         config,
       ),
-    ).toEqual({ kind: 'retry_ticket', ticketId: 'tkt_2' })
+    ).toEqual({ kind: 'retry_ticket', ticketId: 'tkt_2', actor: { source: 'feishu', id: 'ou_owner' } })
 
     // Owner custom reply action -> Trigger
     const customAction = normalizeFeishuCardAction(
@@ -705,5 +712,151 @@ describe('feishu source', () => {
       call.handle.stdin.destroy()
     }
     await expect(daemon.stop()).resolves.toBeUndefined()
+  })
+
+  it('normalizes group mentions (@_user_1 -> @Name, @_all ignored), auto-detects botOpenId into cursor, and polls subscribed topics', async () => {
+    const config = FeishuSourceConfigSchema.parse({
+      ownerOpenId: 'ou_owner',
+      botOpenId: 'ou_watchman',
+      otherChats: 'mention_only',
+    })
+
+    const mentionedTrigger = normalizeFeishuMessageEvent(
+      {
+        event: {
+          sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+          message: {
+            message_id: 'om_grp_1',
+            chat_id: 'oc_new_grp',
+            chat_type: 'group',
+            message_type: 'text',
+            content: '{"text":"@_user_1 please check @_all"}',
+            mentions: [
+              { key: '@_user_1', id: { open_id: 'ou_watchman' }, name: 'Agent Watchman' },
+              { key: '@_all', id: { open_id: 'all' }, name: 'All' },
+            ],
+            create_time: '1700000005000',
+          },
+        },
+      },
+      config,
+    )
+    expect(mentionedTrigger?.addressed).toBe('mention')
+    expect(mentionedTrigger?.scope).toBe('other_chats')
+    expect(mentionedTrigger?.text).toBe('@Agent Watchman please check @_all')
+
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
+    store.sources.save({
+      id: 'feishu',
+      title: 'Feishu',
+      kind: 'daemon',
+      command: 'famlr internal source-feishu',
+      mode: 'auto',
+      config: { ownerOpenId: 'ou_owner', otherChats: 'mention_only' },
+      enabled: true,
+    })
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    // Seed a subscribed group ticket on oc_new_grp:om_grp_1
+    const ticket = store.tickets.get('tkt_poll_1') ?? {
+      id: 'tkt_poll_1',
+      slug: 'poll-1',
+      title: 'Poll test',
+      scope: 'Scope',
+      origin: { triggerId: 'tr_0', triggerIds: ['tr_0'] },
+      channels: [{ source: 'feishu', thread: { source: 'feishu', id: 'oc_new_grp:om_grp_1' } }],
+      inputs: [],
+      undelivered: [],
+      assignments: [{ id: 'asg_1', state: 'running', createdAt: '2026-11-27T10:00:00.000Z' }],
+      createdAt: '2026-11-27T10:00:00.000Z',
+      updatedAt: '2026-11-27T10:00:00.000Z',
+    }
+    const grpThreadKey = threadKey({ source: 'feishu', id: 'oc_new_grp:om_grp_1' })
+    store.tickets.save(ticket)
+    store.threads.save({
+      key: grpThreadKey,
+      ref: { source: 'feishu', id: 'oc_new_grp:om_grp_1' },
+      createdAt: '2026-11-27T10:00:00.000Z',
+      subscriptions: [ticket.id],
+      pending: [],
+      meta: {},
+    })
+
+    const runner = new MockLarkRunner()
+    runner.execHandler = (arguments_) => {
+      if (arguments_[0] === 'api' && arguments_[2] === '/open-apis/bot/v3/info') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ bot: { open_id: 'ou_watchman', app_id: 'cli_watchman' } }),
+          stderr: '',
+        }
+      }
+      if (arguments_[0] === 'im' && arguments_[1] === '+chat-messages-list') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            messages: [
+              {
+                message_id: 'om_grp_1',
+                chat_id: 'oc_new_grp',
+                chat_type: 'group',
+                sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+                message_type: 'text',
+                content: '{"text":"root"}',
+                create_time: '1700000005000',
+              },
+              {
+                message_id: 'om_grp_reply_2',
+                root_id: 'om_grp_1',
+                chat_id: 'oc_new_grp',
+                chat_type: 'group',
+                sender: { sender_id: { open_id: 'ou_teammate' }, sender_type: 'user' },
+                message_type: 'text',
+                content: '{"text":"unmentioned topic followup"}',
+                create_time: '1700000006000',
+              },
+            ],
+          }),
+          stderr: '',
+        }
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ messages: [] }), stderr: '' }
+    }
+
+    const client = new BusClient(socketPath)
+    const daemon = new FeishuSourceDaemon({
+      client,
+      config: FeishuSourceConfigSchema.parse({
+        ownerOpenId: 'ou_owner',
+        otherChats: 'mention_only',
+        topicPollIntervalMs: 0,
+      }),
+      runner,
+      outboxPollMs: 60_000,
+    })
+    cleanups.push(async () => daemon.stop())
+
+    await daemon.start()
+    await daemon.pollSubscribedTopicsOnce()
+
+    const cursor = await client.getCursor('feishu') as { botOpenId?: string, seenTopicMessages?: Record<string, string[]> }
+    expect(cursor.botOpenId).toBe('ou_watchman')
+    expect(cursor.seenTopicMessages?.[grpThreadKey]).toContain('om_grp_reply_2')
+
+    const updatedTicket = store.tickets.get('tkt_poll_1')!
+    expect(updatedTicket.inputs.some(input => input.text === 'unmentioned topic followup')).toBe(true)
   })
 })

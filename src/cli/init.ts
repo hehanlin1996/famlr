@@ -11,6 +11,7 @@ import { openSqliteStore, PolicyConfigSchema } from '../store/index.ts'
 export interface InitFamlrHomeOptions {
   ownerOpenId?: string
   enableFeishu?: boolean
+  larkCliProfile?: string
   probeBins?: boolean
   now?: () => string
 }
@@ -158,10 +159,82 @@ function seedPolicyVersion(
   return policyEntry.revision
 }
 
+interface ProbedFeishuIdentity {
+  ownerOpenId?: string
+  botOpenId?: string
+}
+
+function runLarkJsonProbe(
+  larkBin: string,
+  profile: string | undefined,
+  arguments_: string[],
+): Record<string, unknown> | undefined {
+  try {
+    const profileArguments = profile !== undefined && profile !== '' ? ['--profile', profile] : []
+    const stdout = execFileSync(larkBin, [...profileArguments, ...arguments_], {
+      encoding: 'utf8',
+      timeout: 5000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    const parsed = JSON.parse(stdout) as unknown
+    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined
+  }
+  catch {
+    return undefined
+  }
+}
+
+function readNonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+function probeOwnerFromAuthStatus(larkBin: string, profile: string | undefined): string | undefined {
+  const authData = runLarkJsonProbe(larkBin, profile, ['auth', 'status'])
+  const user = authData?.user as Record<string, unknown> | undefined
+  return readNonEmptyString(user?.openId)
+    ?? readNonEmptyString(user?.open_id)
+    ?? readNonEmptyString(authData?.open_id)
+}
+
+function probeBotFromInfo(larkBin: string, profile: string | undefined): string | undefined {
+  const botData = runLarkJsonProbe(larkBin, profile, ['api', 'GET', '/open-apis/bot/v3/info', '--as', 'bot'])
+  const nestedData = botData?.data as Record<string, unknown> | undefined
+  const botRecord = (botData?.bot ?? nestedData?.bot ?? botData) as Record<string, unknown> | undefined
+  return readNonEmptyString(botRecord?.open_id)
+}
+
+function probeFeishuIdentity(options: InitFamlrHomeOptions): ProbedFeishuIdentity {
+  if (options.enableFeishu !== true || options.probeBins === false) {
+    return {}
+  }
+  const larkBin = resolveExecutable('lark-cli')
+  if (larkBin === undefined) {
+    return {}
+  }
+  const ownerOpenId = readNonEmptyString(options.ownerOpenId)
+    ?? probeOwnerFromAuthStatus(larkBin, options.larkCliProfile)
+  const botOpenId = probeBotFromInfo(larkBin, options.larkCliProfile)
+  return { ownerOpenId, botOpenId }
+}
+
+function buildFeishuConfigPatch(
+  options: InitFamlrHomeOptions,
+  identity: ProbedFeishuIdentity,
+): Record<string, unknown> {
+  const profile = readNonEmptyString(options.larkCliProfile)
+  return {
+    ...(identity.ownerOpenId !== undefined && { ownerOpenId: identity.ownerOpenId }),
+    ...(identity.botOpenId !== undefined && { botOpenId: identity.botOpenId }),
+    ...(profile !== undefined && { larkCliProfile: profile }),
+  }
+}
+
 function seedSources(
   store: ReturnType<typeof openSqliteStore>,
   options: InitFamlrHomeOptions,
-  ownerOpenId: string | undefined,
+  identity: ProbedFeishuIdentity,
 ): void {
   if (!store.sources.get('local')) {
     store.sources.save(createDefaultLocalSourceRecord())
@@ -172,14 +245,13 @@ function seedSources(
 
   const existingFeishu = store.sources.get('feishu')
   const baseFeishu = existingFeishu ?? createDefaultFeishuSourceRecord()
+  const configPatch = buildFeishuConfigPatch(options, identity)
   const nextFeishu: SourceRecord = {
     ...baseFeishu,
     enabled: options.enableFeishu ?? baseFeishu.enabled,
-    config: ownerOpenId === undefined
-      ? baseFeishu.config
-      : { ...baseFeishu.config, ownerOpenId },
+    config: { ...baseFeishu.config, ...configPatch },
   }
-  const hasFeishuOverrides = options.enableFeishu !== undefined || ownerOpenId !== undefined
+  const hasFeishuOverrides = options.enableFeishu !== undefined || Object.keys(configPatch).length > 0
   if (!existingFeishu || hasFeishuOverrides) {
     store.sources.save(nextFeishu)
   }
@@ -189,13 +261,15 @@ function seedInitialStore(
   databasePath: string,
   options: InitFamlrHomeOptions,
 ): { policyRevision: number, sources: string[] } {
-  const ownerOpenId = options.ownerOpenId !== undefined && options.ownerOpenId !== ''
-    ? options.ownerOpenId
-    : undefined
+  const probed = probeFeishuIdentity(options)
+  const ownerOpenId
+    = options.ownerOpenId !== undefined && options.ownerOpenId !== ''
+      ? options.ownerOpenId
+      : probed.ownerOpenId
   const store = openSqliteStore(databasePath)
   try {
     const policyRevision = seedPolicyVersion(store, ownerOpenId)
-    seedSources(store, options, ownerOpenId)
+    seedSources(store, options, { ownerOpenId, botOpenId: probed.botOpenId })
 
     return {
       policyRevision,

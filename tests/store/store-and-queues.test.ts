@@ -227,14 +227,155 @@ describe('sQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
         }),
       ],
     ])
-    const view = buildPolicyView(v4.value, sources)
+    const view = buildPolicyView(v4.value, sources, v4.revision)
     expect(view.isPaused()).toBe(false)
+    expect(view.policyRevision()).toBe(4)
     expect(view.isOwner({ source: 'feishu', id: 'ou_owner' })).toBe(true)
     expect(view.isOwner({ source: 'feishu', id: 'ou_other' })).toBe(false)
     expect(view.sourceMode('feishu')).toBe('auto')
     expect(view.sourceMode('unknown')).toBe('off')
     expect(view.maxConcurrentExecutors()).toBe(3)
-    expect(view.gate(makeTrigger('tr_1'))).toEqual({ allow: true, mode: 'auto' })
+    expect(view.gate(makeTrigger('tr_1', { addressed: 'direct', meta: { direct: true } }))).toMatchObject({
+      allow: true,
+      mode: 'auto',
+      strength: 'explicit',
+      basis: 'owner',
+    })
+  })
+
+  it('enforces DSH 3-cell admission matrix, cron bypass of observe, allowedBots, and revalidate', () => {
+    const policy = PolicyConfigSchema.parse({
+      ownerOpenId: 'ou_owner',
+      acceptMode: 'observe',
+      rules: [{ id: 'ci-fix', enabled: true, pattern: 'fix', action: 'auto' }],
+      sourcePolicies: {
+        feishu: {
+          allowedActors: ['ou_teammate'],
+          allowedBots: ['cli_ci_bot'],
+          admission: {
+            oc_open_grp: {
+              listedUnaddressed: 'inferred',
+              unlistedAddressed: 'explicit',
+              unlistedUnaddressed: 'ignore',
+            },
+          },
+        },
+      },
+    })
+    const sources = new Map<string, SourceRecord>([
+      [
+        'cron',
+        SourceRecordSchema.parse({
+          id: 'cron',
+          title: 'Cron',
+          kind: 'interval',
+          mode: 'auto',
+          enabled: true,
+        }),
+      ],
+      [
+        'feishu',
+        SourceRecordSchema.parse({
+          id: 'feishu',
+          title: 'Feishu',
+          kind: 'daemon',
+          mode: 'auto',
+          enabled: true,
+          config: {
+            directMessages: true,
+            otherChats: 'mention_only',
+            chats: {
+              oc_open_grp: { mode: 'all_messages' },
+              oc_mention_grp: { mode: 'mention_only' },
+            },
+          },
+        }),
+      ],
+    ])
+
+    const view = buildPolicyView(policy, sources, 2)
+
+    // Built-in cron stays explicit even when acceptMode is 'observe'
+    expect(view.gate(makeTrigger('cron_1', {
+      source: 'cron',
+      actor: { source: 'cron', id: 'cron' },
+      isOwner: true,
+      addressed: undefined,
+    }))).toMatchObject({ allow: true, mode: 'auto', strength: 'explicit', basis: 'owner' })
+
+    // Unlisted member @bot in other_chats -> ignored by default
+    expect(view.gate(makeTrigger('tr_stranger', {
+      actor: { source: 'feishu', id: 'ou_stranger' },
+      isOwner: false,
+      addressed: 'mention',
+      meta: { chatId: 'oc_new_grp' },
+    }))).toMatchObject({ allow: false })
+
+    // Unlisted member @bot in oc_open_grp (unlistedAddressed: 'explicit') -> explicit!
+    expect(view.gate(makeTrigger('tr_open', {
+      actor: { source: 'feishu', id: 'ou_stranger' },
+      isOwner: false,
+      addressed: 'mention',
+      meta: { chatId: 'oc_open_grp' },
+    }))).toMatchObject({
+      allow: true,
+      mode: 'auto',
+      strength: 'explicit',
+      basis: 'admission_cell',
+      cell: 'unlistedAddressed',
+    })
+
+    // Allowed bot in all_messages group -> inferred in observe mode
+    expect(view.gate(makeTrigger('tr_bot', {
+      actor: { source: 'feishu', id: 'cli_ci_bot' },
+      isOwner: false,
+      human: false,
+      strength: 'inferred',
+      meta: { chatId: 'oc_open_grp' },
+    }))).toMatchObject({ allow: true, mode: 'observe', strength: 'inferred', basis: 'bot' })
+
+    // Participating thread follow-up after handback: listed without @bot -> explicit
+    expect(view.gate(makeTrigger('tr_hb', {
+      actor: { source: 'feishu', id: 'ou_teammate' },
+      isOwner: false,
+      addressed: undefined,
+      meta: { chatId: 'oc_mention_grp' },
+    }), { hasOwnTickets: true })).toMatchObject({
+      allow: true,
+      mode: 'auto',
+      strength: 'explicit',
+      basis: 'followup',
+    })
+
+    // Revalidate: other_chats ticket promoted into chats[oc_new_grp] while otherChats turned off -> still valid!
+    const migratedView = buildPolicyView(
+      policy,
+      new Map([
+        ['feishu', SourceRecordSchema.parse({
+          id: 'feishu',
+          title: 'Feishu',
+          kind: 'daemon',
+          mode: 'auto',
+          enabled: true,
+          config: {
+            otherChats: 'off',
+            chats: { oc_new_grp: { mode: 'mention_only' } },
+          },
+        })],
+      ]),
+      3,
+    )
+    expect(migratedView.revalidate({
+      policyRevision: 2,
+      source: 'feishu',
+      scope: 'other_chats',
+      scopeMeta: { chatId: 'oc_new_grp' },
+      strength: 'explicit',
+      basis: 'listed',
+      actorId: 'ou_teammate',
+      matchedRules: [],
+      at: '2026-11-26T10:00:00.000Z',
+    })).toEqual({ ok: true })
   })
 
   it('durableOutbox preserves strict per-(ticketId, channelKey) FIFO order, deduplicates ids, and unblocks after 3 consecutive failures', () => {

@@ -1,11 +1,6 @@
 import type { DomainEvent, Ticket, WorkerReport } from '../core/index.ts'
 import type { SqliteStore } from '../store/index.ts'
-import {
-
-  key,
-  latestAssignment,
-
-} from '../core/index.ts'
+import { key, latestAssignment } from '../core/index.ts'
 
 export interface MainNotice {
   key: string
@@ -59,56 +54,15 @@ function noticeFromAssignmentReported(
   }
 }
 
-function isEligibleOwnerFollowup(
-  latestInput: Ticket['inputs'][number] | undefined,
-  seenInputIds: Set<string>,
-): latestInput is Ticket['inputs'][number] & { triggerId: string } {
-  return (
-    latestInput !== undefined
-    && latestInput.kind === 'trigger'
-    && latestInput.isOwner
-    && latestInput.triggerId !== undefined
-    && latestInput.triggerId !== ''
-    && !seenInputIds.has(latestInput.id)
-  )
-}
-
-function noticeFromTicketUpdated(
-  event: Extract<DomainEvent, { type: 'ticket.updated' }>,
-  store: SqliteStore,
-  seenInputIds: Set<string>,
-): MainNotice | undefined {
-  const ticket = store.tickets.get(event.ticketId)
-  if (!ticket)
-    return undefined
-  const latestInput = ticket.inputs.at(-1)
-  if (!isEligibleOwnerFollowup(latestInput, seenInputIds)) {
-    return undefined
-  }
-  const disposition = store.triggers.getDisposition(latestInput.triggerId)
-  if (!disposition?.fanout?.includes(ticket.id)) {
-    return undefined
-  }
-  seenInputIds.add(latestInput.id)
-  return {
-    key: key('followup-notice', ticket.id, latestInput.id),
-    text: `[Notice (read-only)] Owner follow-up on ticket ${ticket.id} (${ticket.slug}) routed directly to executor:\n${latestInput.text}`,
-  }
-}
-
 /**
  * Translates DomainEvents into Main session notices/relays.
  */
 export function noticeFromDomainEvent(
   event: DomainEvent,
   store: SqliteStore,
-  seenInputIds: Set<string>,
 ): MainNotice | undefined {
   if (event.type === 'assignment.reported') {
     return noticeFromAssignmentReported(event, store)
-  }
-  if (event.type === 'ticket.updated') {
-    return noticeFromTicketUpdated(event, store, seenInputIds)
   }
   return undefined
 }

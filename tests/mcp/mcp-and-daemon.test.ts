@@ -16,7 +16,7 @@ import { BusClient } from '../../src/bus/client.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
 import { McpServer } from '../../src/mcp/server.ts'
 import { createMcpTools } from '../../src/mcp/tools.ts'
-import { DurableOutbox, EffectsQueue, openSqliteStore } from '../../src/store/index.ts'
+import { DurableOutbox, EffectsQueue, openSqliteStore, PolicyConfigSchema } from '../../src/store/index.ts'
 
 interface RecordedPrompt {
   agentName: string
@@ -221,6 +221,10 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     })
     await daemon.start()
 
+    daemon.store.policyVersions.save(
+      PolicyConfigSchema.parse({ ownerOpenId: 'ou_owner' }),
+      'test',
+    )
     daemon.store.sources.save({
       id: 'lark',
       title: 'Lark',
@@ -238,6 +242,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
       threads: [{ source: 'lark', id: 'chat-1' }],
       actor: { source: 'lark', id: 'ou_owner', name: 'Owner' },
       isOwner: true,
+      addressed: 'direct',
       strength: 'explicit',
       text: 'Please do task X',
       channel: { source: 'lark', thread: { source: 'lark', id: 'chat-1' } },

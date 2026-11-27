@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { PolicyConfigSchema, SourceRecordSchema } from '../store/index.ts'
+import { SourceRecordSchema } from '../store/index.ts'
 
 const UnknownRecordSchema = z.record(z.string(), z.unknown())
 const MatchedRulesSchema = z.array(z.string()).optional()
@@ -36,6 +36,9 @@ export const TriggerInputSchema = z.object({
   actor: ActorReferenceSchema,
   isOwner: z.boolean().optional(),
   strength: z.enum(['explicit', 'inferred']).default('explicit'),
+  addressed: z.enum(['direct', 'mention']).optional(),
+  human: z.boolean().optional(),
+  scope: z.string().optional(),
   at: z.string().optional(),
   text: z.string(),
   channel: ChannelReferenceSchema.optional(),
@@ -187,7 +190,7 @@ export const RpcRequestSchema = z.discriminatedUnion('method', [
   z.object({
     method: z.literal('configure'),
     target: z.enum(['policy', 'source', 'deleteSource']),
-    policy: PolicyConfigSchema.partial().optional(),
+    policy: UnknownRecordSchema.optional(),
     source: SourceRecordSchema.optional(),
     id: z.string().optional(),
     actor: z.string().optional(),
@@ -198,6 +201,7 @@ export const RpcRequestSchema = z.discriminatedUnion('method', [
     action: z.enum(['stopTicket', 'retryTicket', 'reevaluate', 'note', 'requestStatus']),
     ticketId: z.string().optional(),
     triggerId: z.string().optional(),
+    actor: ActorReferenceSchema.optional(),
     reason: z.string().optional(),
     text: z.string().optional(),
   }),

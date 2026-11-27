@@ -53,6 +53,7 @@ interface PendingDelivery {
   role: 'main' | 'executor'
   text: string
   evalId?: string
+  triggerId?: string
   ticketId?: string
   assignmentId?: string
   inputIds?: string[]
@@ -250,6 +251,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
         role: 'main',
         text,
         evalId: candidate.evalId,
+        triggerId: candidate.triggerIds[0],
       })
     })
   }
@@ -411,8 +413,12 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       mcpCommand: this.opts.mcpCommand,
       mcpArgs: this.opts.mcpArgs,
       famlrBin: this.opts.famlrBin,
-      systemPrompt: composeMainPrompt(this.opts.wikiDir, policy, { famlrHome: this.famlrHome }),
+      systemPrompt: composeMainPrompt(this.opts.wikiDir, policy, {
+        famlrHome: this.famlrHome,
+        sources: this.opts.store.sources.list(),
+      }),
       sessionId,
+      model: policy.defaultMainModel,
       cwd: this.opts.wikiDir,
     })
 
@@ -455,7 +461,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       systemPrompt: composeExecutorPrompt(this.opts.wikiDir, ticket, policy, { famlrHome: this.famlrHome }),
       resumeSessionId,
       sessionId,
-      model: assignment.model,
+      model: assignment.model ?? policy.defaultExecutorModel,
       cwd,
     })
 
@@ -543,8 +549,28 @@ export class SessionManager implements AssessorPort, ExecutorPort {
 
   private pushPending(agentName: string, delivery: PendingDelivery): void {
     const list = this.pendingMessages.get(agentName) ?? []
+    if (delivery.evalId !== undefined && list.some(item => item.evalId === delivery.evalId)) {
+      return
+    }
     list.push(delivery)
     this.pendingMessages.set(agentName, list)
+  }
+
+  private isDeliveryStillActive(item: PendingDelivery): boolean {
+    if (item.role !== 'main' || item.evalId === undefined) {
+      return true
+    }
+    if (this.cancelledEvals.has(item.evalId)) {
+      return false
+    }
+    if (item.triggerId === undefined || item.triggerId === '') {
+      return true
+    }
+    return this.opts.engine.candidate(item.triggerId)?.evalId === item.evalId
+  }
+
+  private filterActiveDeliveries(batch: PendingDelivery[]): PendingDelivery[] {
+    return batch.filter(item => this.isDeliveryStillActive(item))
   }
 
   private notifyDeliveredItem(item: PendingDelivery): void {
@@ -567,15 +593,19 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   }
 
   private async submitBatch(agentName: string, batch: PendingDelivery[]): Promise<void> {
-    const combinedText = batch.map(item => item.text).join('\n\n---\n\n')
+    const activeBatch = this.filterActiveDeliveries(batch)
+    if (activeBatch.length === 0) {
+      return
+    }
+    const combinedText = activeBatch.map(item => item.text).join('\n\n---\n\n')
     await this.opts.host.submitPrompt(agentName, combinedText)
     this.lastObservedState.set(agentName, 'working')
     this.blockedAlerted.delete(agentName)
 
     const existingActive = this.activeTurns.get(agentName) ?? []
-    this.activeTurns.set(agentName, [...existingActive, ...batch])
+    this.activeTurns.set(agentName, [...existingActive, ...activeBatch])
 
-    for (const item of batch) {
+    for (const item of activeBatch) {
       this.notifyDeliveredItem(item)
     }
   }
@@ -721,6 +751,10 @@ export class SessionManager implements AssessorPort, ExecutorPort {
 
   cancel(evalId: string): void {
     this.cancelledEvals.add(evalId)
+  }
+
+  isBusy(): boolean {
+    return this.lastObservedState.get('famlr-main') === 'working'
   }
 
   // --- ExecutorPort ---

@@ -1,13 +1,15 @@
-import type { AcceptMode, ActorReference, Trigger } from '../../src/core/model.ts'
+import type { AcceptMode, ActorReference, Mandate, Trigger } from '../../src/core/model.ts'
 import type {
   AssessorPort,
   Candidate,
   DomainEvent,
   ExecutorPort,
+  GateContext,
   GateResult,
   OutboundMessage,
   OutboxPort,
   PolicyView,
+  ScopeResolution,
 } from '../../src/core/ports.ts'
 import { describe, expect, it } from 'vitest'
 import { Engine } from '../../src/core/engine.ts'
@@ -15,10 +17,40 @@ import { DomainError } from '../../src/core/errors.ts'
 import { key, threadKey } from '../../src/core/ids.ts'
 import { MemoryRepositories } from '../../src/core/memory-repo.ts'
 
+function makePolicyMock(options?: {
+  paused?: () => boolean
+  policyRevision?: () => number
+  sourceMode?: (source: string) => AcceptMode
+  resolveScope?: (source: string, meta?: Record<string, unknown>) => ScopeResolution
+  gate?: (trigger: Trigger, context?: GateContext) => GateResult
+  admitsInferred?: (matchedRules: string[]) => boolean
+  revalidate?: (mandate: Mandate | undefined, fallbackActor?: ActorReference) => { ok: true } | { ok: false, reason: string }
+}): PolicyView {
+  const resolvedOptions = options ?? {}
+  const sourceMode = resolvedOptions.sourceMode ?? (() => 'auto')
+  return {
+    isPaused: resolvedOptions.paused ?? (() => false),
+    policyRevision: resolvedOptions.policyRevision ?? (() => 1),
+    isOwner: (actor: ActorReference) => actor.id === 'owner',
+    canControlTicket: (actor: ActorReference) => actor.id === 'owner',
+    resolveScope: resolvedOptions.resolveScope ?? (() => ({ listened: true, observed: true, row: 'default' })),
+    gate: resolvedOptions.gate ?? (trigger => ({ allow: true, mode: trigger.mode ?? sourceMode(trigger.source) })),
+    admitsInferred: resolvedOptions.admitsInferred ?? (rules => rules.length > 0),
+    revalidate: resolvedOptions.revalidate ?? (() => ({ ok: true })),
+    sourceMode,
+    maxConcurrentExecutors: () => 4,
+  }
+}
+
 function makeHarness(options?: {
   paused?: () => boolean
+  policyRevision?: () => number
   sourceMode?: (source: string) => AcceptMode
-  gate?: (trigger: Trigger) => GateResult
+  resolveScope?: (source: string, meta?: Record<string, unknown>) => ScopeResolution
+  gate?: (trigger: Trigger, context?: GateContext) => GateResult
+  admitsInferred?: (matchedRules: string[]) => boolean
+  revalidate?: (mandate: Mandate | undefined, fallbackActor?: ActorReference) => { ok: true } | { ok: false, reason: string }
+  isAssessorBusy?: () => boolean
   evalWindowMs?: number
 }) {
   const repo = new MemoryRepositories()
@@ -38,13 +70,7 @@ function makeHarness(options?: {
   const withdrawn: string[] = []
   const events: DomainEvent[] = []
 
-  const policy: PolicyView = {
-    isPaused: options?.paused ?? (() => false),
-    isOwner: (actor: ActorReference) => actor.id === 'owner',
-    gate: options?.gate ?? (trigger => ({ allow: true, mode: trigger.mode ?? policy.sourceMode(trigger.source) })),
-    sourceMode: options?.sourceMode ?? (() => 'auto'),
-    maxConcurrentExecutors: () => 4,
-  }
+  const policy = makePolicyMock(options)
 
   const assessor: AssessorPort = {
     enqueue: (c) => {
@@ -53,6 +79,7 @@ function makeHarness(options?: {
     cancel: (id) => {
       cancelledEvals.push(id)
     },
+    ...(options?.isAssessorBusy && { isBusy: options.isAssessorBusy }),
   }
 
   const executor: ExecutorPort = {
@@ -209,20 +236,21 @@ describe('engine core state machine', () => {
     const completed = h.engine.report(ticketId, { state: 'ready', summary: 'Fixed', at: h.now() })
     expect(completed.ended?.reason).toBe('ready')
 
-    // Non-owner message on that thread must NEVER resume an ended ticket (goes to Eval)
-    const trNonOwner = makeTrigger({
+    // Non-human (bot) message on that thread must NEVER resume an ended ticket (goes to Eval)
+    const trBot = makeTrigger({
       id: key('feishu', 'm_other'),
-      actor: { source: 'feishu', id: 'guest' },
+      actor: { source: 'feishu', id: 'cli_bot' },
       isOwner: false,
-      text: 'Thanks!',
+      human: false,
+      text: 'Build succeeded',
       at: '2026-11-26T10:01:00.000Z',
     })
-    h.engine.receive(trNonOwner)
+    h.engine.receive(trBot)
     expect(h.repo.tickets.get(ticketId)!.ended?.reason).toBe('ready')
     expect(h.resumed).toHaveLength(0)
     h.advance(1000)
     h.engine.evaluateDue()
-    h.engine.decide(trNonOwner.id, { kind: 'ignore' })
+    h.engine.decide(trBot.id, { kind: 'ignore' })
 
     // Owner follow-up on that thread skips Eval and auto-resumes completed ticket
     const trOwnerFollowup = makeTrigger({
@@ -447,5 +475,197 @@ describe('engine core state machine', () => {
     expect(ticket.assignments).toHaveLength(3)
     expect(ticket.assignments.every(a => a.state === 'interrupted')).toBe(true)
     expect(ticket.delivery?.error).toContain('3 consecutive times')
+  })
+
+  it('10. delivers non-owner human follow-ups in group threads directly to worker without Eval', () => {
+    const h = makeHarness({ evalWindowMs: 50 })
+    const tr1 = makeTrigger({
+      id: key('feishu', 'grp_1'),
+      addressed: 'mention',
+      scope: 'oc_grp1',
+      text: '@bot fix bug',
+    })
+    h.engine.receive(tr1)
+    h.advance(50)
+    h.engine.evaluateDue()
+    const dec = h.engine.decide(tr1.id, { kind: 'accept', title: 'Fix bug', scope: 'Bug' })
+    expect(dec.ticketId).toBeDefined()
+    expect(h.repo.tickets.get(dec.ticketId!)?.mandate).toMatchObject({
+      policyRevision: 1,
+      source: 'feishu',
+      scope: 'oc_grp1',
+      strength: 'explicit',
+      actorId: 'owner',
+    })
+    h.engine.assignmentStarted(dec.ticketId!, h.started[0].assignmentId)
+
+    const trTeammate = makeTrigger({
+      id: key('feishu', 'grp_2'),
+      actor: { source: 'feishu', id: 'ou_teammate', name: 'Teammate' },
+      isOwner: false,
+      human: true,
+      text: 'Also check edge case X',
+      at: '2026-11-26T10:01:00.000Z',
+    })
+    expect(h.engine.receive(trTeammate)).toBe('stored')
+    expect(h.delivered).toHaveLength(1)
+    expect(h.repo.triggers.getDisposition(trTeammate.id)?.fanout).toEqual([dec.ticketId!])
+    expect(h.repo.triggers.getDisposition(trTeammate.id)?.evalId).toBeUndefined()
+  })
+
+  it('11. routes bot messages to live tickets AND Eval independently, without waking ended tickets', () => {
+    const h = makeHarness({
+      evalWindowMs: 50,
+      gate: trigger => ({
+        allow: true,
+        mode: 'auto',
+        strength: trigger.human === false ? 'inferred' : 'explicit',
+        basis: trigger.human === false ? 'bot' : 'owner',
+      }),
+    })
+    const tr1 = makeTrigger({ id: key('feishu', 'bot_orig'), text: 'Initial' })
+    h.engine.receive(tr1)
+    h.advance(50)
+    h.engine.evaluateDue()
+    const ticketId = h.engine.decide(tr1.id, { kind: 'accept', title: 'Work', scope: 'Scope' }).ticketId!
+    h.engine.assignmentStarted(ticketId, h.started[0].assignmentId)
+
+    const botLive = makeTrigger({
+      id: key('feishu', 'bot_msg_1'),
+      actor: { source: 'feishu', id: 'cli_other_bot' },
+      isOwner: false,
+      human: false,
+      strength: 'inferred',
+      text: 'CI build failed',
+      at: '2026-11-26T10:01:00.000Z',
+    })
+    expect(h.engine.receive(botLive)).toBe('stored')
+    expect(h.delivered).toHaveLength(1)
+    expect(h.repo.triggers.getDisposition(botLive.id)?.fanout).toEqual([ticketId])
+    expect(h.repo.triggers.getDisposition(botLive.id)?.evalId).toBeDefined()
+
+    // Inferred candidate cannot direct_reply or stop or accept without rules
+    h.advance(50)
+    h.engine.evaluateDue()
+    const blockedReply = h.engine.decide(botLive.id, { kind: 'direct_reply', text: 'Chatter' })
+    expect(blockedReply.kind).toBe('ignore')
+    expect(blockedReply.reasons[0]?.code).toBe('inferred_cannot_reply')
+
+    // Complete ticket, then send another bot message -> does NOT wake ended ticket
+    h.engine.report(ticketId, { state: 'ready', summary: 'Done', at: h.now() })
+    const resumedBefore = h.resumed.length
+    const botEnded = makeTrigger({
+      id: key('feishu', 'bot_msg_2'),
+      actor: { source: 'feishu', id: 'cli_other_bot' },
+      isOwner: false,
+      human: false,
+      strength: 'inferred',
+      text: 'CI build passed',
+      at: '2026-11-26T10:02:00.000Z',
+    })
+    expect(h.engine.receive(botEnded)).toBe('stored')
+    expect(h.resumed).toHaveLength(resumedBefore)
+    expect(h.repo.triggers.getDisposition(botEnded.id)?.fanout).toBeUndefined()
+    expect(h.repo.triggers.getDisposition(botEnded.id)?.evalId).toBeDefined()
+  })
+
+  it('12. falls back to Eval when revalidate fails on ended ticket, and invalidates Eval on policyRevision change', () => {
+    let canRevalidate = true
+    let revision = 1
+    let sawHasOwnTickets: boolean | undefined
+    const h = makeHarness({
+      evalWindowMs: 50,
+      policyRevision: () => revision,
+      revalidate: () => canRevalidate ? { ok: true } : { ok: false, reason: 'revoked' },
+      gate: (trigger, context) => {
+        sawHasOwnTickets = context?.hasOwnTickets
+        return { allow: true, mode: 'auto', strength: trigger.strength, basis: 'owner' }
+      },
+    })
+
+    const tr1 = makeTrigger({ id: key('feishu', 'rev_1'), text: 'Start task' })
+    h.engine.receive(tr1)
+    h.advance(50)
+    h.engine.evaluateDue()
+    const ticketId = h.engine.decide(tr1.id, { kind: 'accept', title: 'Task', scope: 'Scope' }).ticketId!
+    h.engine.assignmentStarted(ticketId, h.started[0].assignmentId)
+    h.engine.report(ticketId, { state: 'ready', summary: 'Done', at: h.now() })
+
+    // Revoke mandate -> human follow-up does NOT resume ticket, falls back to Eval with hasOwnTickets=true
+    canRevalidate = false
+    const tr2 = makeTrigger({
+      id: key('feishu', 'rev_2'),
+      text: 'Follow up after revocation',
+      at: '2026-11-26T10:01:00.000Z',
+    })
+    expect(h.engine.receive(tr2)).toBe('stored')
+    expect(h.resumed).toHaveLength(0)
+    expect(sawHasOwnTickets).toBe(true)
+    expect(h.repo.triggers.getDisposition(tr2.id)?.evalId).toBeDefined()
+
+    // Bump policyRevision while tr2 eval is active -> decide triggers policy_changed reassessment
+    revision = 2
+    const dec = h.engine.decide(tr2.id, { kind: 'ignore' })
+    expect(dec.kind).toBe('unavailable')
+    expect(dec.reasons[0]?.code).toBe('policy_changed')
+    expect(h.cancelledEvals.length).toBeGreaterThan(0)
+  })
+
+  it('13. extends eval deadline while assessor.isBusy() is true without re-enqueueing, then retries once idle', () => {
+    let isBusy = true
+    const h = makeHarness({ evalWindowMs: 50, isAssessorBusy: () => isBusy })
+    const tr = makeTrigger({ id: key('feishu', 'busy_1'), text: 'Slow thinking' })
+    h.engine.receive(tr)
+
+    h.advance(50)
+    h.engine.evaluateDue()
+    expect(h.candidates).toHaveLength(1)
+
+    // Advance past 30s timeout while assessor is busy -> deadline extends, NO duplicate enqueue!
+    h.advance(31_000)
+    h.engine.evaluateDue()
+    expect(h.candidates).toHaveLength(1)
+
+    // Once idle without calling decide(), next timeout retries enqueue
+    isBusy = false
+    h.advance(31_000)
+    h.engine.evaluateDue()
+    expect(h.candidates).toHaveLength(2)
+  })
+
+  it('14. report(ready) marks delivered follow-ups as read so endTicket does not re-queue them into Eval, while truly undelivered follow-ups still return to Eval', () => {
+    const h = makeHarness({ evalWindowMs: 50 })
+    const tr1 = makeTrigger({ id: key('feishu', 'rep_1'), text: 'Initial work' })
+    h.engine.receive(tr1)
+    h.advance(50)
+    h.engine.evaluateDue()
+    const ticketId = h.engine.decide(tr1.id, { kind: 'accept', title: 'Work', scope: 'Scope' }).ticketId!
+    const asg1 = h.started[0].assignmentId
+    h.engine.assignmentStarted(ticketId, asg1)
+    h.engine.inputsRead(ticketId, h.repo.tickets.get(ticketId)!.inputs.map(item => item.id))
+
+    // Follow-up #1 is delivered (inputsDelivered), NOT yet inputsRead, then worker calls report(ready)
+    const trDelivered = makeTrigger({
+      id: key('feishu', 'rep_2'),
+      text: 'Answered follow-up',
+      at: '2026-11-26T10:01:00.000Z',
+    })
+    h.engine.receive(trDelivered)
+    const deliveredInputId = h.repo.tickets.get(ticketId)!.inputs.at(-1)!.id
+    h.engine.inputsDelivered(ticketId, asg1, [deliveredInputId])
+
+    // Follow-up #2 arrives right before report(ready) and was NEVER delivered
+    const trUndelivered = makeTrigger({
+      id: key('feishu', 'rep_3'),
+      text: 'Undelivered follow-up',
+      at: '2026-11-26T10:02:00.000Z',
+    })
+    h.engine.receive(trUndelivered)
+
+    h.engine.report(ticketId, { state: 'ready', summary: 'All done', at: h.now() })
+
+    // Delivered follow-up must NOT be re-queued into Eval; undelivered follow-up MUST be returned to Eval
+    expect(h.repo.triggers.getDisposition(trDelivered.id)?.evalId).toBeUndefined()
+    expect(h.repo.triggers.getDisposition(trUndelivered.id)?.evalId).toBeDefined()
   })
 })
