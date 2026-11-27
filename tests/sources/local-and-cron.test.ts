@@ -16,9 +16,12 @@ import {
 import { runLocalOutboxDrainer, sendLocalMessage } from '../../src/sources/local.ts'
 import {
   buildPolicyView,
+  DEFAULT_MEMORY_UPKEEP_PROMPT,
   DurableOutbox,
+  migrateMemoryUpkeepPrompt,
   openSqliteStore,
   PolicyConfigSchema,
+  PREVIOUS_MEMORY_UPKEEP_PROMPTS,
 
 } from '../../src/store/index.ts'
 
@@ -433,5 +436,57 @@ describe('local & cron sources', () => {
       jobId: DEFAULT_MEMORY_UPKEEP_JOB.id,
       silentUpkeep: true,
     })
+  })
+
+  it('idempotently migrates untouched previous memory-upkeep prompt on store open and preserves custom prompts', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-cron-migrate-'))
+    const databasePath = path.join(directory, 'state.db')
+    cleanups.push(() => {
+      fs.rmSync(directory, { recursive: true, force: true })
+    })
+
+    // Seed an existing state.db with the untouched v0.2 default prompt
+    const initialStore = openSqliteStore(databasePath)
+    initialStore.sources.save({
+      id: 'cron',
+      title: 'Built-in Cron & Heartbeat',
+      kind: 'interval',
+      command: 'famlr internal source-cron',
+      schedule: '60000',
+      mode: 'auto',
+      enabled: true,
+      config: {
+        jobs: [
+          {
+            ...DEFAULT_MEMORY_UPKEEP_JOB,
+            prompt: PREVIOUS_MEMORY_UPKEEP_PROMPTS[0],
+          },
+        ],
+      },
+    })
+    initialStore.close()
+
+    // Re-opening state.db migrates the untouched default prompt to v0.3
+    const migratedStore = openSqliteStore(databasePath)
+    const migratedCron = migratedStore.sources.get('cron')
+    const migratedJobs = (migratedCron?.config.jobs ?? []) as Array<{ id: string, prompt: string }>
+    expect(migratedJobs[0].prompt).toBe(DEFAULT_MEMORY_UPKEEP_PROMPT)
+    expect(migrateMemoryUpkeepPrompt(migratedStore.sources)).toEqual({ migrated: false })
+
+    // Custom user prompt is preserved across re-opens
+    const customPrompt = 'Custom user upkeep instructions: only summarize PRs.'
+    migratedStore.sources.save({
+      ...migratedCron!,
+      config: {
+        jobs: [{ ...DEFAULT_MEMORY_UPKEEP_JOB, prompt: customPrompt }],
+      },
+    })
+    migratedStore.close()
+
+    const customStore = openSqliteStore(databasePath)
+    const customCron = customStore.sources.get('cron')
+    const customJobs = (customCron?.config.jobs ?? []) as Array<{ id: string, prompt: string }>
+    expect(customJobs[0].prompt).toBe(customPrompt)
+    customStore.close()
   })
 })
