@@ -1,3 +1,4 @@
+import type { DriverKind } from '../agent/driver.ts'
 import type { HookEvent } from '../agent/session-manager.ts'
 import type { TerminalHost } from '../agent/terminal-host.ts'
 import type { DomainEvent } from '../core/index.ts'
@@ -6,7 +7,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
-import { AgyDriver, ClaudeDriver, CodexDriver } from '../agent/driver.ts'
+import { AgyDriver, asDriverKind, ClaudeDriver, CodexDriver, resolveExecutorModel } from '../agent/driver.ts'
 import { SessionManager } from '../agent/session-manager.ts'
 import { HerdrHost } from '../agent/terminal-host.ts'
 import { BusServer } from '../bus/server.ts'
@@ -35,6 +36,7 @@ export interface FamlrDaemonOptions {
   mcpCommand?: string
   mcpArgs?: string[]
   famlrBin?: string
+  detectInstalledDrivers?: () => ReadonlySet<DriverKind>
   onDomainEvent?: (event: DomainEvent) => void
 }
 
@@ -148,7 +150,7 @@ function findEarliestEvalDeadlineMs(store: SqliteStore): number {
   return earliestMs
 }
 
-function logDomainEvent(event: DomainEvent): void {
+function logDomainEvent(event: DomainEvent, getPolicy: () => PolicyConfig): void {
   if (event.type === 'eval.started') {
     logStderr('daemon', 'eval.started', {
       evalId: event.evalId,
@@ -167,9 +169,14 @@ function logDomainEvent(event: DomainEvent): void {
     return
   }
   if (event.type === 'ticket.created') {
+    const policy = getPolicy()
+    const driverName = asDriverKind(event.driver ?? policy.defaultExecutorDriver) ?? 'claude'
+    const resolvedModel = resolveExecutorModel(policy, driverName, event.model)
     logStderr('daemon', 'ticket.start', {
       ticketId: event.ticketId,
       slug: event.slug,
+      driver: driverName,
+      ...(resolvedModel !== undefined && { model: resolvedModel }),
     })
     return
   }
@@ -284,6 +291,7 @@ export class FamlrDaemon {
       mcpCommand: this.opts.mcpCommand ?? defaults.mcpCommand,
       mcpArgs: this.opts.mcpArgs ?? defaults.mcpArgs,
       famlrBin: this.opts.famlrBin ?? defaults.famlrBin,
+      detectInstalledDrivers: this.opts.detectInstalledDrivers,
     })
   }
 
@@ -318,7 +326,7 @@ export class FamlrDaemon {
         evalTimeoutMs: () => getPolicy().evalTimeoutMs,
       },
       events: (event) => {
-        logDomainEvent(event)
+        logDomainEvent(event, getPolicy)
         const notice = noticeFromDomainEvent(event, store)
         if (notice) {
           effects.enqueue('main.notice', notice.key, { text: notice.text })
@@ -343,6 +351,7 @@ export class FamlrDaemon {
       outbox,
       engine: engineReference,
       policyView: getPolicyView,
+      detectInstalledDrivers: this.opts.detectInstalledDrivers,
       unlinkStaleSocket: true,
       onPolicyOrSourcesChanged: () => {
         logStderr('daemon', 'policy.reload', { revision: store.policyVersions.revision() })

@@ -47,6 +47,8 @@ export interface TraceTicketSummary {
   title: string
   status: string
   summary: string
+  driver?: string
+  model?: string
   createdAt: string
   updatedAt: string
   endedAt?: string
@@ -258,6 +260,8 @@ function summarizeTicket(ticket: Ticket): TraceTicketSummary {
     title: ticket.title,
     status: resolveTicketStatus(ticket, latest),
     summary,
+    ...(latest?.driver !== undefined && { driver: latest.driver }),
+    ...(latest?.model !== undefined && { model: latest.model }),
     createdAt: ticket.createdAt,
     updatedAt: ticket.updatedAt,
     endedAt: ticket.ended?.at,
@@ -507,6 +511,12 @@ function formatOutboxLine(item: TraceOutboxItem): string {
   return `  Outbox: ${item.id} [${item.kind}/${item.status}] ${item.createdAt} -> ${item.updatedAt}${timing}`
 }
 
+function formatTicketLine(ticket: TraceTicketSummary): string {
+  const driverPart = ticket.driver === undefined ? '' : ` driver=${ticket.driver}`
+  const modelPart = ticket.model === undefined ? '' : ` model=${ticket.model}`
+  return `  Ticket: ${ticket.id} [${ticket.status}]${driverPart}${modelPart} ${ticket.slug} — ${ticket.summary}`
+}
+
 function formatTraceEntry(entry: TraceEntry): string {
   const messagePart = entry.trigger.messageId === undefined ? '' : ` msg=${entry.trigger.messageId}`
   const lines: string[] = [
@@ -518,7 +528,7 @@ function formatTraceEntry(entry: TraceEntry): string {
     lines.push(decisionLine)
   }
   for (const ticket of entry.tickets) {
-    lines.push(`  Ticket: ${ticket.id} [${ticket.status}] ${ticket.slug} — ${ticket.summary}`)
+    lines.push(formatTicketLine(ticket))
   }
   for (const item of entry.outbox) {
     lines.push(formatOutboxLine(item))

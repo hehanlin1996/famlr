@@ -246,6 +246,97 @@ describe('famlr trace', () => {
     expect(trace.mainNotices).toHaveLength(1)
     expect(trace.mainNotices[0].text).toContain('Ticket tkt_1')
   })
+
+  it('exposes driver and model from latest assignment in text and JSON trace output', () => {
+    const famlrHome = makeTemporaryHome()
+    const databasePath = path.join(famlrHome, 'state.db')
+    const store = openSqliteStore(databasePath)
+    try {
+      const t0 = '2026-11-28T02:00:00.000Z'
+      const reference = { source: 'local', id: 'thread_drv' }
+      const tKey = threadKey(reference)
+
+      store.triggers.save({
+        id: 'trig_drv',
+        source: 'local',
+        threads: [reference],
+        actor: { source: 'local', id: 'owner' },
+        isOwner: true,
+        strength: 'explicit',
+        human: true,
+        at: t0,
+        text: 'write unit tests',
+        channel: { source: 'local', thread: reference },
+        meta: {},
+      })
+      store.triggers.saveDisposition('trig_drv', {
+        evalId: 'eval_drv',
+        decisionId: 'dec_drv',
+        acked: true,
+        at: t0,
+      })
+      store.decisions.save({
+        id: 'dec_drv',
+        evalId: 'eval_drv',
+        threadKey: tKey,
+        kind: 'accept',
+        matchedRules: [],
+        reasons: [{ code: 'accepted' }],
+        ticketId: 'tkt_drv',
+        at: t0,
+      })
+      store.tickets.save({
+        id: 'tkt_drv',
+        slug: 'unit-tests',
+        title: 'Write unit tests',
+        scope: 'tests',
+        origin: { triggerId: 'trig_drv', triggerIds: ['trig_drv'] },
+        channels: [{ source: 'local', thread: reference }],
+        inputs: [],
+        undelivered: [],
+        assignments: [
+          {
+            id: 'asg_1',
+            state: 'interrupted',
+            driver: 'claude',
+            createdAt: t0,
+          },
+          {
+            id: 'asg_2',
+            state: 'running',
+            driver: 'codex',
+            model: 'o3',
+            createdAt: '2026-11-28T02:01:00.000Z',
+          },
+        ],
+        createdAt: t0,
+        updatedAt: '2026-11-28T02:01:00.000Z',
+      })
+    }
+    finally {
+      store.close()
+    }
+
+    const report = queryTrace({ famlrHome, id: 'tkt_drv' })
+    expect(report.traces[0]?.tickets[0]).toMatchObject({
+      id: 'tkt_drv',
+      driver: 'codex',
+      model: 'o3',
+    })
+
+    const text = formatTraceReport(report)
+    expect(text).toContain('driver=codex model=o3')
+
+    const chunks: string[] = []
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => {
+      chunks.push(String(chunk))
+      return true
+    })
+    runTraceCommand({ famlrHome, id: 'tkt_drv', json: true })
+    const parsed = JSON.parse(chunks.join('')) as ReturnType<typeof queryTrace>
+    expect(parsed.traces[0]?.tickets[0]?.driver).toBe('codex')
+    expect(parsed.traces[0]?.tickets[0]?.model).toBe('o3')
+  })
 })
 
 describe('famlr logs', () => {
