@@ -12,7 +12,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
-import { BusClient } from '../../src/bus/client.ts'
+import { BusClient, BusError } from '../../src/bus/client.ts'
 import {
   policyPause,
   policyResume,
@@ -631,6 +631,112 @@ describe('famlr E2E acceptance loops', () => {
     finally {
       await feishu.stop()
     }
+  })
+
+  it('loop 6: dynamic worker driver selection, fail-fast invalid driver, model non-leakage, retry preservation, and trace', async () => {
+    const home = makeHome()
+    await initFamlrHome(home, { probeBins: false })
+
+    const socketPath = path.join(home, 'famlr.sock')
+    const client = new BusClient(socketPath)
+    let activeTicketId = ''
+    let invalidDriverError: BusError | undefined
+
+    const host = new ScriptedTerminalHost(async (agentName, text) => {
+      if (agentName !== 'famlr-main') {
+        return
+      }
+
+      const triggerId = extractCandidateId(text)
+      if (triggerId === undefined || triggerId === '')
+        return
+      if (text.includes('用 codex 写单测')) {
+        try {
+          await client.rpc({
+            method: 'route',
+            triggerId,
+            outcome: {
+              kind: 'accept',
+              title: '编写单测',
+              scope: '补全测试覆盖',
+              slug: 'codex-tests',
+              driver: 'bogus',
+              acknowledgement: 'should fail',
+            },
+          })
+        }
+        catch (error) {
+          if (error instanceof BusError) {
+            invalidDriverError = error
+          }
+        }
+        const accepted = await client.rpc<{ ticketId?: string }>({
+          method: 'route',
+          triggerId,
+          outcome: {
+            kind: 'accept',
+            title: '编写单测',
+            scope: '补全测试覆盖',
+            slug: 'codex-tests',
+            driver: 'codex',
+            acknowledgement: '已分配 codex 编写单测。',
+          },
+        })
+        activeTicketId = accepted.ticketId ?? ''
+        return
+      }
+      await client.rpc({ method: 'route', triggerId, outcome: { kind: 'ignore' } })
+    })
+
+    const daemon = new FamlrDaemon({
+      famlrHome: home,
+      host,
+      evalWindowMs: 15,
+      passIntervalMs: 40,
+      detectInstalledDrivers: () => new Set(['claude', 'codex', 'agy']),
+    })
+    daemons.push(daemon)
+    await daemon.start()
+
+    await client.rpc({
+      method: 'configure',
+      target: 'policy',
+      policy: {
+        defaultExecutorDriver: 'agy',
+        defaultExecutorModel: 'gemini-3.8-flash-medium',
+      },
+    })
+
+    const initial = await sendLocalMessage(client, '用 codex 写单测', {
+      threadId: 'thread-codex',
+      waitTimeoutMs: 3000,
+    })
+    expect(initial.replies).toEqual(['已分配 codex 编写单测。'])
+    expect(invalidDriverError).toBeInstanceOf(BusError)
+    expect(invalidDriverError?.code).toBe('invalidDriver')
+    expect(invalidDriverError?.message).toContain('claude, codex, agy')
+
+    await waitFor(() => activeTicketId !== '' && host.specs.has(`worker-${activeTicketId}`))
+    const workerSpec = host.specs.get(`worker-${activeTicketId}`)
+    expect(workerSpec?.kind).toBe('codex')
+    expect(workerSpec?.args).not.toContain('gemini-3.8-flash-medium')
+
+    // Report failed so ticket is retryable, then retryTicket and verify codex is preserved
+    await client.rpc({
+      method: 'report',
+      ticketId: activeTicketId,
+      report: {
+        state: 'failed',
+        summary: 'transient failure',
+        at: new Date().toISOString(),
+      },
+    })
+    const retried = daemon.engine.retryTicket(activeTicketId)
+    expect(retried.assignments).toHaveLength(2)
+    expect(retried.assignments[1]?.driver).toBe('codex')
+
+    const trace = queryTrace({ famlrHome: home, id: activeTicketId })
+    expect(trace.traces[0]?.tickets[0]?.driver).toBe('codex')
   })
 })
 
