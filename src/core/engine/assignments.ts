@@ -252,11 +252,15 @@ export class Assignments {
     if (report.state === 'ready') {
       const hasOpenFollows = ticket.follows?.some(f => f.closed !== true) ?? false
       if (!hasOpenFollows) {
-        return this.tickets.endTicket(ticketId, 'ready')
+        const ended = this.tickets.endTicket(ticketId, 'ready')
+        this.deps.executor.stopTicket(ticketId, 'ready')
+        return ended
       }
     }
     else if (report.state === 'dropped') {
-      return this.tickets.endTicket(ticketId, 'dropped')
+      const ended = this.tickets.endTicket(ticketId, 'dropped')
+      this.deps.executor.stopTicket(ticketId, 'dropped')
+      return ended
     }
 
     return this.tickets.require(ticketId)

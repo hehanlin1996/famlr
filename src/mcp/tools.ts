@@ -213,8 +213,8 @@ function createTicketActionTools(
       name: 'famlr_report',
       description: 'Report worker assignment progress or terminal/attention state for a ticket.',
       schema: ReportArgumentsSchema,
-      handler: async arguments_ =>
-        client.rpc({
+      handler: async (arguments_) => {
+        const updated = await client.rpc<Ticket>({
           method: 'report',
           ticketId: resolveTicketId({ explicit: arguments_.ticketId, defaultTicketId, toolName: 'famlr_report', isPinned: isExecutor }),
           report: {
@@ -224,7 +224,14 @@ function createTicketActionTools(
             ...(arguments_.silent !== undefined && { silent: arguments_.silent }),
             at: arguments_.at ?? new Date().toISOString(),
           },
-        }),
+        })
+        return {
+          ok: true,
+          ticketId: updated.id,
+          state: arguments_.state,
+          ...(updated.ended !== undefined && { ended: updated.ended }),
+        }
+      },
     }),
   ] as McpToolDefinition[]
 }
