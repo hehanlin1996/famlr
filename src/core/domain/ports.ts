@@ -94,7 +94,6 @@ export interface OutboundMessage {
 
 export interface OutboxPort {
   enqueue: (message: OutboundMessage) => void
-  withdraw: (idempotencyKey: string) => void
 }
 
 export type DomainEvent

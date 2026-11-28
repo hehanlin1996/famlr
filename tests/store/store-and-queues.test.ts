@@ -7,6 +7,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { renderWikiIndex } from '../../src/agent/prompt-composer.ts'
 import { buildPolicyView, DomainError, key, threadKey } from '../../src/core/index.ts'
+import { registerFeishuSourceAdapter } from '../../src/sources/feishu-policy.ts'
 import {
   DurableOutbox,
   EffectsQueue,
@@ -55,6 +56,7 @@ function makeTicket(id: string, slug: string): Ticket {
 }
 
 describe('sQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
+  registerFeishuSourceAdapter()
   let temporaryDirectory: string
   let databasePath: string
   let store: SqliteStore

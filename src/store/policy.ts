@@ -5,7 +5,7 @@ export {
   BUILTIN_TRUSTED_SOURCES,
   isBuiltinTrustedSource,
   isInQuietHours,
-} from '../core/policy.ts'
+} from '../shared/policy-utilities.ts'
 
 export const QuietHoursSchema = z.object({
   start: z.string().regex(/^\d{2}:\d{2}$/, 'Expected HH:MM'),

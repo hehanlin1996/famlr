@@ -1,5 +1,5 @@
 import type { SqliteStore } from './store.ts'
-import { logStderr } from '../core/index.ts'
+import { logStderr } from '../shared/log.ts'
 
 /**
  * Deferral token returned or thrown by an effect handler to reschedule without counting a failure.

@@ -1,16 +1,19 @@
-import type { Ticket, Trigger } from '../../src/core/model.ts'
+import type { Ticket, Trigger } from '../../src/core/index.ts'
 import { describe, expect, it } from 'vitest'
 import { ZodError } from 'zod'
-import { DomainError } from '../../src/core/errors.ts'
-import { isoTime, key, threadKey } from '../../src/core/ids.ts'
-import { MemoryRepositories } from '../../src/core/memory-repo.ts'
 import {
+  canRetry,
+  DomainError,
   followupOwners,
   isLiveTicket,
+  isoTime,
   isWaitingForPerson,
+  key,
+  MemoryRepositories,
   runningAssignment,
-} from '../../src/core/model.ts'
-import { canRetry, ticketStage } from '../../src/core/stage.ts'
+  threadKey,
+  ticketStage,
+} from '../../src/core/index.ts'
 import { mergePolicyConfig, PolicyConfigSchema } from '../../src/store/index.ts'
 
 describe('core primitives, followupOwners, ticketStage, and MemoryRepositories', () => {

@@ -1,22 +1,21 @@
-import type { AcceptMode, ActorReference, Mandate, Trigger } from '../../src/core/model.ts'
 import type {
+  AcceptMode,
+  ActorReference,
   AssessorPort,
   Candidate,
   DomainEvent,
   ExecutorPort,
   GateContext,
   GateResult,
+  Mandate,
   OutboundMessage,
   OutboxPort,
   PolicyView,
   ScopeResolution,
-} from '../../src/core/ports.ts'
+  Trigger,
+} from '../../src/core/index.ts'
 import { describe, expect, it } from 'vitest'
-import { Engine } from '../../src/core/engine.ts'
-import { DomainError } from '../../src/core/errors.ts'
-import { key, threadKey } from '../../src/core/ids.ts'
-import { MemoryRepositories } from '../../src/core/memory-repo.ts'
-import { buildPolicyView } from '../../src/core/policy.ts'
+import { buildPolicyView, DomainError, Engine, key, MemoryRepositories, threadKey } from '../../src/core/index.ts'
 import { PolicyConfigSchema } from '../../src/store/index.ts'
 
 function makePolicyMock(options?: {
@@ -69,7 +68,6 @@ function makeHarness(options?: {
   const stopped: Array<{ ticketId: string, reason?: string }> = []
   const resumed: Array<{ ticketId: string, assignmentId: string }> = []
   const outboxMessages: OutboundMessage[] = []
-  const withdrawn: string[] = []
   const events: DomainEvent[] = []
 
   const policy = makePolicyMock(options)
@@ -103,9 +101,6 @@ function makeHarness(options?: {
     enqueue: (message) => {
       outboxMessages.push(message)
     },
-    withdraw: (k) => {
-      withdrawn.push(k)
-    },
   }
 
   const engine = new Engine({
@@ -133,7 +128,6 @@ function makeHarness(options?: {
     stopped,
     resumed,
     outboxMessages,
-    withdrawn,
     events,
   }
 }

@@ -1,0 +1,394 @@
+import type { AssessorPort, Candidate, ExecutorPort, Trigger } from '../../core/index.ts'
+import type { DriverKind } from '../driver.ts'
+import type {
+  DeliverPayload,
+  HookEvent,
+  SessionManagerOptions,
+  StartPayload,
+  StopPayload,
+} from './types.ts'
+import path from 'node:path'
+import { isLiveTicket, latestAssignment } from '../../core/index.ts'
+import { Later } from '../../store/index.ts'
+import { detectInstalledDrivers, resolveAvailableExecutorDrivers } from '../driver.ts'
+import { formatCandidateEnvelope, formatWorkerEnvelope } from '../prompt-composer.ts'
+import { DeliveryQueue } from './delivery-queue.ts'
+import { PaneLifecycle } from './pane-lifecycle.ts'
+import { resolveTriggerMeta } from './trigger-meta.ts'
+import { ticketIdFromAgentName, workerAgentName } from './types.ts'
+import { WorkerSlots } from './worker-slots.ts'
+
+/**
+ * Coordinates `famlr-main` and per-ticket Executor panes across `TerminalHost`, `AgentDriver`,
+ * `EffectsQueue`, and `Engine`.
+ */
+export class SessionManager implements AssessorPort, ExecutorPort {
+  private readonly opts: SessionManagerOptions
+  private readonly now: () => string
+  private readonly agentLocks = new Map<string, Promise<void>>()
+  private readonly panes: PaneLifecycle
+  private readonly delivery: DeliveryQueue
+  readonly slots: WorkerSlots
+
+  constructor(options: SessionManagerOptions) {
+    this.opts = options
+    this.now = options.now ?? (() => new Date().toISOString())
+    this.slots = new WorkerSlots(() => this.opts.getPolicy().maxWorkers)
+    this.panes = new PaneLifecycle({
+      opts: this.opts,
+      slots: this.slots,
+      getFamlrHome: () => this.famlrHome,
+      getInstalledDrivers: () => this.getInstalledDrivers(),
+    })
+    this.delivery = new DeliveryQueue({
+      opts: this.opts,
+      now: this.now,
+      slots: this.slots,
+      panes: this.panes,
+    })
+    this.registerEffectHandlers()
+  }
+
+  private get famlrHome(): string {
+    return this.opts.famlrHome ?? path.dirname(this.opts.wikiDir)
+  }
+
+  private getInstalledDrivers(): ReadonlySet<DriverKind> {
+    return (this.opts.detectInstalledDrivers ?? detectInstalledDrivers)()
+  }
+
+  private async withAgentLock<T>(agentName: string, function_: () => Promise<T>): Promise<T> {
+    const previous = this.agentLocks.get(agentName) ?? Promise.resolve()
+    const { promise: gate, resolve: release } = Promise.withResolvers<void>()
+    const tail = (async () => {
+      try {
+        await previous
+      }
+      catch {
+        // Ignore previous lock holder errors so subsequent callers can proceed.
+      }
+      await gate
+    })()
+    this.agentLocks.set(agentName, tail)
+    try {
+      try {
+        await previous
+      }
+      catch {
+        // Ignore previous lock holder errors before running this critical section.
+      }
+      return await function_()
+    }
+    finally {
+      release()
+      if (this.agentLocks.get(agentName) === tail) {
+        this.agentLocks.delete(agentName)
+      }
+    }
+  }
+
+  private registerEffectHandlers(): void {
+    this.opts.effects.handle('assessor.deliver', async (payload) => {
+      await this.handleDeliverCandidate(payload as Candidate)
+    })
+
+    this.opts.effects.handle(
+      'executor.start',
+      async (payload) => {
+        await this.handleStartTicket(payload as StartPayload)
+      },
+      { concurrency: 4 },
+    )
+
+    this.opts.effects.handle(
+      'executor.deliver',
+      async (payload) => {
+        await this.handleDeliverInputs(payload as DeliverPayload)
+      },
+      { concurrency: 4 },
+    )
+
+    this.opts.effects.handle(
+      'executor.stop',
+      async (payload) => {
+        await this.handleStopTicket(payload as StopPayload)
+      },
+      { concurrency: 4 },
+    )
+  }
+
+  private async handleDeliverCandidate(candidate: Candidate): Promise<void> {
+    await this.withAgentLock('famlr-main', async () => {
+      if (this.delivery.cancelledEvals.has(candidate.evalId)) {
+        return
+      }
+      const triggers: Trigger[] = []
+      for (const id of candidate.triggerIds) {
+        const t = this.opts.store.triggers.get(id)
+        if (t)
+          triggers.push(t)
+      }
+      const policy = this.opts.getPolicy()
+      const availableDrivers = resolveAvailableExecutorDrivers(policy, this.getInstalledDrivers())
+      const text = formatCandidateEnvelope(candidate, triggers, { availableDrivers })
+      await this.panes.ensureMainPane()
+      await this.delivery.deliverOrQueue('famlr-main', {
+        role: 'main',
+        text,
+        evalId: candidate.evalId,
+        triggerId: candidate.triggerIds[0],
+      })
+    })
+  }
+
+  private async handleStartTicket(payload: StartPayload): Promise<void> {
+    const agentName = workerAgentName(payload.ticketId)
+    await this.withAgentLock(agentName, async () => {
+      const ticket = this.opts.store.tickets.get(payload.ticketId)
+      if (!ticket || !isLiveTicket(ticket)) {
+        return
+      }
+      const assignment
+        = ticket.assignments.find(a => a.id === payload.assignmentId) ?? latestAssignment(ticket)
+      if (!assignment) {
+        return
+      }
+
+      const undeliveredSet = new Set(ticket.undelivered)
+      const pendingInputs = ticket.inputs.filter(index => undeliveredSet.has(index.id))
+      const isOwnerWake = pendingInputs.some(index => index.isOwner)
+
+      if (!this.slots.acquire(ticket.id, isOwnerWake)) {
+        throw new Later(1000)
+      }
+
+      try {
+        const pane = await this.panes.ensureWorkerPane(ticket, assignment)
+
+        this.panes.persistAssignmentPane(ticket.id, assignment.id, pane)
+        if (assignment.state === 'queued') {
+          this.opts.engine.assignmentStarted(ticket.id, assignment.id)
+        }
+
+        const recoveryNote = payload.resume ? 'Resumed assignment; review state and continue.' : undefined
+        const triggerMeta = resolveTriggerMeta(this.opts.store, pendingInputs)
+        const envelope = formatWorkerEnvelope(ticket, assignment, pendingInputs, recoveryNote, triggerMeta)
+        await this.delivery.deliverOrQueue(agentName, {
+          role: 'executor',
+          text: envelope,
+          ticketId: ticket.id,
+          assignmentId: assignment.id,
+          inputIds: pendingInputs.map(index => index.id),
+        })
+      }
+      catch (error) {
+        this.handleWorkerDeliveryError(ticket.id, assignment.id, error)
+        throw error
+      }
+    })
+  }
+
+  private handleWorkerDeliveryError(ticketId: string, assignmentId: string, error: unknown): void {
+    if ((error instanceof Later)) {
+      return
+    }
+
+    this.slots.release(ticketId)
+    this.opts.engine.deliveryFailed(
+      ticketId,
+      assignmentId,
+      error instanceof Error ? error.message : String(error),
+    )
+  }
+
+  private async handleDeliverInputs(payload: DeliverPayload): Promise<void> {
+    const agentName = workerAgentName(payload.ticketId)
+    await this.withAgentLock(agentName, async () => {
+      const ticket = this.opts.store.tickets.get(payload.ticketId)
+      if (!ticket || !isLiveTicket(ticket)) {
+        return
+      }
+      const assignment = latestAssignment(ticket)
+      if (!assignment) {
+        return
+      }
+
+      const alreadyQueued = this.delivery.getQueuedInputIds(agentName)
+      const idSet = new Set([...ticket.undelivered, ...payload.inputIds])
+      const inputs = ticket.inputs.filter(index => idSet.has(index.id) && !alreadyQueued.has(index.id))
+      if (inputs.length === 0) {
+        return
+      }
+
+      const isOwnerWake = inputs.some(index => index.isOwner)
+      if (!this.slots.acquire(ticket.id, isOwnerWake)) {
+        throw new Later(1000)
+      }
+
+      try {
+        const state = await this.opts.host.getAgentState(agentName)
+        if (state === 'missing') {
+          const pane = await this.panes.ensureWorkerPane(ticket, assignment)
+          this.panes.persistAssignmentPane(ticket.id, assignment.id, pane)
+          if (assignment.state === 'queued') {
+            this.opts.engine.assignmentStarted(ticket.id, assignment.id)
+          }
+        }
+
+        const triggerMeta = resolveTriggerMeta(this.opts.store, inputs)
+        const envelope = formatWorkerEnvelope(ticket, assignment, inputs, undefined, triggerMeta)
+        await this.delivery.deliverOrQueue(agentName, {
+          role: 'executor',
+          text: envelope,
+          ticketId: ticket.id,
+          assignmentId: assignment.id,
+          inputIds: inputs.map(index => index.id),
+        })
+      }
+      catch (error) {
+        this.handleWorkerDeliveryError(ticket.id, assignment.id, error)
+        throw error
+      }
+    })
+  }
+
+  private async handleStopTicket(payload: StopPayload): Promise<void> {
+    const agentName = workerAgentName(payload.ticketId)
+    await this.withAgentLock(agentName, async () => {
+      const info = await this.opts.host.getAgentInfo?.(agentName)
+      if (info?.paneId !== undefined && info.paneId !== '') {
+        await this.opts.host.closePane(info.paneId)
+      }
+      this.delivery.clearAgent(agentName)
+      this.slots.release(payload.ticketId)
+    })
+  }
+
+  // --- AssessorPort ---
+
+  enqueue(candidate: Candidate): void {
+    this.delivery.cancelledEvals.delete(candidate.evalId)
+    this.opts.effects.enqueue('assessor.deliver', candidate.evalId, candidate)
+  }
+
+  cancel(evalId: string): void {
+    this.delivery.cancelledEvals.add(evalId)
+  }
+
+  isBusy(): boolean {
+    return this.delivery.lastObservedState.get('famlr-main') === 'working'
+  }
+
+  // --- ExecutorPort ---
+
+  startTicket(ticketId: string, assignmentId: string): void {
+    this.opts.effects.enqueue('executor.start', ticketId, { ticketId, assignmentId })
+  }
+
+  deliverInputs(ticketId: string, inputIds: string[]): void {
+    this.opts.effects.enqueue('executor.deliver', ticketId, { ticketId, inputIds })
+  }
+
+  stopTicket(ticketId: string, reason?: string): void {
+    this.opts.effects.enqueue('executor.stop', ticketId, { ticketId, reason })
+  }
+
+  resumeTicket(ticketId: string, assignmentId: string): void {
+    this.opts.effects.enqueue('executor.start', ticketId, { ticketId, assignmentId, resume: true })
+  }
+
+  /**
+   * Delivers a notice or relay message to the `famlr-main` coordinator pane.
+   */
+  async deliverMainNotice(text: string): Promise<void> {
+    await this.withAgentLock('famlr-main', async () => {
+      await this.panes.ensureMainPane()
+      await this.delivery.deliverOrQueue('famlr-main', {
+        role: 'main',
+        text,
+      })
+    })
+  }
+
+  /**
+   * Recycles `famlr-main` when its running driver or model diverges from the current policy.
+   */
+  async syncMainPolicy(): Promise<void> {
+    await this.withAgentLock('famlr-main', async () => {
+      await this.panes.checkAndSyncMainPolicy()
+    })
+  }
+
+  /**
+   * Handles a turn-end or lifecycle hook event (e.g. from `famlr internal hook-event`).
+   */
+  async onHookEvent(event: HookEvent): Promise<void> {
+    await this.withAgentLock(event.agentName, async () => {
+      const ticketId = ticketIdFromAgentName(event.agentName)
+      if (ticketId !== undefined && ticketId !== '' && event.sessionId !== undefined && event.sessionId !== '') {
+        this.panes.persistAgentSessionId(ticketId, event.sessionId)
+      }
+
+      const state = await this.opts.host.getAgentState(event.agentName)
+      this.delivery.lastObservedState.set(event.agentName, state)
+
+      if (state === 'blocked') {
+        this.delivery.emitBlockedAlert(event.agentName, ticketId)
+        return
+      }
+      if (state === 'working') {
+        return
+      }
+
+      if (['stop', 'idle', 'turn_end'].includes(event.event)) {
+        await this.delivery.completeTurnAndFlush(event.agentName)
+      }
+    })
+  }
+
+  /**
+   * Fallback liveness/settle poll when hooks are unavailable or delayed.
+   */
+  async pollAgents(): Promise<void> {
+    const agents = this.delivery.getTrackedAgentNames()
+    for (const agentName of agents) {
+      await this.withAgentLock(agentName, async () => {
+        await this.delivery.pollSingleAgent(agentName)
+      })
+    }
+  }
+
+  /**
+   * Startup reconciliation: marks any `running` assignment whose Herdr pane is `missing` as `interrupted`.
+   */
+  async reconcileInterruptedAssignments(): Promise<void> {
+    for (const ticket of this.opts.store.tickets.list()) {
+      if (!isLiveTicket(ticket))
+        continue
+      const latest = latestAssignment(ticket)
+      if (!latest || latest.state !== 'running')
+        continue
+      const agentName = workerAgentName(ticket.id)
+      const state = await this.opts.host.getAgentState(agentName)
+      if (state === 'missing') {
+        this.slots.release(ticket.id)
+        this.opts.engine.assignmentInterrupted(ticket.id, latest.id)
+      }
+      else {
+        const isOwnerWake = ticket.inputs.some(index => index.isOwner && (index.readAt === undefined || index.readAt === ''))
+        this.slots.acquire(ticket.id, isOwnerWake)
+        this.delivery.lastObservedState.set(agentName, state)
+        if (state === 'working' || state === 'blocked') {
+          this.delivery.activeTurns.set(agentName, [
+            {
+              role: 'executor',
+              text: '',
+              ticketId: ticket.id,
+              assignmentId: latest.id,
+            },
+          ])
+        }
+      }
+    }
+  }
+}

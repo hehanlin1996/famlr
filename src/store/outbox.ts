@@ -103,16 +103,6 @@ export class DurableOutbox implements OutboxPort {
   }
 
   /**
-   * Withdraws a pending message if it has not yet been sent.
-   */
-  withdraw(idempotencyKey: string): void {
-    const nowIso = new Date(this.now()).toISOString()
-    this.store.db
-      .prepare('UPDATE outbox SET status = \'withdrawn\', updated_at = ? WHERE id = ? AND status = \'pending\'')
-      .run(nowIso, idempotencyKey)
-  }
-
-  /**
    * Returns the current outbox row for `id`, or undefined if not found.
    */
   status(id: string): OutboxRow | undefined {

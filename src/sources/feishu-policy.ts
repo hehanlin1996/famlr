@@ -1,22 +1,15 @@
 import type { ScopeResolution } from '../core/index.ts'
+import type { SourcePolicyAdapter } from '../shared/source-adapters.ts'
 import { asRecord } from '../shared/json.ts'
+import { registerSourceAdapter } from '../shared/source-adapters.ts'
 
-export interface SourcePromptContribution {
-  renderPromptSummary: (source: { id: string, enabled: boolean, config: Record<string, unknown> }) => string[]
-}
-
-export interface SourcePolicyAdapter extends Partial<SourcePromptContribution> {
-  sourceId: string
-  resolveScope?: (
-    source: { enabled: boolean, config: Record<string, unknown> },
-    meta?: Record<string, unknown>,
-  ) => ScopeResolution
-  isOwner?: (
-    actorId: string,
-    sourceConfig: Record<string, unknown>,
-    globalOwnerId: string,
-  ) => boolean
-}
+export {
+  getSourceAdapter,
+  registerSourceAdapter,
+  renderSourcePromptSummary,
+  type SourcePolicyAdapter,
+  type SourcePromptContribution,
+} from '../shared/source-adapters.ts'
 
 /**
  * Resolves Feishu group chat listening scope from `chats`, `allowedChats`, and `otherChats`.
@@ -115,32 +108,6 @@ export const feishuSourceAdapter: SourcePolicyAdapter = {
   renderPromptSummary: renderFeishuPromptSummary,
 }
 
-const sourceAdapters = new Map<string, SourcePolicyAdapter>([
-  [feishuSourceAdapter.sourceId, feishuSourceAdapter],
-])
-
-/**
- * Registers or replaces a source policy/prompt adapter by `sourceId`.
- */
-export function registerSourceAdapter(adapter: SourcePolicyAdapter): void {
-  sourceAdapters.set(adapter.sourceId, adapter)
-}
-
-/**
- * Returns the registered adapter for `sourceId`, if any.
- */
-export function getSourceAdapter(sourceId: string): SourcePolicyAdapter | undefined {
-  return sourceAdapters.get(sourceId)
-}
-
-/**
- * Renders prompt summary lines contributed by all enabled registered source adapters.
- */
-export function renderSourcePromptSummary(
-  source: { id: string, enabled: boolean, config: Record<string, unknown> },
-): string[] {
-  if (!source.enabled) {
-    return []
-  }
-  return getSourceAdapter(source.id)?.renderPromptSummary?.(source) ?? []
+export function registerFeishuSourceAdapter(): void {
+  registerSourceAdapter(feishuSourceAdapter)
 }
