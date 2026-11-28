@@ -14,6 +14,13 @@ import type {
   Trigger,
 } from '../core/index.ts'
 import { z } from 'zod'
+import { getSourceAdapter } from '../sources/feishu-policy.ts'
+
+export const BUILTIN_TRUSTED_SOURCES: ReadonlySet<string> = new Set(['local', 'cron'])
+
+export function isBuiltinTrustedSource(source: string): boolean {
+  return BUILTIN_TRUSTED_SOURCES.has(source)
+}
 
 export const QuietHoursSchema = z.object({
   start: z.string().regex(/^\d{2}:\d{2}$/, 'Expected HH:MM'),
@@ -234,40 +241,6 @@ function isRuleMatching(rule: PolicyRule, trigger: Trigger): boolean {
   return true
 }
 
-function resolveFeishuGroupScope(
-  config: Record<string, unknown>,
-  chatId: string,
-): ScopeResolution {
-  const chats = asRecord(config.chats)
-  const chatRule = chatId === '' ? undefined : asRecord(chats?.[chatId])
-  if (chatRule) {
-    return {
-      listened: true,
-      observed: chatRule.mode === 'all_messages',
-      row: chatId,
-    }
-  }
-  const allowedChats = Array.isArray(config.allowedChats) ? config.allowedChats : []
-  if (chatId !== '' && allowedChats.includes(chatId)) {
-    return { listened: true, observed: true, row: chatId }
-  }
-  return config.otherChats === 'off'
-    ? { listened: false, observed: false, reason: 'chat_not_allowed' }
-    : { listened: true, observed: false, row: 'other_chats' }
-}
-
-function resolveFeishuScope(rec: SourceRecord, meta?: Record<string, unknown>): ScopeResolution {
-  const config = asRecord(rec.config) ?? {}
-  const areDirectMessagesEnabled = typeof config.directMessages === 'boolean' ? config.directMessages : true
-  if (meta?.direct === true || meta?.chatType === 'p2p') {
-    return areDirectMessagesEnabled
-      ? { listened: true, observed: false, row: 'direct' }
-      : { listened: false, observed: false, reason: 'direct_messages_disabled' }
-  }
-  const chatId = typeof meta?.chatId === 'string' ? meta.chatId : ''
-  return resolveFeishuGroupScope(config, chatId)
-}
-
 function resolveSourceScope(
   sources: ReadonlyMap<string, SourceRecord>,
   source: string,
@@ -277,10 +250,11 @@ function resolveSourceScope(
   if (!rec || !rec.enabled) {
     return { listened: false, observed: false, reason: 'source_disabled' }
   }
-  if (source !== 'feishu') {
-    return { listened: true, observed: true, row: 'default' }
+  const adapter = getSourceAdapter(source)
+  if (adapter?.resolveScope) {
+    return adapter.resolveScope(rec, meta)
   }
-  return resolveFeishuScope(rec, meta)
+  return { listened: true, observed: true, row: 'default' }
 }
 
 function lookupAdmissionCell(options: {
@@ -565,7 +539,7 @@ function evaluateGate(options: {
   }
 
   const matchedRule = policy.rules.find(rule => isRuleMatching(rule, trigger))
-  const isTrustedBuiltIn = trigger.source === 'local' || trigger.source === 'cron'
+  const isTrustedBuiltIn = isBuiltinTrustedSource(trigger.source)
   if (isTrustedBuiltIn && trigger.strength !== 'inferred') {
     return gateTrustedBuiltIn({
       policy,
@@ -725,8 +699,13 @@ export function buildPolicyView(
   }
 
   const isOwner = (actor: ActorReference): boolean => {
-    if (actor.source === 'local' || actor.source === 'cron') {
+    if (isBuiltinTrustedSource(actor.source)) {
       return true
+    }
+    const adapter = getSourceAdapter(actor.source)
+    if (adapter?.isOwner) {
+      const sourceConfig = sources.get(actor.source)?.config ?? {}
+      return adapter.isOwner(actor.id, sourceConfig, policy.ownerOpenId)
     }
     return policy.ownerOpenId !== '' && actor.id === policy.ownerOpenId
   }
@@ -752,6 +731,7 @@ export function buildPolicyView(
     isPaused: () => policy.paused,
     policyRevision: () => policyRevision,
     isOwner,
+    isTrustedBuiltinSource: isBuiltinTrustedSource,
     canControlTicket,
     resolveScope: (source, meta) => resolveSourceScope(sources, source, meta),
     gate: (trigger, context) => evaluateGate({ policy, sources, isOwner, trigger, context }),

@@ -44,6 +44,7 @@ export interface PolicyView {
   isPaused: () => boolean
   policyRevision: () => number
   isOwner: (actor: ActorReference) => boolean
+  isTrustedBuiltinSource?: (source: string) => boolean
   canControlTicket: (actor: ActorReference, ticket?: Ticket) => boolean
   resolveScope: (source: string, meta?: Record<string, unknown>) => ScopeResolution
   gate: (trigger: Trigger, context?: GateContext) => GateResult

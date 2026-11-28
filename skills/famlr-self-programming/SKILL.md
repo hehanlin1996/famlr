@@ -1,6 +1,6 @@
 ---
 name: famlr-self-programming
-description: Guide for Famlr Executors creating or updating custom Source scripts, Bus trigger contracts, and Feishu interactive card conventions.
+description: Guide for Famlr Executors creating or updating custom Source scripts, Bus trigger contracts, and generic source policy configuration.
 ---
 
 # Famlr Self-Programming Guide
@@ -59,15 +59,9 @@ Response: `{ "results": [{ "id": "...", "status": "stored" | "duplicate" | "filt
    - `{ "status": "gone", "reason": "..." }`
      Response: `{ "ok": true }`
 
-## 2. Feishu Card Rules
+## 2. Source Policy & Scope Configuration (`famlr_configure`)
 
-- Interactive cards sent by the Feishu adapter should include `ticketId` and `idempotencyKey` metadata when applicable.
-- Keep card bodies concise: title, status badge, 1–3 line summary, and clear action buttons (`Approve`, `Stop`, `Retry`) mapped back to Famlr triggers.
-- Never embed raw terminal dumps in Feishu cards; link or summarize concisely.
-
-## 3. Group Chat Policy & Feishu Scope (`famlr_configure`)
-
-Always read the current config via `famlr_query` (`target: "policy"` or `"sources"`) before applying updates so existing fields and sibling chats/sources are preserved.
+Always read the current config via `famlr_query` (`target: "policy"` or `"sources"`) before applying updates so existing fields and sibling sources/scopes are preserved.
 
 ### Updating `PolicyConfig` (`sourcePolicies` & `acceptMode`)
 
@@ -77,11 +71,11 @@ Always read the current config via `famlr_query` (`target: "policy"` or `"source
   "policy": {
     "acceptMode": "auto",
     "sourcePolicies": {
-      "feishu": {
-        "allowedActors": ["ou_teammate_1"],
-        "allowedBots": ["cli_ci_bot"],
+      "<sourceId>": {
+        "allowedActors": ["actor_1"],
+        "allowedBots": ["bot_1"],
         "admission": {
-          "oc_team_chat": {
+          "<scopeKey>": {
             "listedUnaddressed": "inferred",
             "unlistedAddressed": "explicit",
             "unlistedUnaddressed": "ignore"
@@ -90,31 +84,27 @@ Always read the current config via `famlr_query` (`target: "policy"` or `"source
       }
     }
   },
-  "reason": "Allow teammates and CI bot in oc_team_chat"
+  "reason": "Allow listed actors and bot in <scopeKey>"
 }
 ```
 
-### Updating Feishu Group Listening Scope (`chats` & `otherChats`)
+### Updating a Source Record (`famlr_configure`)
 
 ```json
 {
   "target": "source",
   "source": {
-    "id": "feishu",
-    "title": "Built-in Feishu",
+    "id": "<sourceId>",
+    "title": "Custom Source",
     "kind": "daemon",
-    "command": "famlr internal source-feishu",
+    "command": "node ./my-source.mjs",
     "enabled": true,
-    "config": {
-      "directMessages": true,
-      "otherChats": "mention_only",
-      "chats": {
-        "oc_team_chat": { "mode": "all_messages", "name": "Team Chat" }
-      }
-    }
+    "config": {}
   },
-  "reason": "Listen to all messages in Team Chat"
+  "reason": "Enable custom source"
 }
 ```
+
+For Feishu-specific interactive card rules, listening scope (`chats`, `otherChats`), and `lark-cli` context-fetching commands, see `skills/feishu-adapter/SKILL.md`.
 
 Every policy/source mutation is versioned in SQLite (`famlr policy history` / `famlr policy rollback <rev>`).

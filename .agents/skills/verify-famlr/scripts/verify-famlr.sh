@@ -344,8 +344,8 @@ EOF
       const attachments = parsed.flatMap(p => Array.isArray(p.meta?.attachments) ? p.meta.attachments : []);
       const hasOwner = texts.some(t => t.includes("l3a feishu smoke"));
       const hasEcho = texts.some(t => t.includes("bot self echo"));
-      const imgAtt = attachments.find(a => a.fileKey === "img_l3a_1");
-      const bigAtt = attachments.find(a => a.fileKey === "file_l3a_big_1");
+      const imgAtt = attachments.find(a => (a.sourceMeta?.fileKey ?? a.fileKey) === "img_l3a_1");
+      const bigAtt = attachments.find(a => (a.sourceMeta?.fileKey ?? a.fileKey) === "file_l3a_big_1");
       const hasImageLocal = Boolean(imgAtt?.localPath && fs.existsSync(imgAtt.localPath));
       const hasBigPending = Boolean(bigAtt?.pendingDownload === true && !bigAtt?.localPath);
       if (hasEcho) process.exit(2);

@@ -4,6 +4,7 @@ import type { DriverKind } from './driver.ts'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
+import { renderSourcePromptSummary } from '../sources/feishu-policy.ts'
 import { asDriverKind, resolveAvailableExecutorDrivers } from './driver.ts'
 
 function readOptionalFile(filePath: string): string {
@@ -50,24 +51,18 @@ function renderSourcePolicies(sourcePolicies: PolicyConfig['sourcePolicies']): s
   return lines
 }
 
-function renderFeishuScopeSummary(sources?: SourceRecord[]): string[] {
-  const feishu = sources?.find(s => s.id === 'feishu')
-  if (!feishu || !feishu.enabled) {
+function renderEnabledSourceSummaries(sources?: SourceRecord[]): string[] {
+  if (!sources || sources.length === 0) {
     return []
   }
-  const config = feishu.config
-  const otherChats = config.otherChats === 'off' ? 'off' : 'mention_only'
-  const areDirectMessagesEnabled = typeof config.directMessages === 'boolean' ? config.directMessages : true
-  const chatsObject = typeof config.chats === 'object' && config.chats !== null && !Array.isArray(config.chats)
-    ? (config.chats as Record<string, { mode?: string, name?: string }>)
-    : {}
-  const chatEntries = Object.entries(chatsObject).map(
-    ([id, rule]) => `${rule.name ?? id}(${id}): ${rule.mode ?? 'mention_only'}`,
-  )
-  return [
-    `- feishuScope: directMessages=${areDirectMessagesEnabled}, otherChats=${otherChats}`,
-    ...(chatEntries.length > 0 ? [`- feishuChats: ${chatEntries.join('; ')}`] : []),
-  ]
+  const lines: string[] = []
+  for (const source of sources) {
+    if (!source.enabled) {
+      continue
+    }
+    lines.push(...renderSourcePromptSummary(source))
+  }
+  return lines
 }
 
 function formatDriverLine(kind: DriverKind, policy: PolicyConfig, isDefault: boolean): string {
@@ -125,7 +120,7 @@ function renderPolicySection(
     ...(policy.defaultExecutorModel === undefined ? [] : [`- defaultExecutorModel: ${policy.defaultExecutorModel}`]),
     renderQuietHours(policy.quietHours),
     ...renderSourcePolicies(policy.sourcePolicies),
-    ...renderFeishuScopeSummary(sources),
+    ...renderEnabledSourceSummaries(sources),
     ...renderPolicyRules(policy.rules),
     ...renderAvailableExecutorDrivers(policy, installedDrivers),
   ]
@@ -295,27 +290,34 @@ function optionalFiniteNumber(record: Record<string, unknown>, field: string): n
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function hasAnyAttachmentField(attachment: TriggerAttachment): boolean {
+  return attachment.kind !== undefined
+    || attachment.fileName !== undefined
+    || attachment.localPath !== undefined
+    || attachment.downloadHint !== undefined
+    || attachment.pendingDownload !== undefined
+    || attachment.sourceMeta !== undefined
+}
+
 function parseAttachmentRecord(item: unknown): TriggerAttachment | undefined {
-  if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+  if (!isPlainRecord(item)) {
     return undefined
   }
-  const rec = item as Record<string, unknown>
-  const messageId = optionalNonEmptyString(rec, 'messageId')
-  const fileKey = optionalNonEmptyString(rec, 'fileKey')
-  const resourceType = rec.resourceType === 'image' || rec.resourceType === 'file' ? rec.resourceType : undefined
-  if (messageId === undefined || fileKey === undefined || resourceType === undefined) {
-    return undefined
+  const attachment: TriggerAttachment = {
+    kind: optionalNonEmptyString(item, 'kind') ?? optionalNonEmptyString(item, 'resourceType'),
+    fileName: optionalNonEmptyString(item, 'fileName'),
+    sizeBytes: optionalFiniteNumber(item, 'sizeBytes'),
+    localPath: optionalNonEmptyString(item, 'localPath'),
+    pendingDownload: typeof item.pendingDownload === 'boolean' ? item.pendingDownload : undefined,
+    downloadHint: optionalNonEmptyString(item, 'downloadHint'),
+    downloadError: optionalNonEmptyString(item, 'downloadError'),
+    sourceMeta: isPlainRecord(item.sourceMeta) ? item.sourceMeta : undefined,
   }
-  return {
-    messageId,
-    fileKey,
-    resourceType,
-    fileName: optionalNonEmptyString(rec, 'fileName'),
-    sizeBytes: optionalFiniteNumber(rec, 'sizeBytes'),
-    localPath: optionalNonEmptyString(rec, 'localPath'),
-    pendingDownload: typeof rec.pendingDownload === 'boolean' ? rec.pendingDownload : undefined,
-    downloadError: optionalNonEmptyString(rec, 'downloadError'),
-  }
+  return hasAnyAttachmentField(attachment) ? attachment : undefined
 }
 
 function extractMetaAttachments(meta?: Record<string, unknown>): TriggerAttachment[] {
@@ -334,13 +336,19 @@ function extractMetaAttachments(meta?: Record<string, unknown>): TriggerAttachme
 }
 
 function formatAttachmentLine(attachment: TriggerAttachment): string {
-  const label = attachment.fileName ?? attachment.fileKey
+  const kind = attachment.kind ?? 'file'
+  const label = attachment.fileName ?? 'attachment'
   const sizePart = attachment.sizeBytes === undefined ? '' : ` (${attachment.sizeBytes}B)`
   if (attachment.localPath !== undefined && attachment.localPath !== '') {
-    return `[${attachment.resourceType}] ${label}${sizePart}: localPath=${attachment.localPath} (use read_file)`
+    return `[${kind}] ${label}${sizePart}: localPath=${attachment.localPath} (use read_file)`
   }
-  const downloadCommand = `lark-cli im +messages-resources-download --as bot --message-id ${attachment.messageId} --file-key ${attachment.fileKey} --type ${attachment.resourceType} --output ${label}`
-  return `[${attachment.resourceType}] ${label}${sizePart}: pendingDownload=true (run: ${downloadCommand})`
+  if (attachment.downloadHint !== undefined && attachment.downloadHint !== '') {
+    return `[${kind}] ${label}${sizePart}: pendingDownload=true (run: ${attachment.downloadHint})`
+  }
+  const errorPart = attachment.downloadError !== undefined && attachment.downloadError !== ''
+    ? ` error=${attachment.downloadError}`
+    : ''
+  return `[${kind}] ${label}${sizePart}: pendingDownload=true${errorPart}`
 }
 
 function renderCandidateTriggerLines(trigger: Trigger): string[] {
@@ -390,22 +398,46 @@ export function formatCandidateEnvelope(
   return lines.join('\n')
 }
 
+function formatScalarMetadataValue(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    return value === '' ? undefined : value
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value)
+  }
+  if (typeof value === 'boolean') {
+    return String(value)
+  }
+  return undefined
+}
+
+function collectMetadataEntries(record: Record<string, unknown>, keys: readonly string[]): string[] {
+  const lines: string[] = []
+  for (const field of keys) {
+    const formatted = formatScalarMetadataValue(record[field])
+    if (formatted !== undefined) {
+      lines.push(`${field}: ${formatted}`)
+    }
+  }
+  return lines
+}
+
+function resolveMetadataKeys(triggerMeta: Record<string, unknown>, explicitContext: unknown): string[] {
+  const rawKeys = Array.isArray(explicitContext)
+    ? explicitContext.filter((k): k is string => typeof k === 'string' && k !== '')
+    : Object.keys(triggerMeta)
+  return rawKeys.filter(field => !field.startsWith('_') && field !== 'attachments' && field !== 'contextFields')
+}
+
 function renderContextMetadata(triggerMeta?: Record<string, unknown>): string[] {
   if (!triggerMeta) {
     return []
   }
-  const fields = ['chatId', 'messageId', 'parentId', 'feishuThreadId'] as const
-  const lines: string[] = []
-  for (const field of fields) {
-    const value = triggerMeta[field]
-    if (typeof value === 'string' && value !== '') {
-      lines.push(`${field}: ${value}`)
-    }
-  }
-  if (lines.length === 0) {
-    return []
-  }
-  return ['[Context Metadata]', ...lines]
+  const explicitContext = triggerMeta.contextFields
+  const lines = isPlainRecord(explicitContext)
+    ? collectMetadataEntries(explicitContext, Object.keys(explicitContext))
+    : collectMetadataEntries(triggerMeta, resolveMetadataKeys(triggerMeta, explicitContext))
+  return lines.length === 0 ? [] : ['[Context Metadata]', ...lines]
 }
 
 /**
