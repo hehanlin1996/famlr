@@ -118,18 +118,19 @@ node dist/cli/main.js attach main
 
 ## CLI 与环境变量
 
-| 命令                                                                                 | 说明                                            |
-| ------------------------------------------------------------------------------------ | ----------------------------------------------- |
-| `famlr init [--owner-open-id <ou_xxx>] [--enable-feishu] [--lark-profile <profile>]` | 初始化数据目录、Git 化 `wiki/` 与 `state.db`    |
-| `famlr doctor [--json]`                                                              | 检查核心运行时依赖、Agent Driver 与守护进程状态 |
-| `famlr daemon <start [--foreground] \| stop \| restart \| status>`                   | 管理 `famlr` 守护进程                           |
-| `famlr send "<message>" [--thread <id>] [--wait \| --no-wait] [--timeout <ms>]`      | 发送本地消息并可选等待回复                      |
-| `famlr tickets [list \| show <id> \| stop <id> \| retry <id>]`                       | 查看或控制后台工单                              |
-| `famlr sources [list \| show <id> \| logs <id> \| enable <id> \| disable <id>]`      | 管理与查看事件源                                |
-| `famlr policy [show \| pause \| resume \| history \| rollback <rev>]`                | 查看、暂停/恢复或回滚策略版本                   |
-| `famlr trace [<id>] [--limit <n>] [--json]`                                          | 查看评估、工单与 Driver 链路追踪                |
-| `famlr logs [<target>] [--lines <n>] [-f \| --follow]`                               | 查看守护进程或事件源日志                        |
-| `famlr attach [main \| <ticket-id>]`                                                 | 实时接入运行中的 `Herdr` Agent 终端             |
+| 命令                                                                                 | 说明                                                |
+| ------------------------------------------------------------------------------------ | --------------------------------------------------- |
+| `famlr init [--owner-open-id <ou_xxx>] [--enable-feishu] [--lark-profile <profile>]` | 初始化数据目录、Git 化 `wiki/` 与 `state.db`        |
+| `famlr doctor [--json]`                                                              | 检查核心运行时依赖、Agent Driver 与守护进程状态     |
+| `famlr daemon <start [--foreground] \| stop \| restart \| status>`                   | 管理 `famlr` 守护进程                               |
+| `famlr send "<message>" [--thread <id>] [--wait \| --no-wait] [--timeout <ms>]`      | 发送本地消息并可选等待回复                          |
+| `famlr tickets [list \| show <id> \| stop <id> \| retry <id>]`                       | 查看或控制后台工单                                  |
+| `famlr sources [list \| show <id> \| logs <id> \| enable <id> \| disable <id>]`      | 管理与查看事件源                                    |
+| `famlr policy [show \| pause \| resume \| history \| rollback <rev>]`                | 查看、暂停/恢复或回滚策略版本                       |
+| `famlr trace [<id>] [--limit <n>] [--json]`                                          | 查看评估、工单与 Driver 链路追踪                    |
+| `famlr logs [<target>] [--lines <n>] [-f \| --follow]`                               | 查看守护进程或事件源日志                            |
+| `famlr web [--host <addr>] [--port <port>]`                                          | 启动本地 Web 控制台（默认 `http://127.0.0.1:4310`） |
+| `famlr attach [main \| <ticket-id>]`                                                 | 实时接入运行中的 `Herdr` Agent 终端                 |
 
 常用环境变量：
 
