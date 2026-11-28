@@ -287,6 +287,64 @@ function parseMessageContentRecord(message: Record<string, unknown>): Record<str
   return asRecord(rawContent)
 }
 
+function buildFeishuDownloadHint(options: {
+  messageId: string
+  fileKey: string
+  resourceType: 'image' | 'file'
+  fileName?: string
+}): string {
+  const fallbackName = options.resourceType === 'image' ? `${options.fileKey}.png` : options.fileKey
+  const outputName = sanitizeAttachmentFileName(options.fileName, fallbackName)
+  return `lark-cli im +messages-resources-download --as bot --message-id ${options.messageId} --file-key ${options.fileKey} --type ${options.resourceType} --output ${outputName}`
+}
+
+function buildFeishuAttachment(options: {
+  messageId: string
+  fileKey: string
+  resourceType: 'image' | 'file'
+  fileName?: string
+  sizeBytes?: number
+}): TriggerAttachment {
+  return {
+    kind: options.resourceType,
+    ...(options.fileName !== undefined && { fileName: options.fileName }),
+    ...(options.sizeBytes !== undefined && { sizeBytes: options.sizeBytes }),
+    downloadHint: buildFeishuDownloadHint(options),
+    sourceMeta: {
+      messageId: options.messageId,
+      fileKey: options.fileKey,
+      resourceType: options.resourceType,
+    },
+  }
+}
+
+function pickFeishuResourceType(rawType: unknown): 'image' | 'file' | undefined {
+  return rawType === 'image' || rawType === 'file' ? rawType : undefined
+}
+
+function extractFeishuAttachmentMetaFromRecord(rec: Record<string, unknown>): {
+  messageId: string
+  fileKey: string
+  resourceType: 'image' | 'file'
+} | undefined {
+  const sourceMeta = asRecord(rec.sourceMeta) ?? {}
+  const messageId = pickFirstString(sourceMeta.messageId, rec.messageId)
+  const fileKey = pickFirstString(sourceMeta.fileKey, rec.fileKey)
+  const resourceType = pickFeishuResourceType(sourceMeta.resourceType ?? rec.resourceType ?? rec.kind)
+  if (messageId === undefined || fileKey === undefined || resourceType === undefined) {
+    return undefined
+  }
+  return { messageId, fileKey, resourceType }
+}
+
+function extractFeishuAttachmentMeta(attachment: TriggerAttachment): {
+  messageId: string
+  fileKey: string
+  resourceType: 'image' | 'file'
+} | undefined {
+  return extractFeishuAttachmentMetaFromRecord(attachment as unknown as Record<string, unknown>)
+}
+
 function parsePostImageElement(element: unknown, messageId: string): TriggerAttachment | undefined {
   const rec = asRecord(element)
   const imageKey = rec?.tag === 'img' ? asString(rec.image_key) : undefined
@@ -294,13 +352,13 @@ function parsePostImageElement(element: unknown, messageId: string): TriggerAtta
     return undefined
   }
   const sizeBytes = parsePositiveInt(rec?.file_size ?? rec?.size)
-  return {
+  return buildFeishuAttachment({
     messageId,
     fileKey: imageKey,
     resourceType: 'image',
     fileName: asString(rec?.file_name) ?? `${imageKey}.png`,
-    ...(sizeBytes !== undefined && { sizeBytes }),
-  }
+    sizeBytes,
+  })
 }
 
 function collectPostLineAttachments(options: {
@@ -317,7 +375,8 @@ function collectPostLineAttachments(options: {
     if (!attachment) {
       continue
     }
-    const dedupeKey = `image:${attachment.fileKey}`
+    const meta = extractFeishuAttachmentMeta(attachment)
+    const dedupeKey = `image:${meta?.fileKey ?? attachment.fileName ?? ''}`
     if (options.seen.has(dedupeKey)) {
       continue
     }
@@ -356,26 +415,26 @@ function extractSingleAttachment(
   const sizeBytes = parsePositiveInt(contentRecord.file_size ?? contentRecord.size)
   const imageKey = asString(contentRecord.image_key)
   if (imageKey !== undefined && messageType !== 'post') {
-    return {
+    return buildFeishuAttachment({
       messageId,
       fileKey: imageKey,
       resourceType: 'image',
       fileName: asString(contentRecord.file_name) ?? `${imageKey}.png`,
-      ...(sizeBytes !== undefined && { sizeBytes }),
-    }
+      sizeBytes,
+    })
   }
   const fileKey = asString(contentRecord.file_key)
   if (fileKey === undefined) {
     return undefined
   }
   const fileName = asString(contentRecord.file_name)
-  return {
+  return buildFeishuAttachment({
     messageId,
     fileKey,
     resourceType: 'file',
-    ...(fileName !== undefined && { fileName }),
-    ...(sizeBytes !== undefined && { sizeBytes }),
-  }
+    fileName,
+    sizeBytes,
+  })
 }
 
 function extractMessageAttachments(
@@ -978,9 +1037,10 @@ function resolveAttachmentDateDirectory(atIso: string): string {
 
 function resolveUniqueAttachmentFileName(
   attachment: TriggerAttachment,
+  meta: { fileKey: string, resourceType: 'image' | 'file' },
   usedFileNames?: Set<string>,
 ): string {
-  const fallbackName = attachment.resourceType === 'image' ? `${attachment.fileKey}.png` : attachment.fileKey
+  const fallbackName = meta.resourceType === 'image' ? `${meta.fileKey}.png` : meta.fileKey
   const baseName = sanitizeAttachmentFileName(attachment.fileName, fallbackName)
   if (!usedFileNames) {
     return baseName
@@ -989,7 +1049,7 @@ function resolveUniqueAttachmentFileName(
     usedFileNames.add(baseName)
     return baseName
   }
-  const uniqueName = `${sanitizeAttachmentFileName(attachment.fileKey, 'attachment')}_${baseName}`
+  const uniqueName = `${sanitizeAttachmentFileName(meta.fileKey, 'attachment')}_${baseName}`
   usedFileNames.add(uniqueName)
   return uniqueName
 }
@@ -1002,6 +1062,39 @@ export interface DownloadMessageResourceOptions {
   usedFileNames?: Set<string>
 }
 
+async function execFeishuResourceDownload(options: {
+  runner: LarkRunner
+  meta: { messageId: string, fileKey: string, resourceType: 'image' | 'file' }
+  targetDirectory: string
+  safeFileName: string
+}): Promise<{ ok: true } | { ok: false, error: string }> {
+  const { runner, meta, targetDirectory, safeFileName } = options
+  try {
+    mkdirSync(targetDirectory, { recursive: true })
+    const result = await runner.exec([
+      'im',
+      '+messages-resources-download',
+      '--as',
+      'bot',
+      '--message-id',
+      meta.messageId,
+      '--file-key',
+      meta.fileKey,
+      '--type',
+      meta.resourceType,
+      '--output',
+      safeFileName,
+    ], { cwd: targetDirectory })
+    if (result.exitCode === 0) {
+      return { ok: true }
+    }
+    return { ok: false, error: result.stderr.trim() || result.stdout.trim() || `exit_code_${result.exitCode}` }
+  }
+  catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) }
+  }
+}
+
 /**
  * Downloads a Feishu message attachment (`< 20MB` or unknown size) into
  * `<famlrHome>/attachments/YYYY-MM-DD/<messageId>/` with `cwd` set to the target directory.
@@ -1011,57 +1104,35 @@ export async function downloadMessageResource(
   options: DownloadMessageResourceOptions,
 ): Promise<TriggerAttachment> {
   const { runner, attachment, famlrHome, at, usedFileNames } = options
+  const meta = extractFeishuAttachmentMeta(attachment)
+  if (!meta) {
+    return { ...attachment, pendingDownload: true, downloadError: 'missing_feishu_attachment_metadata' }
+  }
+  const downloadHint = attachment.downloadHint ?? buildFeishuDownloadHint({ ...meta, fileName: attachment.fileName })
+  const sourceMeta = attachment.sourceMeta ?? meta
   if (attachment.sizeBytes !== undefined && attachment.sizeBytes >= FEISHU_MEDIA_PRE_DOWNLOAD_LIMIT_BYTES) {
-    return { ...attachment, pendingDownload: true }
+    return { ...attachment, pendingDownload: true, downloadHint, sourceMeta }
   }
 
-  const dateDirectory = resolveAttachmentDateDirectory(at ?? '')
-  const safeMessageId = sanitizeAttachmentFileName(attachment.messageId, 'unknown-message')
-  const targetDirectory = path.join(famlrHome, 'attachments', dateDirectory, safeMessageId)
-  const safeFileName = resolveUniqueAttachmentFileName(attachment, usedFileNames)
-
-  try {
-    mkdirSync(targetDirectory, { recursive: true })
-    const result = await runner.exec([
-      'im',
-      '+messages-resources-download',
-      '--as',
-      'bot',
-      '--message-id',
-      attachment.messageId,
-      '--file-key',
-      attachment.fileKey,
-      '--type',
-      attachment.resourceType,
-      '--output',
-      safeFileName,
-    ], { cwd: targetDirectory })
-    if (result.exitCode === 0) {
-      return {
-        ...attachment,
-        fileName: safeFileName,
-        localPath: path.join(targetDirectory, safeFileName),
-      }
+  const targetDirectory = path.join(
+    famlrHome,
+    'attachments',
+    resolveAttachmentDateDirectory(at ?? ''),
+    sanitizeAttachmentFileName(meta.messageId, 'unknown-message'),
+  )
+  const safeFileName = resolveUniqueAttachmentFileName(attachment, meta, usedFileNames)
+  const outcome = await execFeishuResourceDownload({ runner, meta, targetDirectory, safeFileName })
+  if (outcome.ok) {
+    return {
+      kind: attachment.kind ?? meta.resourceType,
+      fileName: safeFileName,
+      ...(attachment.sizeBytes !== undefined && { sizeBytes: attachment.sizeBytes }),
+      localPath: path.join(targetDirectory, safeFileName),
+      sourceMeta,
     }
-    const errorMessage = result.stderr.trim() || result.stdout.trim() || `exit_code_${result.exitCode}`
-    logStderr('feishu', 'attachment.download_failed', {
-      messageId: attachment.messageId,
-      fileKey: attachment.fileKey,
-      resourceType: attachment.resourceType,
-      error: errorMessage,
-    })
-    return { ...attachment, pendingDownload: true, downloadError: errorMessage }
   }
-  catch (error) {
-    const errorMessage = error instanceof Error ? error.message : String(error)
-    logStderr('feishu', 'attachment.download_failed', {
-      messageId: attachment.messageId,
-      fileKey: attachment.fileKey,
-      resourceType: attachment.resourceType,
-      error: errorMessage,
-    })
-    return { ...attachment, pendingDownload: true, downloadError: errorMessage }
-  }
+  logStderr('feishu', 'attachment.download_failed', { ...meta, error: outcome.error })
+  return { ...attachment, pendingDownload: true, downloadHint, downloadError: outcome.error, sourceMeta }
 }
 
 /**
@@ -1486,22 +1557,15 @@ export class FeishuSourceDaemon {
 
   private parseTriggerAttachmentItem(item: unknown): TriggerAttachment | undefined {
     const rec = asRecord(item)
-    if (!rec) {
+    const meta = rec ? extractFeishuAttachmentMetaFromRecord(rec) : undefined
+    if (!rec || !meta) {
       return undefined
     }
-    const messageId = asString(rec.messageId)
-    const fileKey = asString(rec.fileKey)
-    const resourceType = rec.resourceType === 'image' || rec.resourceType === 'file' ? rec.resourceType : undefined
-    if (messageId === undefined || fileKey === undefined || resourceType === undefined) {
-      return undefined
-    }
-    return {
-      messageId,
-      fileKey,
-      resourceType,
+    return buildFeishuAttachment({
+      ...meta,
       fileName: asString(rec.fileName),
       sizeBytes: typeof rec.sizeBytes === 'number' ? rec.sizeBytes : undefined,
-    }
+    })
   }
 
   private async enrichTriggerAttachments(trigger: Trigger): Promise<Trigger> {

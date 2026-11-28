@@ -1388,10 +1388,14 @@ describe('feishu source', () => {
     expect(imageTrigger?.text).toBe('[image]')
     expect(imageTrigger?.meta.attachments).toEqual([
       {
-        messageId: 'om_img_1',
-        fileKey: 'img_v2_abc',
-        resourceType: 'image',
+        kind: 'image',
         fileName: 'img_v2_abc.png',
+        downloadHint: 'lark-cli im +messages-resources-download --as bot --message-id om_img_1 --file-key img_v2_abc --type image --output img_v2_abc.png',
+        sourceMeta: {
+          messageId: 'om_img_1',
+          fileKey: 'img_v2_abc',
+          resourceType: 'image',
+        },
       },
     ])
 
@@ -1415,11 +1419,15 @@ describe('feishu source', () => {
     expect(fileTrigger?.text).toBe('[file: report.pdf]')
     expect(fileTrigger?.meta.attachments).toEqual([
       {
-        messageId: 'om_file_1',
-        fileKey: 'file_v2_xyz',
-        resourceType: 'file',
+        kind: 'file',
         fileName: 'report.pdf',
         sizeBytes: 2048,
+        downloadHint: 'lark-cli im +messages-resources-download --as bot --message-id om_file_1 --file-key file_v2_xyz --type file --output report.pdf',
+        sourceMeta: {
+          messageId: 'om_file_1',
+          fileKey: 'file_v2_xyz',
+          resourceType: 'file',
+        },
       },
     ])
 
@@ -1447,16 +1455,24 @@ describe('feishu source', () => {
     expect(postTrigger?.text).toBe('Bug Screenshot\nSee attached:')
     expect(postTrigger?.meta.attachments).toEqual([
       {
-        messageId: 'om_post_1',
-        fileKey: 'img_post_1',
-        resourceType: 'image',
+        kind: 'image',
         fileName: 'img_post_1.png',
+        downloadHint: 'lark-cli im +messages-resources-download --as bot --message-id om_post_1 --file-key img_post_1 --type image --output img_post_1.png',
+        sourceMeta: {
+          messageId: 'om_post_1',
+          fileKey: 'img_post_1',
+          resourceType: 'image',
+        },
       },
       {
-        messageId: 'om_post_1',
-        fileKey: 'img_post_2',
-        resourceType: 'image',
+        kind: 'image',
         fileName: 'img_post_2.png',
+        downloadHint: 'lark-cli im +messages-resources-download --as bot --message-id om_post_1 --file-key img_post_2 --type image --output img_post_2.png',
+        sourceMeta: {
+          messageId: 'om_post_1',
+          fileKey: 'img_post_2',
+          resourceType: 'image',
+        },
       },
     ])
   })
@@ -1484,11 +1500,14 @@ describe('feishu source', () => {
       famlrHome,
       at: '2026-11-28T10:00:00.000Z',
       attachment: {
-        messageId: 'om_small_1',
-        fileKey: 'img_small_1',
-        resourceType: 'image',
+        kind: 'image',
         fileName: '../unsafe/shot.png',
         sizeBytes: 1024,
+        sourceMeta: {
+          messageId: 'om_small_1',
+          fileKey: 'img_small_1',
+          resourceType: 'image',
+        },
       },
     })
     const expectedDirectory = path.join(famlrHome, 'attachments', '2026-11-28', 'om_small_1')
@@ -1515,15 +1534,19 @@ describe('feishu source', () => {
       famlrHome,
       at: '2026-11-28T10:00:00.000Z',
       attachment: {
-        messageId: 'om_big_1',
-        fileKey: 'file_big_1',
-        resourceType: 'file',
+        kind: 'file',
         fileName: 'dump.tar.gz',
         sizeBytes: FEISHU_MEDIA_PRE_DOWNLOAD_LIMIT_BYTES,
+        sourceMeta: {
+          messageId: 'om_big_1',
+          fileKey: 'file_big_1',
+          resourceType: 'file',
+        },
       },
     })
     expect(large.localPath).toBeUndefined()
     expect(large.pendingDownload).toBe(true)
+    expect(large.downloadHint).toContain('lark-cli im +messages-resources-download --as bot --message-id om_big_1 --file-key file_big_1 --type file --output dump.tar.gz')
     expect(execCalls).toHaveLength(1)
 
     const failed = await downloadMessageResource({
@@ -1531,10 +1554,13 @@ describe('feishu source', () => {
       famlrHome,
       at: '2026-11-28T10:00:00.000Z',
       attachment: {
-        messageId: 'om_fail_1',
-        fileKey: 'img_fail',
-        resourceType: 'image',
+        kind: 'image',
         fileName: 'fail.png',
+        sourceMeta: {
+          messageId: 'om_fail_1',
+          fileKey: 'img_fail',
+          resourceType: 'image',
+        },
       },
     })
     expect(failed.localPath).toBeUndefined()

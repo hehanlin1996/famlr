@@ -1,5 +1,6 @@
 import type { Assignment, Thread, Ticket, Trigger, TriggerDisposition } from './model.ts'
 import type { PartDependencies } from './part.ts'
+import type { PolicyView } from './ports.ts'
 import type { Replies } from './replies.ts'
 import type { Tickets } from './tickets.ts'
 import { isoTime, key, threadKey } from './ids.ts'
@@ -15,18 +16,19 @@ interface ReachedTarget {
   isOwn: boolean
 }
 
-function resolveAddressedKind(trigger: Trigger): Trigger['addressed'] {
+function resolveAddressedKind(trigger: Trigger, policy: PolicyView): Trigger['addressed'] {
   if (trigger.addressed !== undefined) {
     return trigger.addressed
   }
-  const isTrustedBuiltIn = trigger.source === 'local' || trigger.source === 'cron'
+  const isTrustedBuiltIn = policy.isTrustedBuiltinSource?.(trigger.source)
+    ?? (trigger.source === 'local' || trigger.source === 'cron')
   return isTrustedBuiltIn && trigger.strength !== 'inferred' ? 'direct' : undefined
 }
 
-function normalizeIncomingTrigger(trigger: Trigger): Trigger {
+function normalizeIncomingTrigger(trigger: Trigger, policy: PolicyView): Trigger {
   const at = isoTime(trigger.at)
   const isHuman = trigger.human ?? true
-  const addressed = resolveAddressedKind(trigger)
+  const addressed = resolveAddressedKind(trigger, policy)
   return {
     ...trigger,
     at,
@@ -230,7 +232,7 @@ export class Intake {
       return 'duplicate'
     }
 
-    const normalized = normalizeIncomingTrigger(trigger)
+    const normalized = normalizeIncomingTrigger(trigger, this.deps.policy)
     const { at } = normalized
     this.deps.repo.triggers.save(normalized)
     this.deps.events.emit({

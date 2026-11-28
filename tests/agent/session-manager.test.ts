@@ -1394,7 +1394,8 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(executorPrompt).toContain('## Real-Repository Coding Rules')
     expect(executorPrompt).toContain('git worktree')
     expect(executorPrompt).toContain('famlr/<ticketId>-<slug>')
-    expect(executorPrompt).toContain('gh pr create --draft')
+    expect(executorPrompt).toContain('Draft PR/MR')
+    expect(executorPrompt).not.toContain('gh pr create --draft')
     expect(executorPrompt).toContain('NEVER')
 
     const initHome = path.join(temporaryDirectory, 'init-home')
@@ -1403,30 +1404,28 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(userMd).toContain('## Repositories')
   })
 
-  it('formatCandidateEnvelope and formatWorkerEnvelope render localPath and pendingDownload attachments', () => {
+  it('formatCandidateEnvelope and formatWorkerEnvelope render localPath and generic downloadHint attachments and contextFields', () => {
     const attachments = [
       {
-        messageId: 'om_att_1',
-        fileKey: 'img_1',
-        resourceType: 'image' as const,
+        kind: 'image',
         fileName: 'shot.png',
         sizeBytes: 1024,
         localPath: '/var/lib/famlr/attachments/2026-11-28/om_att_1/shot.png',
+        sourceMeta: { messageId: 'om_att_1', fileKey: 'img_1', resourceType: 'image' },
       },
       {
-        messageId: 'om_att_1',
-        fileKey: 'file_big',
-        resourceType: 'file' as const,
+        kind: 'file',
         fileName: 'dump.zip',
         sizeBytes: 25 * 1024 * 1024,
         pendingDownload: true,
+        downloadHint: 'curl -sL https://example.com/dump.zip -o dump.zip',
       },
     ]
 
     const candidateText = formatCandidateEnvelope(
       {
         evalId: 'eval_att_1',
-        threadKey: 'feishu:oc_1',
+        threadKey: 'github:org/repo#42',
         triggerIds: ['trg_att_1'],
         mode: 'auto',
         deadlineAt: '2026-11-28T10:01:00.000Z',
@@ -1434,9 +1433,9 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       [
         {
           id: 'trg_att_1',
-          source: 'feishu',
-          threads: [{ source: 'feishu', id: 'oc_1:om_att_1' }],
-          actor: { source: 'feishu', id: 'ou_owner' },
+          source: 'github',
+          threads: [{ source: 'github', id: 'org/repo#42' }],
+          actor: { source: 'github', id: 'alice' },
           isOwner: true,
           strength: 'explicit',
           addressed: 'direct',
@@ -1449,7 +1448,7 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(candidateText).toContain('localPath=/var/lib/famlr/attachments/2026-11-28/om_att_1/shot.png')
     expect(candidateText).toContain('use read_file')
     expect(candidateText).toContain('pendingDownload=true')
-    expect(candidateText).toContain('lark-cli im +messages-resources-download --as bot --message-id om_att_1 --file-key file_big --type file --output dump.zip')
+    expect(candidateText).toContain('run: curl -sL https://example.com/dump.zip -o dump.zip')
 
     const ticket = {
       id: 'tk_att_1',
@@ -1465,11 +1464,16 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       updatedAt: '2026-11-28T10:00:00.000Z',
     }
     const workerText = formatWorkerEnvelope(ticket, ticket.assignments[0], ticket.inputs, undefined, {
-      messageId: 'om_att_1',
+      repo: 'org/repo',
+      prNumber: 42,
+      _internalToken: 'secret',
       attachments,
     })
     expect(workerText).toContain('attachments:')
     expect(workerText).toContain('localPath=/var/lib/famlr/attachments/2026-11-28/om_att_1/shot.png')
     expect(workerText).toContain('pendingDownload=true')
+    expect(workerText).toContain('repo: org/repo')
+    expect(workerText).toContain('prNumber: 42')
+    expect(workerText).not.toContain('_internalToken')
   })
 })
