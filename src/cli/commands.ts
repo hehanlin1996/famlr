@@ -1,5 +1,5 @@
-import type { Ticket } from '../core/index.ts'
-import type { PageResult, PolicyConfig, SourceRecord, VersionEntry } from '../store/index.ts'
+import type { Goal, GoalStatus, Ticket } from '../core/index.ts'
+import type { GoalCascadeResult, PageResult, PolicyConfig, SourceRecord, VersionEntry } from '../store/index.ts'
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -14,7 +14,8 @@ import { runFeishuSourceCli } from '../sources/feishu.ts'
 import { sendLocalMessage } from '../sources/local.ts'
 import {
   openSqliteStore,
-
+  resolveGoalOrThrow,
+  updateGoalStatusOffline,
 } from '../store/index.ts'
 
 export function resolveFamlrHome(homeDirectory?: string): string {
@@ -141,6 +142,46 @@ export async function ticketsRetry(famlrHome: string, id: string): Promise<unkno
     action: 'retryTicket',
     ticketId: id,
   })
+}
+
+export async function goalsList(famlrHome: string, status?: GoalStatus): Promise<{ items: Goal[] }> {
+  const rpcResponse = await tryBusRpc<{ items: Goal[] }>(famlrHome, {
+    method: 'goals',
+    action: 'list',
+    ...((status !== undefined) && { status }),
+  })
+  if (rpcResponse)
+    return rpcResponse
+  return withStore(famlrHome, store => ({ items: store.goals.list(status === undefined ? undefined : { status }) }))
+}
+
+export async function goalsShow(famlrHome: string, idOrSlug: string): Promise<Goal> {
+  const rpcResponse = await tryBusRpc<Goal>(famlrHome, {
+    method: 'goals',
+    action: 'get',
+    id: idOrSlug,
+  })
+  if (rpcResponse)
+    return rpcResponse
+  return withStore(famlrHome, store => resolveGoalOrThrow(store, idOrSlug))
+}
+
+export async function goalsUpdateStatus(
+  famlrHome: string,
+  idOrSlug: string,
+  ...rest: [status: GoalStatus, reason?: string]
+): Promise<GoalCascadeResult> {
+  const [status, reason] = rest
+  const rpcResponse = await tryBusRpc<GoalCascadeResult>(famlrHome, {
+    method: 'goals',
+    action: 'updateStatus',
+    id: idOrSlug,
+    status,
+    ...((reason !== undefined) && { reason }),
+  })
+  if (rpcResponse)
+    return rpcResponse
+  return withStore(famlrHome, store => updateGoalStatusOffline({ store, idOrSlug, status, reason }))
 }
 
 export async function sourcesList(famlrHome: string): Promise<SourceRecord[]> {

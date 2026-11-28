@@ -3,11 +3,13 @@ import type { DriverKind } from '../agent/driver.ts'
 import type {
   DecisionOutcome,
   Engine,
+  Goal,
   PolicyView,
   Trigger,
 } from '../core/index.ts'
 import type {
   DurableOutbox,
+  GoalCascadeResult,
   SourceRecord,
   SqliteStore,
 } from '../store/index.ts'
@@ -30,9 +32,10 @@ import {
 } from '../core/index.ts'
 import {
   buildPolicyView,
+  buildUpdatedGoalStatus,
+  cascadeDisableGoalSources,
   mergePolicyConfig,
   PolicyConfigSchema,
-
 } from '../store/index.ts'
 import {
   CursorPutRequestSchema,
@@ -51,6 +54,7 @@ export interface BusServerOptions {
   store: SqliteStore
   outbox: DurableOutbox
   engine: Engine
+  wikiDir?: string
   policyView?: () => PolicyView
   detectInstalledDrivers?: () => ReadonlySet<DriverKind>
   unlinkStaleSocket?: boolean
@@ -103,6 +107,41 @@ function requireNonEmpty(value: string | undefined, label: string): string {
     throw new HttpError(400, 'badRequest', `${label} is required`)
   }
   return value
+}
+
+function slugifyGoalInput(raw: string): string {
+  return raw
+    .toLowerCase()
+    .trim()
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean)
+    .join('-')
+}
+
+function ensureGoalWikiFile(wikiDirectory: string | undefined, goal: Goal): void {
+  if (wikiDirectory === undefined || wikiDirectory === '') {
+    return
+  }
+  const targetPath = path.join(wikiDirectory, goal.wikiPath)
+  if (fs.existsSync(targetPath)) {
+    return
+  }
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true })
+  const content = [
+    `# ${goal.title}`,
+    '',
+    `- Goal ID: ${goal.id}`,
+    `- Status: ${goal.status}`,
+    `- Created: ${goal.createdAt}`,
+    '',
+    '## Objective',
+    '',
+    '## Acceptance / Stop Conditions',
+    '',
+    '## Progress Log',
+    '',
+  ].join('\n')
+  fs.writeFileSync(targetPath, content, 'utf8')
 }
 
 /**
@@ -483,6 +522,89 @@ export class BusServer {
     }
   }
 
+  private createGoalFromRpc(request: Extract<RpcRequest, { method: 'goals' }>): Goal {
+    const { store } = this.options
+    const rawSlug = request.slug ?? (request.title === undefined ? '' : slugifyGoalInput(request.title))
+    const slug = requireNonEmpty(rawSlug, 'slug or title')
+    if (store.goals.getBySlug(slug)) {
+      throw new HttpError(409, 'conflict', `Goal slug already exists: ${slug}`)
+    }
+    const nowIso = new Date().toISOString()
+    const goal: Goal = {
+      id: request.id ?? `goal-${randomUUID()}`,
+      slug,
+      title: request.title ?? slug,
+      status: 'active',
+      wikiPath: `wiki/goals/${slug}.md`,
+      channel: request.channel ?? { source: 'local', thread: { source: 'local', id: `goal:${slug}` } },
+      consecutiveFailures: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    }
+    ensureGoalWikiFile(this.options.wikiDir, goal)
+    return store.goals.create(goal)
+  }
+
+  private updateGoalStatusFromRpc(request: Extract<RpcRequest, { method: 'goals' }>): GoalCascadeResult {
+    const idOrSlug = requireNonEmpty(request.id ?? request.slug, 'id')
+    if (!request.status) {
+      throw new HttpError(400, 'badRequest', 'status is required')
+    }
+    const { store, engine } = this.options
+    const status = request.status
+    const reason = request.reason ?? `Goal ${status}`
+    const nowIso = new Date().toISOString()
+
+    return store.atomic(() => {
+      const existing = store.goals.get(idOrSlug) ?? store.goals.getBySlug(idOrSlug)
+      if (!existing) {
+        throw new HttpError(404, 'notFound', `Unknown goal: ${idOrSlug}`)
+      }
+      const updated = store.goals.update(buildUpdatedGoalStatus(existing, status, nowIso))
+      if (status === 'active') {
+        return { goal: updated, disabledCronJobs: [], disabledSources: [], stoppedTicketIds: [] }
+      }
+      const { disabledCronJobs, disabledSources } = cascadeDisableGoalSources(store, updated.id, 'goal:cascade')
+      const stoppedTicketIds: string[] = []
+      for (const ticket of store.tickets.list()) {
+        if (ticket.goalId !== updated.id || ticket.ended !== undefined) {
+          continue
+        }
+        engine.stopTicket(ticket.id, reason)
+        stoppedTicketIds.push(ticket.id)
+      }
+      if (disabledCronJobs.length > 0 || disabledSources.length > 0) {
+        store.afterCommit(() => {
+          this.options.onPolicyOrSourcesChanged?.()
+        })
+      }
+      return { goal: updated, disabledCronJobs, disabledSources, stoppedTicketIds }
+    })
+  }
+
+  private handleRpcGoals(request: Extract<RpcRequest, { method: 'goals' }>): unknown {
+    const { store } = this.options
+    switch (request.action) {
+      case 'create': {
+        return this.createGoalFromRpc(request)
+      }
+      case 'list': {
+        return { items: store.goals.list(request.status === undefined ? undefined : { status: request.status }) }
+      }
+      case 'get': {
+        const idOrSlug = requireNonEmpty(request.id ?? request.slug, 'id')
+        const goal = store.goals.get(idOrSlug) ?? store.goals.getBySlug(idOrSlug)
+        if (!goal) {
+          throw new HttpError(404, 'notFound', `Unknown goal: ${idOrSlug}`)
+        }
+        return goal
+      }
+      case 'updateStatus': {
+        return this.updateGoalStatusFromRpc(request)
+      }
+    }
+  }
+
   private async dispatchRpc(request: RpcRequest): Promise<unknown> {
     const { engine, store } = this.options
     const handlers: Record<RpcRequest['method'], () => Promise<unknown> | unknown> = {
@@ -500,6 +622,7 @@ export class BusServer {
       query: () => this.handleRpcQuery(request as Extract<RpcRequest, { method: 'query' }>),
       configure: () => this.handleRpcConfigure(request as Extract<RpcRequest, { method: 'configure' }>),
       policyAction: () => this.handleRpcPolicyAction(request as Extract<RpcRequest, { method: 'policyAction' }>),
+      goals: () => this.handleRpcGoals(request as Extract<RpcRequest, { method: 'goals' }>),
       hookEvent: async () => {
         const hookRequest = request as Extract<RpcRequest, { method: 'hookEvent' }>
         return this.options.onHookEvent

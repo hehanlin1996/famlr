@@ -153,13 +153,14 @@ function listWikiSlugs(directoryPath: string): string[] {
 }
 
 /**
- * Scans `<wikiDir>/wiki/projects` and `<wikiDir>/wiki/topics` for existing markdown pages
- * and renders a compact index so agents reuse existing slugs instead of creating duplicates.
+ * Scans `<wikiDir>/wiki/projects`, `<wikiDir>/wiki/topics`, and `<wikiDir>/wiki/goals` for existing
+ * markdown pages and renders a compact index so agents reuse existing slugs instead of creating duplicates.
  */
 export function renderWikiIndex(wikiDirectory: string): string {
   const projects = listWikiSlugs(path.join(wikiDirectory, 'wiki', 'projects'))
   const topics = listWikiSlugs(path.join(wikiDirectory, 'wiki', 'topics'))
-  if (projects.length === 0 && topics.length === 0) {
+  const goals = listWikiSlugs(path.join(wikiDirectory, 'wiki', 'goals'))
+  if (projects.length === 0 && topics.length === 0 && goals.length === 0) {
     return ''
   }
   const lines = ['## Wiki Index']
@@ -168,6 +169,9 @@ export function renderWikiIndex(wikiDirectory: string): string {
   }
   if (topics.length > 0) {
     lines.push(`- topics: ${topics.join(', ')}`)
+  }
+  if (goals.length > 0) {
+    lines.push(`- goals: ${goals.join(', ')}`)
   }
   return lines.join('\n')
 }

@@ -209,6 +209,16 @@ export const RpcRequestSchema = z.discriminatedUnion('method', [
     text: z.string().optional(),
   }),
   z.object({
+    method: z.literal('goals'),
+    action: z.enum(['create', 'list', 'get', 'updateStatus']),
+    id: z.string().min(1).optional(),
+    slug: z.string().min(1).optional(),
+    title: z.string().min(1).optional(),
+    status: z.enum(['active', 'paused', 'achieved', 'cancelled']).optional(),
+    channel: ChannelReferenceSchema.optional(),
+    reason: z.string().optional(),
+  }),
+  z.object({
     method: z.literal('hookEvent'),
     event: UnknownRecordSchema,
   }),

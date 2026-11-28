@@ -89,6 +89,7 @@ function initWikiGitRepo(wikiDirectory: string, nowIso: string): void {
   writeIfMissing(path.join(wikiDirectory, 'wiki', 'projects', '.gitkeep'), '')
   writeIfMissing(path.join(wikiDirectory, 'wiki', 'people', '.gitkeep'), '')
   writeIfMissing(path.join(wikiDirectory, 'wiki', 'topics', '.gitkeep'), '')
+  writeIfMissing(path.join(wikiDirectory, 'wiki', 'goals', '.gitkeep'), '')
   writeIfMissing(
     path.join(wikiDirectory, 'wiki', 'preferences.md'),
     '# Preferences\n\nCommunication and workflow preferences.\n',

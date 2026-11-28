@@ -1,4 +1,5 @@
-import type { OutboxOutcome, OutboxRow } from '../store/index.ts'
+import type { ChannelReference, Goal, GoalStatus } from '../core/index.ts'
+import type { GoalCascadeResult, OutboxOutcome, OutboxRow } from '../store/index.ts'
 import type {
   PostTriggersResponse,
   RpcRequest,
@@ -144,5 +145,26 @@ export class BusClient {
 
   async rpc<T = unknown>(request: RpcRequest): Promise<T> {
     return this.request<T>('POST', '/v1/rpc', request)
+  }
+
+  async createGoal(input: {
+    id?: string
+    slug?: string
+    title: string
+    channel?: ChannelReference
+  }): Promise<Goal> {
+    return this.rpc<Goal>({ method: 'goals', action: 'create', ...input })
+  }
+
+  async listGoals(status?: GoalStatus): Promise<{ items: Goal[] }> {
+    return this.rpc<{ items: Goal[] }>({ method: 'goals', action: 'list', status })
+  }
+
+  async getGoal(idOrSlug: string): Promise<Goal> {
+    return this.rpc<Goal>({ method: 'goals', action: 'get', id: idOrSlug })
+  }
+
+  async updateGoalStatus(idOrSlug: string, status: GoalStatus, reason?: string): Promise<GoalCascadeResult> {
+    return this.rpc<GoalCascadeResult>({ method: 'goals', action: 'updateStatus', id: idOrSlug, status, reason })
   }
 }

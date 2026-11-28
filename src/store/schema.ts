@@ -97,6 +97,17 @@ CREATE TABLE IF NOT EXISTS outbox (
 );
 CREATE INDEX IF NOT EXISTS idx_outbox_claim ON outbox (source, status, next_attempt_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_outbox_fifo ON outbox (ticket_id, channel_key, status);
+
+CREATE TABLE IF NOT EXISTS goals (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_goals_slug ON goals (slug);
+CREATE INDEX IF NOT EXISTS idx_goals_status_updated ON goals (status, updated_at DESC);
 `
 
 /**
