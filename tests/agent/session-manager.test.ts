@@ -35,12 +35,11 @@ import { initFamlrHome } from '../../src/cli/init.ts'
 import { Engine } from '../../src/core/index.ts'
 import {
   buildPolicyView,
+  DEFAULT_MEMORY_UPKEEP_PROMPT,
   DurableOutbox,
   EffectsQueue,
   openSqliteStore,
-
   PolicyConfigSchema,
-
 } from '../../src/store/index.ts'
 
 interface RecordedPrompt {
@@ -1475,5 +1474,140 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(workerText).toContain('repo: org/repo')
     expect(workerText).toContain('prNumber: 42')
     expect(workerText).not.toContain('_internalToken')
+  })
+
+  it('surfaces skillsDir without workflowsDir, clarifies USER.md heading, indexes wiki/people, slims executor policy, and documents worker reports/goals/silent upkeep', async () => {
+    const peopleDirectory = path.join(wikiDirectory, 'wiki', 'people')
+    fs.mkdirSync(peopleDirectory, { recursive: true })
+    fs.writeFileSync(path.join(peopleDirectory, 'alice.md'), '# Alice', 'utf8')
+
+    expect(renderWikiIndex(wikiDirectory)).toContain('- people: alice')
+
+    const mainPrompt = composeMainPrompt(wikiDirectory, policy, {
+      sources: store.sources.list(),
+      installedDrivers: new Set(['claude']),
+    })
+    expect(mainPrompt).toContain('## Owner (USER.md)')
+    expect(mainPrompt).toContain('- skillsDir:')
+    expect(mainPrompt).not.toContain('workflowsDir')
+    expect(mainPrompt).toContain('[Worker Report]')
+    expect(mainPrompt).toContain('famlr_goal')
+    expect(mainPrompt).toContain('meta.goalId')
+    expect(mainPrompt).toContain('[Goal Auto-Paused]')
+    expect(mainPrompt).toContain('`unavailable`')
+    expect(mainPrompt).toContain('`MEMORY.md`')
+    expect(mainPrompt).not.toContain('wiki/MEMORY.md')
+
+    const sampleTicket = {
+      id: 'tk_slim_1',
+      slug: 'slim-policy',
+      title: 'Slim policy',
+      scope: 'Verify slim executor policy',
+      origin: { triggerId: 'trg_slim_1', triggerIds: ['trg_slim_1'] },
+      channels: [ownerChannel],
+      inputs: [],
+      undelivered: [],
+      assignments: [{ id: 'asg_1', state: 'queued' as const, createdAt: '2026-11-26T10:00:00.000Z' }],
+      createdAt: '2026-11-26T10:00:00.000Z',
+      updatedAt: '2026-11-26T10:00:00.000Z',
+    }
+    const execPrompt = composeExecutorPrompt(wikiDirectory, sampleTicket, policy, {
+      sources: store.sources.list(),
+    })
+    expect(execPrompt).toContain('## Owner (USER.md)')
+    expect(execPrompt).toContain('- skillsDir:')
+    expect(execPrompt).not.toContain('workflowsDir')
+    expect(execPrompt).toContain('## Policy Constraints (from SQLite PolicyConfig)')
+    expect(execPrompt).toContain('- maxWorkers: 3')
+    expect(execPrompt).toContain('quietHours:')
+    expect(execPrompt).toContain('Auto-handle owner DMs')
+    expect(execPrompt).not.toContain('acceptMode:')
+    expect(execPrompt).not.toContain('defaultMainDriver:')
+    expect(execPrompt).not.toContain('defaultExecutorDriver:')
+    expect(execPrompt).not.toContain('sourcePolicies:')
+    expect(execPrompt).not.toContain('### Available Executor Drivers')
+
+    expect(execPrompt).toContain('silent: true')
+    expect(execPrompt).toContain('silentUpkeep: true')
+    expect(execPrompt).toContain('wiki/goals/')
+    expect(execPrompt).toContain('wiki/people/')
+    expect(execPrompt).toContain('memory/')
+
+    expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('wiki/goals/')
+    expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('wiki/people/')
+    expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('memory/')
+    expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('silent: true')
+    expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('silentUpkeep: true')
+
+    const initHome = path.join(temporaryDirectory, 'init-no-workflows')
+    await initFamlrHome(initHome, { probeBins: false })
+    expect(fs.existsSync(path.join(initHome, 'workflows'))).toBe(false)
+  })
+
+  it('merges attachments and metadata across batched triggers in resolveTriggerMeta while deduplicating attachments', async () => {
+    const { engine } = createHarness()
+    const sharedPath = path.join(temporaryDirectory, 'shared.png')
+    const firstPath = path.join(temporaryDirectory, 'first.png')
+    const secondPath = path.join(temporaryDirectory, 'second.pdf')
+    const sharedAttachment = {
+      kind: 'image',
+      fileName: 'shared.png',
+      localPath: sharedPath,
+    }
+    const firstAttachment = {
+      kind: 'image',
+      fileName: 'first.png',
+      localPath: firstPath,
+    }
+    const secondAttachment = {
+      kind: 'file',
+      fileName: 'second.pdf',
+      localPath: secondPath,
+    }
+
+    const trigger1: Trigger = {
+      ...makeTrigger('trg_batch_1', 'First message'),
+      meta: {
+        chatId: 'oc_1',
+        firstOnly: 'keep-me',
+        contextFields: { messageId: 'om_1', firstCtx: 'a' },
+        attachments: [firstAttachment, sharedAttachment],
+      },
+    }
+    const trigger2: Trigger = {
+      ...makeTrigger('trg_batch_2', 'Second message'),
+      meta: {
+        chatId: 'oc_1',
+        secondOnly: 'added',
+        contextFields: { messageId: 'om_2', secondCtx: 'b' },
+        attachments: [sharedAttachment, secondAttachment],
+      },
+    }
+
+    engine.receive(trigger1)
+    nowMs += 100
+    engine.evaluateDue()
+    const accepted = engine.decide(trigger1.id, {
+      kind: 'accept',
+      title: 'Batched media',
+      scope: 'Inspect all batched attachments',
+    })
+
+    engine.receive(trigger2)
+    nowMs += 100
+    engine.evaluateDue()
+    engine.attach(accepted.ticketId!, trigger2.id)
+
+    await effects.drain()
+
+    const workerPrompt = host.submittedPrompts.find(item => item.agentName === `worker-${accepted.ticketId!}`)
+    expect(workerPrompt).toBeDefined()
+    expect(workerPrompt!.text).toContain(`localPath=${firstPath}`)
+    expect(workerPrompt!.text).toContain(`localPath=${sharedPath}`)
+    expect(workerPrompt!.text).toContain(`localPath=${secondPath}`)
+    expect(workerPrompt!.text.split(`localPath=${sharedPath}`).length - 1).toBe(1)
+    expect(workerPrompt!.text).toContain('firstCtx: a')
+    expect(workerPrompt!.text).toContain('secondCtx: b')
+    expect(workerPrompt!.text).toContain('messageId: om_2')
   })
 })

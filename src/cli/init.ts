@@ -312,7 +312,6 @@ export async function initFamlrHome(
     'runtime',
     'wiki',
     'sources',
-    'workflows',
     'work',
   ]) {
     fs.mkdirSync(path.join(famlrHome, relativeDirectory), { recursive: true })
