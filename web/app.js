@@ -335,7 +335,7 @@ function linkedCronSources(goalId) {
 }
 
 async function loadGoalWikiIntoEditor(goal) {
-  const relatedPath = goal.wikiPath.startsWith('wiki/') ? goal.wikiPath.slice(5) : goal.wikiPath
+  const relatedPath = goal.wikiPath
   const ta = qs('#goal-wiki-ta')
   if (!ta) {
     return
@@ -392,7 +392,7 @@ function renderGoalDetailPane(goal, tickets) {
 
   const linkedTickets = tickets.filter(ticket => ticket.goalId === goal.id)
   const probes = linkedCronSources(goal.id)
-  const relatedWikiPath = goal.wikiPath.startsWith('wiki/') ? goal.wikiPath.slice(5) : goal.wikiPath
+  const relatedWikiPath = goal.wikiPath
   const statusButton = goal.status === 'active'
     ? `<button class="btn btn-sm" data-goal-status="paused" data-goal-id="${escapeHtml(goal.id)}" type="button">${escapeHtml(t('goals.pause'))}</button>`
     : `<button class="btn btn-terra btn-sm" data-goal-status="active" data-goal-id="${escapeHtml(goal.id)}" type="button">${escapeHtml(t('goals.resume'))}</button>`
