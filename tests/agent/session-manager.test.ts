@@ -31,6 +31,7 @@ import {
 } from '../../src/agent/prompt-composer.ts'
 import { SessionManager } from '../../src/agent/session-manager.ts'
 import { HerdrHost, resolveHerdrSessionName } from '../../src/agent/terminal-host.ts'
+import { initFamlrHome } from '../../src/cli/init.ts'
 import { Engine } from '../../src/core/index.ts'
 import {
   buildPolicyView,
@@ -1366,5 +1367,39 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     await effects.drain()
 
     expect(host.specs.get('famlr-main')?.args).toContain('gemini-4-hydrogen-medium')
+  })
+
+  it('includes repo alias guidance in Main prompt, worktree/Draft-PR rules in Executor prompt, and ## Repositories in init USER.md', async () => {
+    const mainPrompt = composeMainPrompt(wikiDirectory, policy, {
+      sources: store.sources.list(),
+    })
+    expect(mainPrompt).toContain('## Repositories')
+    expect(mainPrompt).toContain('Repository routing')
+    expect(mainPrompt).toContain('famlr_route')
+
+    const sampleTicket = {
+      id: 'tk_wt_1',
+      slug: 'worktree-check',
+      title: 'Worktree check',
+      scope: 'Update repo via worktree',
+      origin: { triggerId: 'trg_wt_1', triggerIds: ['trg_wt_1'] },
+      channels: [ownerChannel],
+      inputs: [],
+      undelivered: [],
+      assignments: [{ id: 'asg_1', state: 'queued' as const, createdAt: '2026-11-26T10:00:00.000Z' }],
+      createdAt: '2026-11-26T10:00:00.000Z',
+      updatedAt: '2026-11-26T10:00:00.000Z',
+    }
+    const executorPrompt = composeExecutorPrompt(wikiDirectory, sampleTicket, policy)
+    expect(executorPrompt).toContain('## Real-Repository Coding Rules')
+    expect(executorPrompt).toContain('git worktree')
+    expect(executorPrompt).toContain('famlr/<ticketId>-<slug>')
+    expect(executorPrompt).toContain('gh pr create --draft')
+    expect(executorPrompt).toContain('NEVER')
+
+    const initHome = path.join(temporaryDirectory, 'init-home')
+    await initFamlrHome(initHome, { probeBins: false })
+    const userMd = fs.readFileSync(path.join(initHome, 'wiki', 'USER.md'), 'utf8')
+    expect(userMd).toContain('## Repositories')
   })
 })
