@@ -1,6 +1,7 @@
-import type { Decision, Thread, Ticket, Trigger, TriggerDisposition } from './model.ts'
+import type { Decision, Goal, Thread, Ticket, Trigger, TriggerDisposition } from './model.ts'
 import type {
   DecisionRepo,
+  GoalRepo,
   Repositories,
   ThreadRepo,
   TicketRepo,
@@ -13,6 +14,7 @@ interface Snapshot {
   threads: Map<string, Thread>
   tickets: Map<string, Ticket>
   decisions: Map<string, Decision>
+  goals: Map<string, Goal>
 }
 
 function cloneMap<V>(source: Map<string, V>): Map<string, V> {
@@ -32,6 +34,7 @@ export class MemoryRepositories implements Repositories {
   private threadMap = new Map<string, Thread>()
   private ticketMap = new Map<string, Ticket>()
   private decisionMap = new Map<string, Decision>()
+  private goalMap = new Map<string, Goal>()
 
   readonly triggers: TriggerRepo = {
     get: (id) => {
@@ -82,6 +85,32 @@ export class MemoryRepositories implements Repositories {
     },
   }
 
+  readonly goals: GoalRepo = {
+    create: (goal) => {
+      this.goalMap.set(goal.id, structuredClone(goal))
+      return structuredClone(goal)
+    },
+    get: (id) => {
+      const value = this.goalMap.get(id)
+      return value ? structuredClone(value) : undefined
+    },
+    getBySlug: (slug) => {
+      for (const goal of this.goalMap.values()) {
+        if (goal.slug === slug) {
+          return structuredClone(goal)
+        }
+      }
+    },
+    list: (filter) => {
+      const all = Array.from(this.goalMap.values(), value => structuredClone(value))
+      return filter?.status ? all.filter(goal => goal.status === filter.status) : all
+    },
+    update: (goal) => {
+      this.goalMap.set(goal.id, structuredClone(goal))
+      return structuredClone(goal)
+    },
+  }
+
   atomic<T>(function_: () => T): T {
     const snapshot: Snapshot = {
       triggers: cloneMap(this.triggerMap),
@@ -89,6 +118,7 @@ export class MemoryRepositories implements Repositories {
       threads: cloneMap(this.threadMap),
       tickets: cloneMap(this.ticketMap),
       decisions: cloneMap(this.decisionMap),
+      goals: cloneMap(this.goalMap),
     }
     try {
       return function_()
@@ -99,6 +129,7 @@ export class MemoryRepositories implements Repositories {
       this.threadMap = snapshot.threads
       this.ticketMap = snapshot.tickets
       this.decisionMap = snapshot.decisions
+      this.goalMap = snapshot.goals
       throw error
     }
   }

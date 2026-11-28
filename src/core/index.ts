@@ -60,6 +60,7 @@ export type {
   ExecutorPort,
   GateContext,
   GateResult,
+  GoalRepo,
   OutboundMessage,
   OutboxPort,
   PolicyView,

@@ -39,6 +39,36 @@ function isTicketStopped(ticket: Ticket): boolean {
   return ticket.ended?.reason === 'stopped' || ticket.ended?.byOwner === true
 }
 
+function isGoalInCooldown(goal: { cooldownUntil?: string }, nowIso: string): boolean {
+  if (goal.cooldownUntil === undefined || goal.cooldownUntil === '') {
+    return false
+  }
+  const cooldownMs = Date.parse(goal.cooldownUntil)
+  return !Number.isNaN(cooldownMs) && Date.parse(nowIso) < cooldownMs
+}
+
+function checkGoalProactiveSuppression(
+  dependencies: PartDependencies,
+  trigger: Trigger,
+): NonNullable<TriggerDisposition['filtered']> | undefined {
+  const goalId = typeof trigger.meta.goalId === 'string' ? trigger.meta.goalId : ''
+  const isProactive = trigger.source === 'cron' || trigger.human === false
+  if (goalId === '' || !isProactive || trigger.meta.urgent === true) {
+    return undefined
+  }
+  const goal = dependencies.repo.goals?.get(goalId)
+  if (!goal) {
+    return undefined
+  }
+  if (goal.status !== 'active') {
+    return [{ code: 'filtered_policy', detail: `Goal ${goal.id} is ${goal.status}` }]
+  }
+  if (isGoalInCooldown(goal, isoTime(dependencies.now()))) {
+    return [{ code: 'filtered_policy', detail: `Goal ${goal.id} is in cooldown until ${goal.cooldownUntil}` }]
+  }
+  return undefined
+}
+
 function canReachTicket(options: {
   dependencies: PartDependencies
   ticket: Ticket
@@ -215,6 +245,16 @@ export class Intake {
       return this.filterTrigger({
         triggerId: normalized.id,
         reasons: [{ code: 'filtered_scope', detail: scope.reason ?? 'Source or scope is not listened' }],
+        at,
+        hasFanout: false,
+      })
+    }
+
+    const goalSuppression = checkGoalProactiveSuppression(this.deps, normalized)
+    if (goalSuppression) {
+      return this.filterTrigger({
+        triggerId: normalized.id,
+        reasons: goalSuppression,
         at,
         hasFanout: false,
       })

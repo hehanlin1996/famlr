@@ -154,6 +154,7 @@ export interface WorkerReport {
   state: ReportState
   summary: string
   question?: string
+  silent?: boolean
   at: string
 }
 

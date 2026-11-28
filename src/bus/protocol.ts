@@ -135,6 +135,7 @@ export const WorkerReportSchema = z.object({
   state: z.enum(['progress', 'waiting', 'attention', 'ready', 'blocked', 'failed', 'dropped']),
   summary: z.string(),
   question: z.string().optional(),
+  silent: z.boolean().optional(),
   at: z.string(),
 })
 

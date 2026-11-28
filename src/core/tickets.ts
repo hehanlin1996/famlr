@@ -11,6 +11,12 @@ import {
 } from './model.ts'
 import { enqueueForEval, getOrCreateThread, isHandedBackFromTicket } from './part.ts'
 
+function extractGoalId(trigger: Trigger): string | undefined {
+  return typeof trigger.meta.goalId === 'string' && trigger.meta.goalId !== ''
+    ? trigger.meta.goalId
+    : undefined
+}
+
 function trimDashes(value: string): string {
   let start = 0
   let end = value.length
@@ -120,6 +126,7 @@ export class Tickets {
     const now = isoTime(this.deps.now())
     const ticketId = key('ticket', trigger.id)
     const slug = options.slug ?? slugify(options.title)
+    const goalId = extractGoalId(trigger)
 
     const allTriggerIds = triggerIds.length > 0 ? triggerIds : [trigger.id]
     const inputs = this.collectTriggerInputs(ticketId, trigger, allTriggerIds)
@@ -129,6 +136,7 @@ export class Tickets {
       slug,
       title: options.title,
       scope: options.scope,
+      ...(goalId !== undefined && { goalId }),
       ...(options.mandate !== undefined && { mandate: options.mandate }),
       origin: {
         triggerId: trigger.id,

@@ -13,6 +13,56 @@ import {
 import { enqueueForEval, isHandedBackFromTicket, updateDisposition } from './part.ts'
 import { canRetry } from './stage.ts'
 
+function recordGoalFailure(options: {
+  dependencies: PartDependencies
+  goal: NonNullable<ReturnType<NonNullable<PartDependencies['repo']['goals']>['get']>>
+  ticketId: string
+  now: string
+}): void {
+  const { dependencies, goal, ticketId, now } = options
+  const nextFailures = goal.consecutiveFailures + 1
+  const shouldAutoPause = nextFailures >= 3 && goal.status === 'active'
+  dependencies.repo.goals!.update({
+    ...goal,
+    consecutiveFailures: nextFailures,
+    ...(shouldAutoPause && { status: 'paused' as const }),
+    updatedAt: now,
+  })
+  if (shouldAutoPause) {
+    dependencies.events.emit({
+      type: 'goal.auto_paused',
+      goalId: goal.id,
+      slug: goal.slug,
+      consecutiveFailures: nextFailures,
+      ticketId,
+      at: now,
+    })
+  }
+}
+
+function updateGoalFailureState(options: {
+  dependencies: PartDependencies
+  ticket: Ticket
+  report: WorkerReport
+  now: string
+}): void {
+  const { dependencies, ticket, report, now } = options
+  if (ticket.goalId === undefined || ticket.goalId === '' || !dependencies.repo.goals) {
+    return
+  }
+  const goal = dependencies.repo.goals.get(ticket.goalId)
+  if (!goal) {
+    return
+  }
+  if (report.state === 'failed') {
+    recordGoalFailure({ dependencies, goal, ticketId: ticket.id, now })
+    return
+  }
+  if (report.state === 'ready' && goal.consecutiveFailures > 0) {
+    dependencies.repo.goals.update({ ...goal, consecutiveFailures: 0, updatedAt: now })
+  }
+}
+
 /**
  * Owns Assignment lifecycle, input delivery/read tracking, worker reports, handback, interruption, and stop/retry.
  */
@@ -194,8 +244,10 @@ export class Assignments {
       ticketId,
       assignmentId: assignment.id,
       state: report.state,
+      ...(report.silent === true && { silent: true }),
       at: now,
     })
+    updateGoalFailureState({ dependencies: this.deps, ticket, report, now })
 
     if (report.state === 'ready') {
       const hasOpenFollows = ticket.follows?.some(f => f.closed !== true) ?? false

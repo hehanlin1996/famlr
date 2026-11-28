@@ -14,6 +14,7 @@ import { BusServer } from '../bus/server.ts'
 import { Engine, logStderr } from '../core/index.ts'
 import {
   buildPolicyView,
+  cascadeDisableGoalSources,
   DurableOutbox,
   EffectsQueue,
   openSqliteStore,
@@ -190,6 +191,15 @@ function logDomainEvent(event: DomainEvent, getPolicy: () => PolicyConfig): void
       ticketId: event.ticketId,
       reason: event.reason,
     })
+    return
+  }
+  if (event.type === 'goal.auto_paused') {
+    logStderr('daemon', 'goal.auto_paused', {
+      goalId: event.goalId,
+      slug: event.slug,
+      consecutiveFailures: event.consecutiveFailures,
+      ticketId: event.ticketId,
+    })
   }
 }
 
@@ -335,6 +345,9 @@ export class FamlrDaemon {
       },
       events: (event) => {
         logDomainEvent(event, getPolicy)
+        if (event.type === 'goal.auto_paused') {
+          cascadeDisableGoalSources(store, event.goalId, 'daemon:goal:auto_pause')
+        }
         const notice = noticeFromDomainEvent(event, store)
         if (notice) {
           effects.enqueue('main.notice', notice.key, { text: notice.text })
