@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { BusClient } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
 import { Engine } from '../../src/core/index.ts'
+import { pruneExpiredAttachments } from '../../src/daemon/daemon.ts'
 import {
   CronSourceConfigSchema,
   DEFAULT_MEMORY_UPKEEP_JOB,
@@ -488,5 +489,89 @@ describe('local & cron sources', () => {
     const customJobs = (customCron?.config.jobs ?? []) as Array<{ id: string, prompt: string }>
     expect(customJobs[0].prompt).toBe(customPrompt)
     customStore.close()
+  })
+
+  it('pruneExpiredAttachments removes YYYY-MM-DD directories older than retentionDays while preserving recent, non-date, and missing roots', () => {
+    const famlrHome = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-attachments-prune-'))
+    cleanups.push(() => {
+      fs.rmSync(famlrHome, { recursive: true, force: true })
+    })
+
+    const nowMs = Date.parse('2026-11-28T12:00:00.000Z')
+
+    // Missing attachments/ directory is handled cleanly
+    expect(pruneExpiredAttachments(famlrHome, { nowMs })).toEqual([])
+
+    const attachmentsDirectory = path.join(famlrHome, 'attachments')
+    const expiredDirectory = path.join(attachmentsDirectory, '2026-11-20', 'om_expired') // 8 days old
+    const boundaryDirectory = path.join(attachmentsDirectory, '2026-11-21', 'om_boundary') // 7 days old
+    const recentDirectory = path.join(attachmentsDirectory, '2026-11-22', 'om_recent') // 6 days old
+    const todayDirectory = path.join(attachmentsDirectory, '2026-11-28', 'om_today') // today
+    const nonDateDirectory = path.join(attachmentsDirectory, 'custom-keep')
+    const invalidDateDirectory = path.join(attachmentsDirectory, '2026-02-30')
+
+    for (const targetDirectory of [
+      expiredDirectory,
+      boundaryDirectory,
+      recentDirectory,
+      todayDirectory,
+      nonDateDirectory,
+      invalidDateDirectory,
+    ]) {
+      fs.mkdirSync(targetDirectory, { recursive: true })
+      fs.writeFileSync(path.join(targetDirectory, 'sample.bin'), 'data', 'utf8')
+    }
+    const strayFile = path.join(attachmentsDirectory, '2000-01-01')
+    fs.writeFileSync(strayFile, 'not a directory', 'utf8')
+
+    const removed = pruneExpiredAttachments(famlrHome, { nowMs })
+    expect(removed).toEqual(['2026-11-20'])
+    expect(fs.existsSync(path.join(attachmentsDirectory, '2026-11-20'))).toBe(false)
+    expect(fs.existsSync(boundaryDirectory)).toBe(true)
+    expect(fs.existsSync(recentDirectory)).toBe(true)
+    expect(fs.existsSync(todayDirectory)).toBe(true)
+    expect(fs.existsSync(nonDateDirectory)).toBe(true)
+    expect(fs.existsSync(invalidDateDirectory)).toBe(true)
+    expect(fs.existsSync(strayFile)).toBe(true)
+  })
+
+  it('runCronTick prunes expired attachments when memory-upkeep triggers', async () => {
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
+    store.sources.save({
+      id: 'cron',
+      title: 'Cron',
+      kind: 'interval',
+      command: '',
+      schedule: '60000',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    const oldAttachmentDirectory = path.join(directory, 'attachments', '2026-11-10', 'om_old')
+    const todayAttachmentDirectory = path.join(directory, 'attachments', '2026-11-26', 'om_today')
+    fs.mkdirSync(oldAttachmentDirectory, { recursive: true })
+    fs.mkdirSync(todayAttachmentDirectory, { recursive: true })
+
+    const client = new BusClient(socketPath)
+    const emitted = await runCronTick(client, new Date('2026-11-26T02:05:00.000Z'), directory)
+    expect(emitted).toBe(1)
+    expect(fs.existsSync(path.join(directory, 'attachments', '2026-11-10'))).toBe(false)
+    expect(fs.existsSync(todayAttachmentDirectory)).toBe(true)
   })
 })

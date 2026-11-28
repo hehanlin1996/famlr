@@ -22,7 +22,11 @@ import {
 
 } from '../store/index.ts'
 import { SourceSupervisor } from '../supervisor/supervisor.ts'
+import { pruneExpiredAttachments } from './attachments-retention.ts'
 import { noticeFromDomainEvent } from './notices.ts'
+
+export { pruneExpiredAttachments } from './attachments-retention.ts'
+export type { PruneExpiredAttachmentsOptions } from './attachments-retention.ts'
 
 export interface FamlrDaemonOptions {
   famlrHome?: string
@@ -401,6 +405,13 @@ export class FamlrDaemon {
     busServer: BusServer
     supervisor: SourceSupervisor
   }): Promise<void> {
+    const prunedAttachments = pruneExpiredAttachments(this.famlrHome)
+    if (prunedAttachments.length > 0) {
+      logStderr('daemon', 'attachments.pruned', {
+        count: prunedAttachments.length,
+        directories: prunedAttachments,
+      })
+    }
     this.runCrashRecoverySweep(arguments_.store)
     await arguments_.sessionManager.reconcileInterruptedAssignments()
     await arguments_.sessionManager.syncMainPolicy()
