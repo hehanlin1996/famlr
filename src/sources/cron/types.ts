@@ -1,0 +1,111 @@
+import type { PolicyConfig, SourceRecord } from '../../store/index.ts'
+import { z } from 'zod'
+import { DEFAULT_MEMORY_UPKEEP_PROMPT } from '../../store/index.ts'
+
+export const CronJobSpecSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().optional(),
+    kind: z.enum(['cron', 'at', 'heartbeat']),
+    enabled: z.boolean().default(true),
+    expr: z.string().min(1).optional(),
+    timezone: z.string().optional(),
+    at: z.string().min(1).optional(),
+    intervalMs: z.number().int().positive().optional(),
+    prompt: z.string().min(1),
+    catchUpWindowMs: z.number().int().nonnegative().default(86_400_000),
+    respectQuietHours: z.boolean().default(true),
+    silentUpkeep: z.boolean().optional(),
+    probeCommand: z.string().min(1).optional(),
+    probeTimeoutMs: z.number().int().positive().optional(),
+    meta: z.record(z.string(), z.unknown()).default({}),
+  })
+  .superRefine((value, context) => {
+    if (value.kind === 'cron' && (value.expr === undefined || value.expr === '')) {
+      context.addIssue({ code: 'custom', message: 'cron job requires expr', path: ['expr'] })
+    }
+    if (value.kind === 'at' && (value.at === undefined || value.at === '')) {
+      context.addIssue({ code: 'custom', message: 'at job requires at timestamp', path: ['at'] })
+    }
+    if (value.kind === 'heartbeat' && (value.intervalMs === undefined || value.intervalMs <= 0)) {
+      context.addIssue({
+        code: 'custom',
+        message: 'heartbeat job requires intervalMs',
+        path: ['intervalMs'],
+      })
+    }
+  })
+
+export type CronJobSpec = z.infer<typeof CronJobSpecSchema>
+
+export const CronSourceConfigSchema = z.object({
+  jobs: z.array(CronJobSpecSchema).default([]),
+})
+
+export type CronSourceConfig = z.infer<typeof CronSourceConfigSchema>
+
+export const CronJobCursorSchema = z.object({
+  lastTriggeredAt: z.string().optional(),
+  status: z.enum(['pending', 'completed', 'expired']).optional(),
+  completedAt: z.string().optional(),
+})
+
+export const CronCursorSchema = z.object({
+  jobs: z.record(z.string(), CronJobCursorSchema).default({}),
+})
+
+export type CronJobCursor = z.infer<typeof CronJobCursorSchema>
+export type CronCursor = z.infer<typeof CronCursorSchema>
+
+export const DEFAULT_MEMORY_UPKEEP_JOB: CronJobSpec = CronJobSpecSchema.parse({
+  id: 'memory-upkeep',
+  name: 'Memory Upkeep',
+  kind: 'cron',
+  enabled: true,
+  expr: '0 2 * * *',
+  prompt: DEFAULT_MEMORY_UPKEEP_PROMPT,
+  catchUpWindowMs: 86_400_000,
+  respectQuietHours: false,
+  silentUpkeep: true,
+  meta: { upkeep: true },
+})
+
+/**
+ * Returns a default `SourceRecord` for the built-in `cron` source with the
+ * `0 2 * * *` nightly Git-committed Memory Upkeep job seeded.
+ */
+export function createDefaultCronSourceRecord(): SourceRecord {
+  return {
+    id: 'cron',
+    title: 'Built-in Cron & Heartbeat',
+    kind: 'interval',
+    command: 'famlr internal source-cron',
+    schedule: '60000',
+    mode: 'auto',
+    config: { jobs: [DEFAULT_MEMORY_UPKEEP_JOB] },
+    enabled: true,
+  }
+}
+
+export interface CronEvalContext {
+  nowMs: number
+  nowIso: string
+  quietHours?: NonNullable<PolicyConfig['quietHours']>
+}
+
+export interface ProbeResult {
+  exitCode: number
+  stdout: string
+}
+
+export type ProbeRunner = (command: string, timeoutMs: number) => Promise<ProbeResult>
+
+export interface WaitingWakeupOptions {
+  ticketId: string
+  goalId?: string
+  at: string
+  prompt?: string
+  jobId?: string
+  catchUpWindowMs?: number
+  respectQuietHours?: boolean
+}

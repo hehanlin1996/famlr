@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { asRecord, optionalNonEmptyString } from '../shared/json.ts'
-import { renderSourcePromptSummary } from '../sources/feishu-policy.ts'
+import { renderSourcePromptSummary } from '../shared/source-adapters.ts'
 import { asDriverKind, resolveAvailableExecutorDrivers } from './driver.ts'
 
 function readOptionalFile(filePath: string): string {

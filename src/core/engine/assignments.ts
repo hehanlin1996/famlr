@@ -1,17 +1,17 @@
-import type { Assignment, Ticket, WorkerReport } from './model.ts'
+import type { Assignment, Ticket, WorkerReport } from '../domain/model.ts'
 import type { PartDependencies } from './part.ts'
 import type { Replies } from './replies.ts'
 import type { Tickets } from './tickets.ts'
-import { DomainError } from './errors.ts'
-import { isoTime, key } from './ids.ts'
+import { DomainError } from '../domain/errors.ts'
+import { isoTime, key } from '../domain/ids.ts'
 import {
   inheritAssignmentConfig,
   isLiveTicket,
   latestAssignment,
   runningAssignment,
-} from './model.ts'
+} from '../domain/model.ts'
+import { canRetry } from '../domain/stage.ts'
 import { enqueueForEval, isHandedBackFromTicket, updateDisposition } from './part.ts'
-import { canRetry } from './stage.ts'
 
 function recordGoalFailure(options: {
   dependencies: PartDependencies

@@ -1,6 +1,4 @@
-import type { DecisionOutcome } from './evals.ts'
-import type { Decision, ThreadReference, Ticket, Trigger, WorkerReport } from './model.ts'
-import type { EngineConfig, PartDependencies } from './part.ts'
+import type { Decision, ThreadReference, Ticket, Trigger, WorkerReport } from '../domain/model.ts'
 import type {
   AssessorPort,
   Candidate,
@@ -9,7 +7,9 @@ import type {
   OutboxPort,
   PolicyView,
   Repositories,
-} from './ports.ts'
+} from '../domain/ports.ts'
+import type { DecisionOutcome } from './evals.ts'
+import type { EngineConfig, PartDependencies } from './part.ts'
 import type { ReplyRequest, ReplyResult } from './replies.ts'
 import { Assignments } from './assignments.ts'
 import { Evals } from './evals.ts'
@@ -69,10 +69,6 @@ export class Engine {
 
   bindThread(ticketId: string, thread: ThreadReference, isOwn: boolean): Ticket {
     return this.deps.repo.atomic(() => this.tickets.bindThread(ticketId, thread, isOwn))
-  }
-
-  threadClosed(thread: ThreadReference, outcome: 'merged' | 'closed', at: string): void {
-    this.deps.repo.atomic(() => this.tickets.threadClosed(thread, outcome, at))
   }
 
   // --- Clock ---
@@ -180,7 +176,7 @@ export class Engine {
   }
 }
 
-export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadClosed'>
+export type EngineForSources = Pick<Engine, 'receive' | 'bindThread'>
 
 export type EngineForMain = Pick<
   Engine,

@@ -1,104 +1,20 @@
 import type { Buffer } from 'node:buffer'
 import type { ChildProcess } from 'node:child_process'
 import type { SourceRecord, SqliteStore } from '../store/index.ts'
+import type { ManagedSource, SourceSupervisorOptions } from './schedule.ts'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
-import { CronExpressionParser } from 'cron-parser'
-import { formatLogLine } from '../core/index.ts'
+import {
+  killProcessGroup,
+  logSourceLifecycle,
+  nextCronDelayMs,
+  parseIntervalMs,
+  sourceSignature,
+} from './schedule.ts'
 
-export interface SourceSupervisorOptions {
-  store: SqliteStore
-  famlrHome: string
-  socketPath: string
-  busToken?: string
-  defaultTimeoutMs?: number
-  baseBackoffMs?: number
-  maxBackoffMs?: number
-  stopTimeoutMs?: number
-}
-
-interface ManagedSource {
-  record: SourceRecord
-  signature: string
-  timer?: NodeJS.Timeout
-  activeChild?: ChildProcess
-  consecutiveFailures: number
-  logStream: fs.WriteStream
-  stopping: boolean
-}
-
-function sourceSignature(s: SourceRecord): string {
-  return JSON.stringify({
-    kind: s.kind,
-    command: s.command,
-    cwd: s.cwd ?? null,
-    schedule: s.schedule ?? null,
-    mode: s.mode,
-    config: s.config ?? {},
-    enabled: s.enabled,
-  })
-}
-
-const INTERVAL_UNIT_MS = new Map<string, number>([
-  ['ms', 1],
-  ['s', 1000],
-  ['m', 60_000],
-  ['h', 3_600_000],
-])
-
-export function parseIntervalMs(schedule: string | undefined, config: Record<string, unknown>): number {
-  if (typeof config.intervalMs === 'number' && config.intervalMs > 0) {
-    return config.intervalMs
-  }
-  if (schedule === undefined || schedule === '') {
-    return 60_000
-  }
-  const trimmed = schedule.trim()
-  const match = /^(\d+(?:\.\d+)?)\s*(ms|[smh])?$/i.exec(trimmed)
-  if (!match) {
-    return 60_000
-  }
-  const value = Number(match[1])
-  const unit = (match[2] ?? 'ms').toLowerCase()
-  const multiplier = INTERVAL_UNIT_MS.get(unit)
-  return multiplier === undefined ? 60_000 : Math.max(10, Math.round(value * multiplier))
-}
-
-function nextCronDelayMs(schedule: string): number {
-  const expression = CronExpressionParser.parse(schedule)
-  const nextDate = expression.next().toDate()
-  return Math.max(10, nextDate.getTime() - Date.now())
-}
-
-function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
-  if (child.pid === undefined)
-    return
-  try {
-    process.kill(-child.pid, signal)
-  }
-  catch {
-    try {
-      child.kill(signal)
-    }
-    catch {
-      // process already exited
-    }
-  }
-}
-
-function logSourceLifecycle(
-  entry: ManagedSource,
-  event: string,
-  fields: Record<string, unknown>,
-): void {
-  const line = formatLogLine('supervisor', event, { sourceId: entry.record.id, ...fields })
-  process.stderr.write(line)
-  if (!entry.logStream.writableEnded) {
-    entry.logStream.write(line)
-  }
-}
+export { parseIntervalMs, type SourceSupervisorOptions } from './schedule.ts'
 
 /**
  * Manages `daemon` long-lived source processes and `interval` / `cron` scheduled

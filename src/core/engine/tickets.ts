@@ -1,14 +1,14 @@
-import type { Assignment, Mandate, ThreadReference, Ticket, TicketEnded, TicketInput, Trigger } from './model.ts'
+import type { Assignment, Mandate, ThreadReference, Ticket, TicketEnded, TicketInput, Trigger } from '../domain/model.ts'
 import type { PartDependencies } from './part.ts'
 import type { Replies } from './replies.ts'
-import { DomainError } from './errors.ts'
-import { isoTime, key, threadKey } from './ids.ts'
+import { DomainError } from '../domain/errors.ts'
+import { isoTime, key, threadKey } from '../domain/ids.ts'
 import {
   inheritAssignmentConfig,
   isLiveTicket,
   latestAssignment,
   runningAssignment,
-} from './model.ts'
+} from '../domain/model.ts'
 import { enqueueForEval, getOrCreateThread, isHandedBackFromTicket } from './part.ts'
 
 function extractGoalId(trigger: Trigger): string | undefined {
@@ -33,22 +33,6 @@ function slugify(title: string): string {
   const normalized = title.toLowerCase().replaceAll(/[^a-z0-9]+/g, '-')
   const slug = trimDashes(normalized).slice(0, 48)
   return slug || 'ticket'
-}
-
-function hasClosedMatchingFollows(ticket: Ticket, tKey: string, closedAt: string): boolean {
-  if (!ticket.follows || ticket.follows.length === 0) {
-    return false
-  }
-  let isChanged = false
-  for (const follow of ticket.follows) {
-    if (threadKey(follow.ref) !== tKey || follow.closed === true) {
-      continue
-    }
-    follow.closed = true
-    follow.closedAt = closedAt
-    isChanged = true
-  }
-  return isChanged
 }
 
 /**
@@ -190,28 +174,6 @@ export class Tickets {
 
     this.deps.repo.threads.save(thread)
     return ticket
-  }
-
-  threadClosed(threadReference: ThreadReference, _outcome: 'merged' | 'closed', at: string): void {
-    const tKey = threadKey(threadReference)
-    const closedAt = isoTime(at)
-
-    for (const ticket of this.deps.repo.tickets.list()) {
-      if (!hasClosedMatchingFollows(ticket, tKey, closedAt)) {
-        continue
-      }
-
-      ticket.updatedAt = isoTime(this.deps.now())
-      this.deps.repo.tickets.save(ticket)
-
-      if (
-        isLiveTicket(ticket)
-        && latestAssignment(ticket)?.report?.state === 'ready'
-        && (ticket.follows?.every(f => f.closed) ?? false)
-      ) {
-        this.endTicket(ticket.id, 'ready')
-      }
-    }
   }
 
   addInput(

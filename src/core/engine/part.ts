@@ -5,9 +5,9 @@ import type {
   ThreadReference,
   Trigger,
   TriggerDisposition,
-} from './model.ts'
-import type { AssessorPort, DomainEvents, ExecutorPort, GateResult, OutboxPort, PolicyView, Repositories } from './ports.ts'
-import { isoTime, key, threadKey } from './ids.ts'
+} from '../domain/model.ts'
+import type { AssessorPort, DomainEvents, ExecutorPort, GateResult, OutboxPort, PolicyView, Repositories } from '../domain/ports.ts'
+import { isoTime, key, threadKey } from '../domain/ids.ts'
 
 export interface EngineConfig {
   /**

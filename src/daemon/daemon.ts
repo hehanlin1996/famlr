@@ -2,8 +2,8 @@ import type { DriverKind } from '../agent/driver.ts'
 import type { HookEvent } from '../agent/session-manager.ts'
 import type { TerminalHost } from '../agent/terminal-host.ts'
 import type { BusAuthTokens } from '../bus/server.ts'
-import type { ChannelReference, DomainEvent, Goal } from '../core/index.ts'
-import type { PolicyConfig, SourceRecord, SqliteStore } from '../store/index.ts'
+import type { ChannelReference, DomainEvent, Engine, PolicyView } from '../core/index.ts'
+import type { EffectsQueue, PolicyConfig, SqliteStore } from '../store/index.ts'
 import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -11,25 +11,32 @@ import path from 'node:path'
 import process from 'node:process'
 import {
   AgyDriver,
-  asDriverKind,
   ClaudeDriver,
   CodexDriver,
-  resolveExecutorModel,
   validateExecutorRouteDriver,
 } from '../agent/driver.ts'
 import { SessionManager } from '../agent/session-manager.ts'
 import { HerdrHost } from '../agent/terminal-host.ts'
 import { BusServer } from '../bus/server.ts'
-import { buildPolicyView, Engine, logStderr } from '../core/index.ts'
-import { isProcessAlive, pruneExpiredAttachments } from '../shared/runtime.ts'
-import {
-  cascadeDisableGoalSources,
-  DurableOutbox,
-  EffectsQueue,
-  openSqliteStore,
-  PolicyConfigSchema,
-} from '../store/index.ts'
+import { Engine as EngineImpl, logStderr } from '../core/index.ts'
+import { pruneExpiredAttachments } from '../shared/runtime.ts'
+import { registerFeishuSourceAdapter } from '../sources/feishu-policy.ts'
+import { cascadeDisableGoalSources, DurableOutbox, openSqliteStore } from '../store/index.ts'
 import { SourceSupervisor } from '../supervisor/supervisor.ts'
+import {
+  acquireLockFile,
+  createEffectsQueue,
+  createEngineProxy,
+  createPolicyAccessors,
+  ensureGoalWikiFile,
+  findEarliestEvalDeadlineMs,
+  ignoreErrors,
+  logDomainEvent,
+  releaseLockFile,
+  resolveDefaultBlockedAlertChannel,
+  resolveSessionManagerPathsAndBins,
+  runCrashRecoverySweep,
+} from './helpers.ts'
 import { noticeFromDomainEvent } from './notices.ts'
 
 export { pruneExpiredAttachments, type PruneExpiredAttachmentsOptions } from '../shared/runtime.ts'
@@ -51,177 +58,6 @@ export interface FamlrDaemonOptions {
   detectInstalledDrivers?: () => ReadonlySet<DriverKind>
   blockedAlertChannel?: () => ChannelReference | undefined
   onDomainEvent?: (event: DomainEvent) => void
-}
-
-function ensureGoalWikiFile(wikiDirectory: string | undefined, goal: Goal): void {
-  if (wikiDirectory === undefined || wikiDirectory === '') {
-    return
-  }
-  const targetPath = path.join(wikiDirectory, goal.wikiPath)
-  if (fs.existsSync(targetPath)) {
-    return
-  }
-  fs.mkdirSync(path.dirname(targetPath), { recursive: true })
-  const content = [
-    `# ${goal.title}`,
-    '',
-    `- Goal ID: ${goal.id}`,
-    `- Status: ${goal.status}`,
-    `- Created: ${goal.createdAt}`,
-    '',
-    '## Objective',
-    '',
-    '## Acceptance / Stop Conditions',
-    '',
-    '## Progress Log',
-    '',
-  ].join('\n')
-  fs.writeFileSync(targetPath, content, 'utf8')
-}
-
-function removeStaleLockFile(lockPath: string): void {
-  let existingPid = NaN
-  try {
-    existingPid = Number(fs.readFileSync(lockPath, 'utf8').trim())
-  }
-  catch {
-    // treat unreadable lock as stale
-  }
-  if (isProcessAlive(existingPid)) {
-    throw new Error(`FamlrDaemon is already running (pid=${existingPid})`)
-  }
-  try {
-    fs.unlinkSync(lockPath)
-  }
-  catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      throw error
-    }
-  }
-}
-
-function acquireLockFile(lockPath: string): void {
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true })
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fd = fs.openSync(lockPath, 'wx')
-      try {
-        fs.writeFileSync(fd, `${process.pid}\n`, 'utf8')
-      }
-      finally {
-        fs.closeSync(fd)
-      }
-      return
-    }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
-        throw error
-      }
-      removeStaleLockFile(lockPath)
-    }
-  }
-  throw new Error(`Failed to acquire lockfile: ${lockPath}`)
-}
-
-function releaseLockFile(lockPath: string): void {
-  try {
-    const raw = fs.readFileSync(lockPath, 'utf8').trim()
-    if (Number(raw) === process.pid) {
-      fs.unlinkSync(lockPath)
-    }
-  }
-  catch {
-    // ignore if already removed
-  }
-}
-
-async function ignoreErrors(promise?: Promise<unknown>): Promise<void> {
-  if (!promise) {
-    return
-  }
-  try {
-    await promise
-  }
-  catch {
-    // ignore cleanup errors
-  }
-}
-
-function resolveDefaultBinaries(): { famlrBin?: string, mcpCommand?: string, mcpArgs?: string[] } {
-  const entry = process.argv[1]
-  if (!entry || !fs.existsSync(entry)) {
-    return {}
-  }
-  const realEntry = fs.realpathSync(entry)
-  if (!realEntry.endsWith('.js')) {
-    return {}
-  }
-  const mcpBin = path.resolve(path.dirname(realEntry), '../mcp/bin.js')
-  return {
-    famlrBin: realEntry,
-    ...(fs.existsSync(mcpBin) && { mcpCommand: process.execPath, mcpArgs: [mcpBin] }),
-  }
-}
-
-function findEarliestEvalDeadlineMs(store: SqliteStore): number {
-  let earliestMs = Infinity
-  for (const thread of store.threads.list()) {
-    const evaluating = thread.evaluating
-    if (evaluating !== undefined && (evaluating.finishedAt === undefined || evaluating.finishedAt === '')) {
-      const deadlineMs = Date.parse(evaluating.deadlineAt)
-      if (Number.isFinite(deadlineMs) && deadlineMs < earliestMs) {
-        earliestMs = deadlineMs
-      }
-    }
-  }
-  return earliestMs
-}
-
-function logDomainEvent(event: DomainEvent, getPolicy: () => PolicyConfig): void {
-  if (event.type === 'eval.started') {
-    logStderr('daemon', 'eval.started', {
-      evalId: event.evalId,
-      threadKey: event.threadKey,
-      triggers: event.triggerIds.length,
-    })
-    return
-  }
-  if (event.type === 'eval.decided') {
-    logStderr('daemon', 'eval.decided', {
-      evalId: event.evalId,
-      decisionId: event.decisionId,
-      kind: event.kind,
-      ticketId: event.ticketId,
-    })
-    return
-  }
-  if (event.type === 'ticket.created') {
-    const policy = getPolicy()
-    const driverName = asDriverKind(event.driver ?? policy.defaultExecutorDriver) ?? 'claude'
-    const resolvedModel = resolveExecutorModel(policy, driverName, event.model)
-    logStderr('daemon', 'ticket.start', {
-      ticketId: event.ticketId,
-      slug: event.slug,
-      driver: driverName,
-      ...(resolvedModel !== undefined && { model: resolvedModel }),
-    })
-    return
-  }
-  if (event.type === 'ticket.ended') {
-    logStderr('daemon', 'ticket.close', {
-      ticketId: event.ticketId,
-      reason: event.reason,
-    })
-    return
-  }
-  if (event.type === 'goal.auto_paused') {
-    logStderr('daemon', 'goal.auto_paused', {
-      goalId: event.goalId,
-      slug: event.slug,
-      consecutiveFailures: event.consecutiveFailures,
-      ticketId: event.ticketId,
-    })
-  }
 }
 
 /**
@@ -265,42 +101,6 @@ export class FamlrDaemon {
     this.passIntervalMs = options.passIntervalMs ?? 2000
   }
 
-  private createEngineProxy(getEngine: () => Engine): ConstructorParameters<typeof SessionManager>[0]['engine'] {
-    return {
-      candidate: (triggerId: string) => getEngine().candidate(triggerId),
-      candidateDelivered: (evalId: string) => getEngine().candidateDelivered(evalId),
-      decide: (triggerId: string, outcome: Parameters<Engine['decide']>[1]) =>
-        getEngine().decide(triggerId, outcome),
-      attach: (ticketId: string, triggerId: string, note?: string) =>
-        getEngine().attach(ticketId, triggerId, note),
-      reply: (request: Parameters<Engine['reply']>[0]) => getEngine().reply(request),
-      note: (ticketId: string, text: string) => getEngine().note(ticketId, text),
-      requestStatus: (ticketId: string) => getEngine().requestStatus(ticketId),
-      assignmentStarted: (ticketId: string, assignmentId: string) =>
-        getEngine().assignmentStarted(ticketId, assignmentId),
-      inputsDelivered: (ticketId: string, assignmentId: string, inputIds: string[]) =>
-        getEngine().inputsDelivered(ticketId, assignmentId, inputIds),
-      inputsRead: (ticketId: string, inputIds: string[]) =>
-        getEngine().inputsRead(ticketId, inputIds),
-      turnEnded: (ticketId: string, assignmentId: string) =>
-        getEngine().turnEnded(ticketId, assignmentId),
-      deliveryFailed: (ticketId: string, assignmentId: string, error: string) =>
-        getEngine().deliveryFailed(ticketId, assignmentId, error),
-      report: (ticketId: string, report: Parameters<Engine['report']>[1]) =>
-        getEngine().report(ticketId, report),
-      ack: (ticketId: string, triggerId: string, text: string) =>
-        getEngine().ack(ticketId, triggerId, text),
-      followForContext: (ticketId: string, thread: Parameters<Engine['followForContext']>[1]) =>
-        getEngine().followForContext(ticketId, thread),
-      markUnrelated: (ticketId: string, threadKey: string, reason: string) =>
-        getEngine().markUnrelated(ticketId, threadKey, reason),
-      handback: (ticketId: string, triggerId: string, reason: string) =>
-        getEngine().handback(ticketId, triggerId, reason),
-      assignmentInterrupted: (ticketId: string, assignmentId: string) =>
-        getEngine().assignmentInterrupted(ticketId, assignmentId),
-    }
-  }
-
   private createSessionManager(arguments_: {
     engineProxy: ConstructorParameters<typeof SessionManager>[0]['engine']
     store: SqliteStore
@@ -308,7 +108,6 @@ export class FamlrDaemon {
     outbox: DurableOutbox
     getPolicy: () => PolicyConfig
   }): SessionManager {
-    const defaults = resolveDefaultBinaries()
     const host = this.opts.host ?? new HerdrHost({
       sessionName: this.opts.herdrSession,
       defaultCwd: this.opts.defaultCwd ?? this.famlrHome,
@@ -324,55 +123,21 @@ export class FamlrDaemon {
         codex: new CodexDriver(),
         agy: new AgyDriver(),
       },
-      ...this.resolveSessionManagerPathsAndBins(defaults),
+      ...resolveSessionManagerPathsAndBins({
+        famlrHome: this.famlrHome,
+        socketPath: this.socketPath,
+        wikiDir: this.opts.wikiDir,
+        defaultCwd: this.opts.defaultCwd,
+        mcpCommand: this.opts.mcpCommand,
+        mcpArgs: this.opts.mcpArgs,
+        famlrBin: this.opts.famlrBin,
+      }),
       getPolicy: arguments_.getPolicy,
       mainBusToken: this.authTokens?.admin,
       executorBusToken: this.authTokens?.executor,
       detectInstalledDrivers: this.opts.detectInstalledDrivers,
-      blockedAlertChannel: this.opts.blockedAlertChannel ?? (() => this.resolveDefaultBlockedAlertChannel(arguments_.store, arguments_.getPolicy)),
+      blockedAlertChannel: this.opts.blockedAlertChannel ?? (() => resolveDefaultBlockedAlertChannel(arguments_.store, arguments_.getPolicy)),
     })
-  }
-
-  private resolveSessionManagerPathsAndBins(defaults: ReturnType<typeof resolveDefaultBinaries>): {
-    wikiDir: string
-    famlrHome: string
-    runtimeDir: string
-    socketPath: string
-    defaultCwd: string
-    mcpCommand?: string
-    mcpArgs?: string[]
-    famlrBin?: string
-  } {
-    return {
-      wikiDir: this.opts.wikiDir ?? path.join(this.famlrHome, 'wiki'),
-      famlrHome: this.famlrHome,
-      runtimeDir: path.join(this.famlrHome, 'runtime'),
-      socketPath: this.socketPath,
-      defaultCwd: this.opts.defaultCwd ?? this.famlrHome,
-      mcpCommand: this.opts.mcpCommand ?? defaults.mcpCommand,
-      mcpArgs: this.opts.mcpArgs ?? defaults.mcpArgs,
-      famlrBin: this.opts.famlrBin ?? defaults.famlrBin,
-    }
-  }
-
-  private resolveDefaultBlockedAlertChannel(
-    store: SqliteStore,
-    getPolicy: () => PolicyConfig,
-  ): ChannelReference | undefined {
-    const feishuSource = store.sources.get('feishu')
-    if (!feishuSource || !feishuSource.enabled) {
-      return undefined
-    }
-    const configOwner = typeof feishuSource.config?.ownerOpenId === 'string' ? feishuSource.config.ownerOpenId : ''
-    const ownerOpenId = configOwner === '' ? getPolicy().ownerOpenId : configOwner
-    if (ownerOpenId === '') {
-      return undefined
-    }
-    return {
-      source: 'feishu',
-      thread: { source: 'feishu', id: ownerOpenId },
-      meta: { ownerOpenId },
-    }
   }
 
   private createEngine(arguments_: {
@@ -381,10 +146,10 @@ export class FamlrDaemon {
     effects: EffectsQueue
     sessionManager: SessionManager
     getPolicy: () => PolicyConfig
-    getPolicyView: () => ReturnType<typeof buildPolicyView>
+    getPolicyView: () => PolicyView
   }): Engine {
     const { store, outbox, effects, sessionManager, getPolicy, getPolicyView } = arguments_
-    return new Engine({
+    return new EngineImpl({
       repo: store,
       policy: {
         isPaused: () => getPolicyView().isPaused(),
@@ -426,7 +191,7 @@ export class FamlrDaemon {
     engineReference: Engine
     supervisor: SourceSupervisor
     sessionManager: SessionManager
-    getPolicyView: () => ReturnType<typeof buildPolicyView>
+    getPolicyView: () => PolicyView
   }): BusServer {
     const { store, outbox, engineReference, supervisor, sessionManager, getPolicyView } = arguments_
     const wikiDirectory = this.opts.wikiDir ?? path.join(this.famlrHome, 'wiki')
@@ -469,19 +234,6 @@ export class FamlrDaemon {
     })
   }
 
-  private runCrashRecoverySweep(store: SqliteStore): void {
-    const nowMs = Date.now()
-    const nowIso = new Date(nowMs).toISOString()
-    store.atomic(() => {
-      store.db
-        .prepare('UPDATE effects SET state = \'waiting\', updated_at = ? WHERE state = \'running\'')
-        .run(nowMs)
-      store.db
-        .prepare('UPDATE outbox SET status = \'pending\', updated_at = ? WHERE status = \'sending\'')
-        .run(nowIso)
-    })
-  }
-
   private async startRuntime(arguments_: {
     store: SqliteStore
     sessionManager: SessionManager
@@ -495,7 +247,7 @@ export class FamlrDaemon {
         directories: prunedAttachments,
       })
     }
-    this.runCrashRecoverySweep(arguments_.store)
+    runCrashRecoverySweep(arguments_.store)
     await arguments_.sessionManager.reconcileInterruptedAssignments()
     await arguments_.sessionManager.syncMainPolicy()
 
@@ -579,40 +331,21 @@ export class FamlrDaemon {
     this.removeBusTokenFile()
   }
 
-  private createEffectsQueue(store: SqliteStore): EffectsQueue {
-    const effects = new EffectsQueue(store, {
-      onDead: (event) => {
-        if (event.kind !== 'main.notice') {
-          effects.enqueue('main.notice', `dead-effect:${event.id}`, {
-            text: `Effect ${event.kind} (${event.key}) permanently failed after ${event.attempts} attempts: ${event.error}`,
-          })
-        }
-      },
-    })
-    return effects
-  }
-
   private async initializeSubsystems(store: SqliteStore): Promise<{
     sessionManager: SessionManager
     busServer: BusServer
     supervisor: SourceSupervisor
   }> {
+    registerFeishuSourceAdapter()
     const outbox = new DurableOutbox(store)
     this._outbox = outbox
-    const effects = this.createEffectsQueue(store)
+    const effects = createEffectsQueue(store)
     this._effects = effects
 
-    const getPolicy = (): PolicyConfig =>
-      store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
-    const getPolicyView = (): ReturnType<typeof buildPolicyView> =>
-      buildPolicyView(
-        getPolicy(),
-        new Map<string, SourceRecord>(store.sources.list().map(s => [s.id, s])),
-        store.policyVersions.revision(),
-      )
+    const { getPolicy, getPolicyView } = createPolicyAccessors(store)
 
     let engineReference: Engine
-    const engineProxy = this.createEngineProxy(() => engineReference)
+    const engineProxy = createEngineProxy(() => engineReference)
     const sessionManager = this.createSessionManager({
       engineProxy,
       store,

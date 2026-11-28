@@ -33,6 +33,7 @@ import { SessionManager } from '../../src/agent/session-manager.ts'
 import { HerdrHost, resolveHerdrSessionName } from '../../src/agent/terminal-host.ts'
 import { initFamlrHome } from '../../src/cli/init.ts'
 import { buildPolicyView, Engine } from '../../src/core/index.ts'
+import { registerFeishuSourceAdapter } from '../../src/sources/feishu-policy.ts'
 import {
   DEFAULT_MEMORY_UPKEEP_PROMPT,
   DurableOutbox,
@@ -134,6 +135,7 @@ class FakeTerminalHost implements TerminalHost {
 }
 
 describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
+  registerFeishuSourceAdapter()
   let temporaryDirectory: string
   let wikiDirectory: string
   let runtimeDirectory: string

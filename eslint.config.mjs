@@ -48,6 +48,65 @@ export default antfu(
     },
   },
   {
+    files: ['src/**/*.ts'],
+    rules: {
+      'max-lines': ['error', { max: 500, skipBlankLines: true, skipComments: true }],
+    },
+  },
+  {
+    files: ['src/sources/**/*.ts'],
+    rules: {
+      'ts/no-restricted-imports': ['error', {
+        patterns: [
+          {
+            group: ['../daemon/*', '../../daemon/*'],
+            message: 'Sources layer must not import daemon.',
+          },
+        ],
+      }],
+    },
+  },
+  {
+    files: ['src/bus/**/*.ts'],
+    rules: {
+      'ts/no-restricted-imports': ['error', {
+        patterns: [
+          {
+            group: ['../agent/*', '../../agent/*'],
+            message: 'Bus layer must not import agent.',
+          },
+        ],
+      }],
+    },
+  },
+  {
+    files: ['src/store/**/*.ts'],
+    rules: {
+      'ts/no-restricted-imports': ['error', {
+        patterns: [
+          {
+            group: ['../core/*', '../../core/*'],
+            allowTypeImports: true,
+            message: 'Store layer must not runtime-import core (use import type or shared/).',
+          },
+        ],
+      }],
+    },
+  },
+  {
+    files: ['src/core/**/*.ts', 'src/agent/**/*.ts'],
+    rules: {
+      'ts/no-restricted-imports': ['error', {
+        patterns: [
+          {
+            group: ['../sources/*', '../../sources/*', '../../../sources/*'],
+            message: 'Core and agent layers must not import sources.',
+          },
+        ],
+      }],
+    },
+  },
+  {
     files: ['**/*.{test,spec}.{ts,tsx,js,jsx}'],
     rules: {
       'max-lines-per-function': 'off',
