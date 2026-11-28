@@ -1,13 +1,17 @@
 import type { TriggerInput } from '../bus/protocol.ts'
 import type { PolicyConfig, SourceRecord } from '../store/index.ts'
+import { execFile } from 'node:child_process'
 import path from 'node:path'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
+import { promisify } from 'node:util'
 import { CronExpressionParser } from 'cron-parser'
 import { z } from 'zod'
 import { BusClient } from '../bus/client.ts'
 import { pruneExpiredAttachments } from '../daemon/attachments-retention.ts'
 import { DEFAULT_MEMORY_UPKEEP_PROMPT, isInQuietHours } from '../store/index.ts'
+
+const execFileAsync = promisify(execFile)
 
 export const CronJobSpecSchema = z
   .object({
@@ -23,6 +27,8 @@ export const CronJobSpecSchema = z
     catchUpWindowMs: z.number().int().nonnegative().default(86_400_000),
     respectQuietHours: z.boolean().default(true),
     silentUpkeep: z.boolean().optional(),
+    probeCommand: z.string().min(1).optional(),
+    probeTimeoutMs: z.number().int().positive().optional(),
     meta: z.record(z.string(), z.unknown()).default({}),
   })
   .superRefine((value, context) => {
@@ -280,11 +286,147 @@ function evaluateJob(
   }
 }
 
-function evaluateAllJobs(
+export interface ProbeResult {
+  exitCode: number
+  stdout: string
+}
+
+export type ProbeRunner = (command: string, timeoutMs: number) => Promise<ProbeResult>
+
+/**
+ * Executes a deterministic shell probe command with a timeout, returning exit code and stdout.
+ */
+export async function runProbeCommand(command: string, timeoutMs = 10_000): Promise<ProbeResult> {
+  try {
+    const { stdout } = await execFileAsync('sh', ['-c', command], {
+      timeout: timeoutMs,
+      encoding: 'utf8',
+    })
+    return { exitCode: 0, stdout }
+  }
+  catch (error) {
+    const errorInfo = error as { code?: number | string, stdout?: unknown }
+    return {
+      exitCode: typeof errorInfo.code === 'number' ? errorInfo.code : 1,
+      stdout: typeof errorInfo.stdout === 'string' ? errorInfo.stdout : '',
+    }
+  }
+}
+
+export interface WaitingWakeupOptions {
+  ticketId: string
+  goalId?: string
+  at: string
+  prompt?: string
+  jobId?: string
+  catchUpWindowMs?: number
+  respectQuietHours?: boolean
+}
+
+/**
+ * Builds a one-shot `at` CronJobSpec paired with a `waiting` ticket and optional `goalId`.
+ */
+export function createWaitingWakeupJob(options: WaitingWakeupOptions): CronJobSpec {
+  const atMs = Date.parse(options.at)
+  const suffix = String(Number.isNaN(atMs) ? Date.now() : atMs)
+  return CronJobSpecSchema.parse({
+    id: options.jobId ?? `waiting-${options.ticketId}-${suffix}`,
+    name: `Waiting wakeup for ${options.ticketId}`,
+    kind: 'at',
+    enabled: true,
+    at: options.at,
+    prompt: options.prompt ?? `Follow up on waiting ticket ${options.ticketId}`,
+    ...(options.catchUpWindowMs !== undefined && { catchUpWindowMs: options.catchUpWindowMs }),
+    ...(options.respectQuietHours !== undefined && { respectQuietHours: options.respectQuietHours }),
+    meta: {
+      ticketId: options.ticketId,
+      ...(options.goalId !== undefined && options.goalId !== '' && { goalId: options.goalId }),
+      wakeupReason: 'waiting_timeout',
+    },
+  })
+}
+
+/**
+ * Inserts or replaces a CronJobSpec by id inside a `cron` SourceRecord.
+ */
+export function upsertCronJobInSource(source: SourceRecord, job: CronJobSpec): SourceRecord {
+  const existingJobs = resolveJobs(source).filter(entry => entry.id !== job.id)
+  return {
+    ...source,
+    config: {
+      ...source.config,
+      jobs: [...existingJobs, job],
+    },
+  }
+}
+
+/**
+ * Registers a one-shot `at` wakeup cron job for a `waiting` ticket via the Bus RPC.
+ */
+export async function scheduleWaitingWakeup(
+  client: BusClient,
+  options: WaitingWakeupOptions,
+): Promise<CronJobSpec> {
+  const job = createWaitingWakeupJob(options)
+  const sourcesResult = await client.rpc<{ items: SourceRecord[] }>({
+    method: 'query',
+    target: 'sources',
+  })
+  const cronSource = sourcesResult.items.find(s => s.id === 'cron') ?? createDefaultCronSourceRecord()
+  const updatedSource = upsertCronJobInSource(cronSource, job)
+  await client.rpc({
+    method: 'configure',
+    target: 'source',
+    source: updatedSource,
+    actor: 'waiting-wakeup',
+  })
+  return job
+}
+
+async function applyProbeGate(
+  job: CronJobSpec,
+  trigger: TriggerInput,
+  runProbe: ProbeRunner,
+): Promise<TriggerInput | undefined> {
+  if (job.probeCommand === undefined || job.probeCommand === '') {
+    return trigger
+  }
+  const result = await runProbe(job.probeCommand, job.probeTimeoutMs ?? 10_000)
+  const trimmed = result.stdout.trim()
+  if (trimmed === '' || trimmed === 'SILENT' || result.exitCode !== 0) {
+    return undefined
+  }
+  return {
+    ...trigger,
+    text: `${trigger.text}\n\n[Probe output]\n${trimmed}`,
+    meta: {
+      ...trigger.meta,
+      probeOutput: trimmed,
+    },
+  }
+}
+
+async function evaluateAndGateJob(
+  job: CronJobSpec,
+  previousState: CronJobCursor,
+  evalContext: CronEvalContext & { runProbe?: ProbeRunner },
+): Promise<CronEvalOutcome> {
+  const outcome = evaluateJob(job, previousState, evalContext)
+  if (!outcome.trigger) {
+    return outcome
+  }
+  const gatedTrigger = await applyProbeGate(job, outcome.trigger, evalContext.runProbe ?? runProbeCommand)
+  return {
+    trigger: gatedTrigger,
+    nextState: outcome.nextState,
+  }
+}
+
+async function evaluateAllJobs(
   jobs: CronJobSpec[],
   cursor: CronCursor,
-  evalContext: CronEvalContext,
-): { triggersToEmit: TriggerInput[], nextCursor: CronCursor, isCursorChanged: boolean } {
+  evalContext: CronEvalContext & { runProbe?: ProbeRunner },
+): Promise<{ triggersToEmit: TriggerInput[], nextCursor: CronCursor, isCursorChanged: boolean }> {
   const nextCursor: CronCursor = { jobs: { ...cursor.jobs } }
   const triggersToEmit: TriggerInput[] = []
   let isCursorChanged = false
@@ -295,7 +437,7 @@ function evaluateAllJobs(
     }
 
     try {
-      const outcome = evaluateJob(job, nextCursor.jobs[job.id] ?? {}, evalContext)
+      const outcome = await evaluateAndGateJob(job, nextCursor.jobs[job.id] ?? {}, evalContext)
       if (outcome.trigger) {
         triggersToEmit.push(outcome.trigger)
       }
@@ -347,22 +489,33 @@ async function loadActiveCronState(
  * coalescing missed ticks within `catchUpWindowMs` to at most one trigger per job,
  * respecting policy `quietHours`, and persisting per-job cursors in `sources/cron/cursor`.
  */
+function resolveCronTickOptions(
+  famlrHomeOrOptions?: string | { famlrHome?: string, runProbe?: ProbeRunner },
+): { famlrHome?: string, runProbe?: ProbeRunner } {
+  if (typeof famlrHomeOrOptions === 'string') {
+    return { famlrHome: famlrHomeOrOptions }
+  }
+  return famlrHomeOrOptions ?? {}
+}
+
 export async function runCronTick(
   client: BusClient,
   now: Date = new Date(),
-  famlrHome?: string,
+  famlrHomeOrOptions?: string | { famlrHome?: string, runProbe?: ProbeRunner },
 ): Promise<number> {
+  const { famlrHome, runProbe } = resolveCronTickOptions(famlrHomeOrOptions)
   const state = await loadActiveCronState(client)
   if (!state) {
     return 0
   }
 
-  const evalContext: CronEvalContext = {
+  const evalContext: CronEvalContext & { runProbe?: ProbeRunner } = {
     nowMs: now.getTime(),
     nowIso: now.toISOString(),
     quietHours: state.quietHours,
+    runProbe,
   }
-  const { triggersToEmit, nextCursor, isCursorChanged } = evaluateAllJobs(
+  const { triggersToEmit, nextCursor, isCursorChanged } = await evaluateAllJobs(
     state.jobs,
     state.cursor,
     evalContext,

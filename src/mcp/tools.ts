@@ -50,6 +50,7 @@ const ReportArgumentsSchema = z.object({
   state: z.enum(['progress', 'waiting', 'attention', 'ready', 'blocked', 'failed', 'dropped']),
   summary: z.string().default(''),
   question: z.string().optional(),
+  silent: z.boolean().optional(),
   at: z.string().optional(),
 })
 
@@ -207,6 +208,7 @@ function createTicketActionTools(client: BusClient, defaultTicketId: string | un
             state: arguments_.state,
             summary: arguments_.summary,
             question: arguments_.question,
+            ...(arguments_.silent !== undefined && { silent: arguments_.silent }),
             at: arguments_.at ?? new Date().toISOString(),
           },
         }),

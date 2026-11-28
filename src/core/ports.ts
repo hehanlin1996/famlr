@@ -5,6 +5,8 @@ import type {
   ChannelReference,
   Decision,
   DecisionKind,
+  Goal,
+  GoalStatus,
   Mandate,
   MandateBasis,
   ReportState,
@@ -103,7 +105,8 @@ export type DomainEvent
     | { type: 'ticket.updated', ticketId: string, at: string }
     | { type: 'ticket.ended', ticketId: string, reason: NonNullable<Ticket['ended']>['reason'], at: string }
     | { type: 'assignment.started', ticketId: string, assignmentId: string, at: string }
-    | { type: 'assignment.reported', ticketId: string, assignmentId: string, state: ReportState, at: string }
+    | { type: 'assignment.reported', ticketId: string, assignmentId: string, state: ReportState, silent?: boolean, at: string }
+    | { type: 'goal.auto_paused', goalId: string, slug: string, consecutiveFailures: number, ticketId: string, at: string }
     | { type: 'reply.enqueued', idempotencyKey: string, ticketId?: string, kind: OutboundMessage['kind'], at: string }
 
 export type DomainEventSink = (event: DomainEvent) => void
@@ -136,10 +139,19 @@ export interface DecisionRepo {
   save: (decision: Decision) => void
 }
 
+export interface GoalRepo {
+  create: (goal: Goal) => Goal
+  get: (id: string) => Goal | undefined
+  getBySlug: (slug: string) => Goal | undefined
+  list: (filter?: { status?: GoalStatus }) => Goal[]
+  update: (goal: Goal) => Goal
+}
+
 export interface Repositories {
   triggers: TriggerRepo
   threads: ThreadRepo
   tickets: TicketRepo
   decisions: DecisionRepo
+  goals?: GoalRepo
   atomic: <T>(function_: () => T) => T
 }

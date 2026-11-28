@@ -12,7 +12,7 @@ export interface MainNotice {
  * `progress` and `waiting` stay silent; `attention`, `ready`, `blocked`, `failed`, and `dropped` wake Main.
  */
 export function formatReportNotice(ticket: Ticket, report: WorkerReport): string | undefined {
-  if (report.state === 'progress' || report.state === 'waiting') {
+  if (report.silent === true || report.state === 'progress' || report.state === 'waiting') {
     return undefined
   }
   const lines = [
@@ -28,7 +28,7 @@ function noticeFromAssignmentReported(
   event: Extract<DomainEvent, { type: 'assignment.reported' }>,
   store: SqliteStore,
 ): MainNotice | undefined {
-  if (event.state === 'progress' || event.state === 'waiting') {
+  if (event.silent === true || event.state === 'progress' || event.state === 'waiting') {
     return undefined
   }
   const ticket = store.tickets.get(event.ticketId)
@@ -63,6 +63,12 @@ export function noticeFromDomainEvent(
 ): MainNotice | undefined {
   if (event.type === 'assignment.reported') {
     return noticeFromAssignmentReported(event, store)
+  }
+  if (event.type === 'goal.auto_paused') {
+    return {
+      key: key('goal_paused', event.goalId, String(event.consecutiveFailures), event.at),
+      text: `[Goal Auto-Paused] Goal ${event.goalId} (${event.slug}) was paused after ${event.consecutiveFailures} consecutive failures (latest ticket: ${event.ticketId}).`,
+    }
   }
   return undefined
 }
