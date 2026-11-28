@@ -1,9 +1,10 @@
 import type { Writable } from 'node:stream'
-import type { ActorReference, AddressedKind, Thread, Ticket, Trigger } from '../core/index.ts'
+import type { ActorReference, AddressedKind, Thread, Ticket, Trigger, TriggerAttachment } from '../core/index.ts'
 import type { OutboxRow, PolicyConfig, SourceRecord } from '../store/index.ts'
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import readline from 'node:readline'
@@ -52,8 +53,14 @@ export interface LarkConsumeHandle {
     & ((event: 'error', listener: (error: Error) => void) => this)
 }
 
+export const FEISHU_MEDIA_PRE_DOWNLOAD_LIMIT_BYTES = 20 * 1024 * 1024
+
+export interface LarkExecOptions {
+  cwd?: string
+}
+
 export interface LarkRunner {
-  exec: (arguments_: string[]) => Promise<LarkCommandResult>
+  exec: (arguments_: string[], options?: LarkExecOptions) => Promise<LarkCommandResult>
   spawnConsume: (eventKey: string, arguments_: string[]) => LarkConsumeHandle
 }
 
@@ -88,6 +95,7 @@ interface ActiveConsumer {
 export interface FeishuSourceDaemonOptions {
   client: BusClient
   config: FeishuSourceConfig
+  famlrHome?: string
   runner?: LarkRunner
   outboxPollMs?: number
   readyTimeoutMs?: number
@@ -135,9 +143,10 @@ export function createDefaultLarkRunner(larkCliBin = 'lark-cli', larkCliProfile?
     ? ['--profile', larkCliProfile]
     : []
   return {
-    async exec(arguments_: string[]): Promise<LarkCommandResult> {
+    async exec(arguments_: string[], options?: LarkExecOptions): Promise<LarkCommandResult> {
       return new Promise((resolve, reject) => {
         const child = spawn(resolvedBin, [...profilePrefix, ...arguments_], {
+          cwd: options?.cwd,
           stdio: ['ignore', 'pipe', 'pipe'],
         })
         const stdoutChunks: Buffer[] = []
@@ -250,6 +259,149 @@ function parseJsonRecord(raw: string): Record<string, unknown> | undefined {
   }
 }
 
+function parsePositiveInt(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+    return Math.trunc(value)
+  }
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    return Number(value.trim())
+  }
+  return undefined
+}
+
+function parseMessageContentRecord(message: Record<string, unknown>): Record<string, unknown> | undefined {
+  const body = asRecord(message.body)
+  const rawContent = body?.content ?? message.content
+  if (typeof rawContent === 'string') {
+    return parseJsonRecord(rawContent)
+  }
+  return asRecord(rawContent)
+}
+
+function parsePostImageElement(element: unknown, messageId: string): TriggerAttachment | undefined {
+  const rec = asRecord(element)
+  const imageKey = rec?.tag === 'img' ? asString(rec.image_key) : undefined
+  if (imageKey === undefined) {
+    return undefined
+  }
+  const sizeBytes = parsePositiveInt(rec?.file_size ?? rec?.size)
+  return {
+    messageId,
+    fileKey: imageKey,
+    resourceType: 'image',
+    fileName: asString(rec?.file_name) ?? `${imageKey}.png`,
+    ...(sizeBytes !== undefined && { sizeBytes }),
+  }
+}
+
+function collectPostLineAttachments(options: {
+  line: unknown
+  messageId: string
+  seen: Set<string>
+  attachments: TriggerAttachment[]
+}): void {
+  if (!Array.isArray(options.line)) {
+    return
+  }
+  for (const element of options.line) {
+    const attachment = parsePostImageElement(element, options.messageId)
+    if (!attachment) {
+      continue
+    }
+    const dedupeKey = `image:${attachment.fileKey}`
+    if (options.seen.has(dedupeKey)) {
+      continue
+    }
+    options.seen.add(dedupeKey)
+    options.attachments.push(attachment)
+  }
+}
+
+function extractPostAttachments(postObject: Record<string, unknown>, messageId: string): TriggerAttachment[] {
+  const localeObject
+    = asRecord(postObject.zh_cn) ?? asRecord(postObject.en_us) ?? asRecord(postObject.ja_jp) ?? postObject
+  const content = localeObject.content
+  if (!Array.isArray(content)) {
+    return []
+  }
+  const attachments: TriggerAttachment[] = []
+  const seen = new Set<string>()
+  for (const line of content) {
+    collectPostLineAttachments({ line, messageId, seen, attachments })
+  }
+  return attachments
+}
+
+function isPostRecord(record: Record<string, unknown>, messageType?: string): boolean {
+  return messageType === 'post'
+    || record.zh_cn !== undefined
+    || record.en_us !== undefined
+    || record.content !== undefined
+}
+
+function extractSingleAttachment(
+  contentRecord: Record<string, unknown>,
+  messageId: string,
+  messageType?: string,
+): TriggerAttachment | undefined {
+  const sizeBytes = parsePositiveInt(contentRecord.file_size ?? contentRecord.size)
+  const imageKey = asString(contentRecord.image_key)
+  if (imageKey !== undefined && messageType !== 'post') {
+    return {
+      messageId,
+      fileKey: imageKey,
+      resourceType: 'image',
+      fileName: asString(contentRecord.file_name) ?? `${imageKey}.png`,
+      ...(sizeBytes !== undefined && { sizeBytes }),
+    }
+  }
+  const fileKey = asString(contentRecord.file_key)
+  if (fileKey === undefined) {
+    return undefined
+  }
+  const fileName = asString(contentRecord.file_name)
+  return {
+    messageId,
+    fileKey,
+    resourceType: 'file',
+    ...(fileName !== undefined && { fileName }),
+    ...(sizeBytes !== undefined && { sizeBytes }),
+  }
+}
+
+function extractMessageAttachments(
+  message: Record<string, unknown>,
+  messageId: string,
+  messageType?: string,
+): TriggerAttachment[] {
+  const contentRecord = parseMessageContentRecord(message)
+  if (!contentRecord) {
+    return []
+  }
+  const single = extractSingleAttachment(contentRecord, messageId, messageType)
+  if (single) {
+    return [single]
+  }
+  return isPostRecord(contentRecord, messageType) ? extractPostAttachments(contentRecord, messageId) : []
+}
+
+function extractMediaPlaceholderText(
+  record: Record<string, unknown>,
+  messageType?: string,
+): string | undefined {
+  const imageKey = asString(record.image_key)
+  if (imageKey !== undefined && messageType !== 'post') {
+    const fileName = asString(record.file_name)
+    return fileName === undefined ? '[image]' : `[image: ${fileName}]`
+  }
+  const fileKey = asString(record.file_key)
+  if (fileKey !== undefined) {
+    const fileName = asString(record.file_name)
+    return fileName === undefined ? '[file]' : `[file: ${fileName}]`
+  }
+  return undefined
+}
+
 function extractTextFromContentRecord(
   record: Record<string, unknown>,
   messageType?: string,
@@ -258,16 +410,18 @@ function extractTextFromContentRecord(
   if (text !== undefined) {
     return text
   }
-  const hasPostFields
-    = messageType === 'post'
-      || record.zh_cn !== undefined
-      || record.en_us !== undefined
-      || record.content !== undefined
-  if (!hasPostFields) {
+  const mediaText = extractMediaPlaceholderText(record, messageType)
+  if (mediaText !== undefined) {
+    return mediaText
+  }
+  if (!isPostRecord(record, messageType)) {
     return undefined
   }
   const postText = extractPostText(record)
-  return postText === '' ? undefined : postText
+  if (postText !== '') {
+    return postText
+  }
+  return extractPostAttachments(record, '').length > 0 ? '[image]' : undefined
 }
 
 function extractMessageText(message: Record<string, unknown>, messageType?: string): string {
@@ -291,7 +445,7 @@ function extractMessageText(message: Record<string, unknown>, messageType?: stri
 
   const contentRec = asRecord(rawContent)
   if (contentRec !== undefined) {
-    return asString(contentRec.text) ?? extractPostText(contentRec)
+    return extractTextFromContentRecord(contentRec, messageType) ?? ''
   }
 
   return ''
@@ -409,6 +563,20 @@ interface MessageTriggerParameters {
   addressed?: AddressedKind
   scope: string
   isDirect: boolean
+  attachments?: TriggerAttachment[]
+}
+
+function buildMessageTriggerMeta(parameters: MessageTriggerParameters): Record<string, unknown> {
+  return {
+    chatId: parameters.chatId,
+    messageId: parameters.messageId,
+    direct: parameters.isDirect,
+    ...(parameters.chatType !== undefined && { chatType: parameters.chatType }),
+    ...(parameters.rootId !== undefined && { rootId: parameters.rootId }),
+    ...(parameters.parentId !== undefined && { parentId: parameters.parentId }),
+    ...(parameters.feishuThreadId !== undefined && { feishuThreadId: parameters.feishuThreadId }),
+    ...(parameters.attachments !== undefined && parameters.attachments.length > 0 && { attachments: parameters.attachments }),
+  }
 }
 
 function buildMessageTrigger(parameters: MessageTriggerParameters): Trigger {
@@ -444,15 +612,7 @@ function buildMessageTrigger(parameters: MessageTriggerParameters): Trigger {
         ...(parameters.chatType !== undefined && { chatType: parameters.chatType }),
       },
     },
-    meta: {
-      chatId: parameters.chatId,
-      messageId: parameters.messageId,
-      direct: parameters.isDirect,
-      ...(parameters.chatType !== undefined && { chatType: parameters.chatType }),
-      ...(parameters.rootId !== undefined && { rootId: parameters.rootId }),
-      ...(parameters.parentId !== undefined && { parentId: parameters.parentId }),
-      ...(parameters.feishuThreadId !== undefined && { feishuThreadId: parameters.feishuThreadId }),
-    },
+    meta: buildMessageTriggerMeta(parameters),
   }
 }
 
@@ -523,6 +683,7 @@ export function normalizeFeishuMessageEvent(
 
   const messageType = pickFirstString(message.message_type, message.msg_type)
   const rawText = extractMessageText(message, messageType)
+  const attachments = extractMessageAttachments(message, messageId, messageType)
   const { text, isBotMentioned } = normalizeMentions(message, rawText, config)
   const isOwner = resolvedSender.isHuman
     && config.ownerOpenId !== ''
@@ -544,6 +705,7 @@ export function normalizeFeishuMessageEvent(
     addressed: resolveMessageAddressed(chatScope.isDirect, isBotMentioned),
     scope: chatScope.scope,
     isDirect: chatScope.isDirect,
+    attachments,
   })
 }
 
@@ -781,6 +943,109 @@ function extractBackfillItems(parsed: Record<string, unknown>): unknown[] {
   return []
 }
 
+function sanitizeAttachmentFileName(fileName: string | undefined, fallback: string): string {
+  const base = path.basename(fileName ?? '').replaceAll(/[^\w.-]/g, '_')
+  if (['', '.', '..'].includes(base)) {
+    return fallback
+  }
+  return base
+}
+
+function resolveAttachmentDateDirectory(atIso: string): string {
+  if (/^\d{4}-\d{2}-\d{2}/.test(atIso)) {
+    return atIso.slice(0, 10)
+  }
+  return new Date().toISOString().slice(0, 10)
+}
+
+function resolveUniqueAttachmentFileName(
+  attachment: TriggerAttachment,
+  usedFileNames?: Set<string>,
+): string {
+  const fallbackName = attachment.resourceType === 'image' ? `${attachment.fileKey}.png` : attachment.fileKey
+  const baseName = sanitizeAttachmentFileName(attachment.fileName, fallbackName)
+  if (!usedFileNames) {
+    return baseName
+  }
+  if (!usedFileNames.has(baseName)) {
+    usedFileNames.add(baseName)
+    return baseName
+  }
+  const uniqueName = `${sanitizeAttachmentFileName(attachment.fileKey, 'attachment')}_${baseName}`
+  usedFileNames.add(uniqueName)
+  return uniqueName
+}
+
+export interface DownloadMessageResourceOptions {
+  runner: LarkRunner
+  attachment: TriggerAttachment
+  famlrHome: string
+  at?: string
+  usedFileNames?: Set<string>
+}
+
+/**
+ * Downloads a Feishu message attachment (`< 20MB` or unknown size) into
+ * `<famlrHome>/attachments/YYYY-MM-DD/<messageId>/` with `cwd` set to the target directory.
+ * Attachments `>= 20MB` or failed downloads are returned with `pendingDownload: true`.
+ */
+export async function downloadMessageResource(
+  options: DownloadMessageResourceOptions,
+): Promise<TriggerAttachment> {
+  const { runner, attachment, famlrHome, at, usedFileNames } = options
+  if (attachment.sizeBytes !== undefined && attachment.sizeBytes >= FEISHU_MEDIA_PRE_DOWNLOAD_LIMIT_BYTES) {
+    return { ...attachment, pendingDownload: true }
+  }
+
+  const dateDirectory = resolveAttachmentDateDirectory(at ?? '')
+  const safeMessageId = sanitizeAttachmentFileName(attachment.messageId, 'unknown-message')
+  const targetDirectory = path.join(famlrHome, 'attachments', dateDirectory, safeMessageId)
+  const safeFileName = resolveUniqueAttachmentFileName(attachment, usedFileNames)
+
+  try {
+    mkdirSync(targetDirectory, { recursive: true })
+    const result = await runner.exec([
+      'im',
+      '+messages-resources-download',
+      '--as',
+      'bot',
+      '--message-id',
+      attachment.messageId,
+      '--file-key',
+      attachment.fileKey,
+      '--type',
+      attachment.resourceType,
+      '--output',
+      safeFileName,
+    ], { cwd: targetDirectory })
+    if (result.exitCode === 0) {
+      return {
+        ...attachment,
+        fileName: safeFileName,
+        localPath: path.join(targetDirectory, safeFileName),
+      }
+    }
+    const errorMessage = result.stderr.trim() || result.stdout.trim() || `exit_code_${result.exitCode}`
+    logStderr('feishu', 'attachment.download_failed', {
+      messageId: attachment.messageId,
+      fileKey: attachment.fileKey,
+      resourceType: attachment.resourceType,
+      error: errorMessage,
+    })
+    return { ...attachment, pendingDownload: true, downloadError: errorMessage }
+  }
+  catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error)
+    logStderr('feishu', 'attachment.download_failed', {
+      messageId: attachment.messageId,
+      fileKey: attachment.fileKey,
+      resourceType: attachment.resourceType,
+      error: errorMessage,
+    })
+    return { ...attachment, pendingDownload: true, downloadError: errorMessage }
+  }
+}
+
 /**
  * Long-lived Feishu source daemon managing `lark-cli event consume` streams,
  * startup backfill, owner-only card callbacks, and threaded outbox delivery.
@@ -788,6 +1053,7 @@ function extractBackfillItems(parsed: Record<string, unknown>): unknown[] {
 export class FeishuSourceDaemon {
   private readonly client: BusClient
   private readonly config: FeishuSourceConfig
+  private readonly famlrHome: string
   private readonly runner: LarkRunner
   private readonly outboxPollMs: number
   private readonly readyTimeoutMs: number
@@ -808,6 +1074,7 @@ export class FeishuSourceDaemon {
   constructor(options: FeishuSourceDaemonOptions) {
     this.client = options.client
     this.config = options.config
+    this.famlrHome = options.famlrHome ?? process.env.FAMLR_HOME ?? path.join(os.homedir(), '.famlr')
     this.runner = options.runner ?? createDefaultLarkRunner(options.config.larkCliBin, options.config.larkCliProfile)
     this.outboxPollMs = options.outboxPollMs ?? 500
     this.readyTimeoutMs = options.readyTimeoutMs ?? 15_000
@@ -976,7 +1243,7 @@ export class FeishuSourceDaemon {
         return this.buildBackfillErrorNotice(result, endIso)
       }
 
-      const triggers = this.normalizeBackfillItems(result.stdout, chatId)
+      const triggers = await this.enrichTriggersAttachments(this.normalizeBackfillItems(result.stdout, chatId))
       if (triggers.length > 0) {
         const response = await this.client.submitTriggers(triggers)
         logStderr('feishu', 'trigger.backfill', { chatId, count: response.results.length })
@@ -1172,12 +1439,70 @@ export class FeishuSourceDaemon {
     return this.awaitReadyOrFailure({ eventKey, handle, stdinKeepAlive, exited })
   }
 
+  private parseTriggerAttachmentItem(item: unknown): TriggerAttachment | undefined {
+    const rec = asRecord(item)
+    if (!rec) {
+      return undefined
+    }
+    const messageId = asString(rec.messageId)
+    const fileKey = asString(rec.fileKey)
+    const resourceType = rec.resourceType === 'image' || rec.resourceType === 'file' ? rec.resourceType : undefined
+    if (messageId === undefined || fileKey === undefined || resourceType === undefined) {
+      return undefined
+    }
+    return {
+      messageId,
+      fileKey,
+      resourceType,
+      fileName: asString(rec.fileName),
+      sizeBytes: typeof rec.sizeBytes === 'number' ? rec.sizeBytes : undefined,
+    }
+  }
+
+  private async enrichTriggerAttachments(trigger: Trigger): Promise<Trigger> {
+    const rawAttachments = trigger.meta.attachments
+    if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) {
+      return trigger
+    }
+    const usedFileNames = new Set<string>()
+    const resolved: TriggerAttachment[] = []
+    for (const item of rawAttachments) {
+      const attachment = this.parseTriggerAttachmentItem(item)
+      if (!attachment) {
+        continue
+      }
+      resolved.push(await downloadMessageResource({
+        runner: this.runner,
+        attachment,
+        famlrHome: this.famlrHome,
+        at: trigger.at,
+        usedFileNames,
+      }))
+    }
+    return {
+      ...trigger,
+      meta: {
+        ...trigger.meta,
+        attachments: resolved,
+      },
+    }
+  }
+
+  private async enrichTriggersAttachments(triggers: Trigger[]): Promise<Trigger[]> {
+    const enriched: Trigger[] = []
+    for (const trigger of triggers) {
+      enriched.push(await this.enrichTriggerAttachments(trigger))
+    }
+    return enriched
+  }
+
   private async handleMessageEvent(payload: unknown): Promise<void> {
-    const trigger = normalizeFeishuMessageEvent(payload, this.effectiveConfig())
-    if (!trigger) {
+    const normalized = normalizeFeishuMessageEvent(payload, this.effectiveConfig())
+    if (!normalized) {
       logStderr('feishu', 'trigger.skipped', { kind: 'message', reason: 'ignored_or_unaddressed' })
       return
     }
+    const trigger = await this.enrichTriggerAttachments(normalized)
     const result = await this.client.submitTrigger(trigger)
     logStderr('feishu', 'trigger.inbound', {
       kind: 'message',
@@ -1330,11 +1655,12 @@ export class FeishuSourceDaemon {
     const existingSeen = seenMap[thread.key] ?? [parsedReference.rootId]
     const seen = new Set<string>(existingSeen)
     const parsed = JSON.parse(result.stdout || '{}') as Record<string, unknown>
-    const { triggers, hasNewMessages } = this.collectNewTopicTriggers({
+    const { triggers: normalizedTriggers, hasNewMessages } = this.collectNewTopicTriggers({
       items: extractBackfillItems(parsed),
       parsedReference,
       seen,
     })
+    const triggers = await this.enrichTriggersAttachments(normalizedTriggers)
 
     if (triggers.length > 0) {
       const response = await this.client.submitTriggers(triggers)
@@ -1773,9 +2099,11 @@ export async function runFeishuSourceCli(argv: string[] = process.argv.slice(2))
   let fatalError: Error | undefined
   const { promise: donePromise, resolve: resolveDone } = Promise.withResolvers<void>()
 
+  const famlrHome = process.env.FAMLR_HOME ?? path.dirname(socketPath)
   const daemon = new FeishuSourceDaemon({
     client,
     config,
+    famlrHome,
     onFatalError: (error) => {
       fatalError = error
       resolveDone()
