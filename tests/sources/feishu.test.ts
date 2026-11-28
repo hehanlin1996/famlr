@@ -12,9 +12,10 @@ import { BusClient } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
 import { Engine, key, threadKey } from '../../src/core/index.ts'
 import {
+  downloadMessageResource,
+  FEISHU_MEDIA_PRE_DOWNLOAD_LIMIT_BYTES,
   FeishuSourceConfigSchema,
   FeishuSourceDaemon,
-
   normalizeFeishuCardAction,
   normalizeFeishuMessageEvent,
 } from '../../src/sources/feishu.ts'
@@ -1354,5 +1355,269 @@ describe('feishu source', () => {
     finally {
       stderrSpy.mockRestore()
     }
+  })
+
+  it('normalizeFeishuMessageEvent extracts image, file, and post inline image attachments', () => {
+    const config = FeishuSourceConfigSchema.parse({ ownerOpenId: 'ou_owner' })
+
+    const imageTrigger = normalizeFeishuMessageEvent({
+      event: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_img_1',
+          chat_id: 'oc_dm_1',
+          chat_type: 'p2p',
+          message_type: 'image',
+          content: JSON.stringify({ image_key: 'img_v2_abc' }),
+          create_time: '1700000000000',
+        },
+      },
+    }, config)
+    expect(imageTrigger?.text).toBe('[image]')
+    expect(imageTrigger?.meta.attachments).toEqual([
+      {
+        messageId: 'om_img_1',
+        fileKey: 'img_v2_abc',
+        resourceType: 'image',
+        fileName: 'img_v2_abc.png',
+      },
+    ])
+
+    const fileTrigger = normalizeFeishuMessageEvent({
+      event: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_file_1',
+          chat_id: 'oc_dm_1',
+          chat_type: 'p2p',
+          message_type: 'file',
+          content: JSON.stringify({
+            file_key: 'file_v2_xyz',
+            file_name: 'report.pdf',
+            file_size: 2048,
+          }),
+          create_time: '1700000000000',
+        },
+      },
+    }, config)
+    expect(fileTrigger?.text).toBe('[file: report.pdf]')
+    expect(fileTrigger?.meta.attachments).toEqual([
+      {
+        messageId: 'om_file_1',
+        fileKey: 'file_v2_xyz',
+        resourceType: 'file',
+        fileName: 'report.pdf',
+        sizeBytes: 2048,
+      },
+    ])
+
+    const postTrigger = normalizeFeishuMessageEvent({
+      event: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_post_1',
+          chat_id: 'oc_dm_1',
+          chat_type: 'p2p',
+          message_type: 'post',
+          content: JSON.stringify({
+            zh_cn: {
+              title: 'Bug Screenshot',
+              content: [
+                [{ tag: 'text', text: 'See attached:' }, { tag: 'img', image_key: 'img_post_1' }],
+                [{ tag: 'img', image_key: 'img_post_2' }, { tag: 'img', image_key: 'img_post_1' }],
+              ],
+            },
+          }),
+          create_time: '1700000000000',
+        },
+      },
+    }, config)
+    expect(postTrigger?.text).toBe('Bug Screenshot\nSee attached:')
+    expect(postTrigger?.meta.attachments).toEqual([
+      {
+        messageId: 'om_post_1',
+        fileKey: 'img_post_1',
+        resourceType: 'image',
+        fileName: 'img_post_1.png',
+      },
+      {
+        messageId: 'om_post_1',
+        fileKey: 'img_post_2',
+        resourceType: 'image',
+        fileName: 'img_post_2.png',
+      },
+    ])
+  })
+
+  it('downloadMessageResource isolates cwd for <20MB attachments, skips >=20MB, and degrades gracefully on error', async () => {
+    const famlrHome = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-media-dl-'))
+    cleanups.push(() => fs.rmSync(famlrHome, { recursive: true, force: true }))
+
+    const execCalls: Array<{ args: string[], cwd?: string }> = []
+    const runner: LarkRunner = {
+      async exec(arguments_, options) {
+        execCalls.push({ args: arguments_, cwd: options?.cwd })
+        if (arguments_.includes('img_fail')) {
+          return { exitCode: 1, stdout: '', stderr: 'permission denied' }
+        }
+        return { exitCode: 0, stdout: '{"code":0}', stderr: '' }
+      },
+      spawnConsume() {
+        return new FakeConsumeHandle()
+      },
+    }
+
+    const small = await downloadMessageResource({
+      runner,
+      famlrHome,
+      at: '2026-11-28T10:00:00.000Z',
+      attachment: {
+        messageId: 'om_small_1',
+        fileKey: 'img_small_1',
+        resourceType: 'image',
+        fileName: '../unsafe/shot.png',
+        sizeBytes: 1024,
+      },
+    })
+    const expectedDirectory = path.join(famlrHome, 'attachments', '2026-11-28', 'om_small_1')
+    expect(small.localPath).toBe(path.join(expectedDirectory, 'shot.png'))
+    expect(small.pendingDownload).toBeUndefined()
+    expect(execCalls[0]?.cwd).toBe(expectedDirectory)
+    expect(execCalls[0]?.args).toEqual([
+      'im',
+      '+messages-resources-download',
+      '--as',
+      'bot',
+      '--message-id',
+      'om_small_1',
+      '--file-key',
+      'img_small_1',
+      '--type',
+      'image',
+      '--output',
+      'shot.png',
+    ])
+
+    const large = await downloadMessageResource({
+      runner,
+      famlrHome,
+      at: '2026-11-28T10:00:00.000Z',
+      attachment: {
+        messageId: 'om_big_1',
+        fileKey: 'file_big_1',
+        resourceType: 'file',
+        fileName: 'dump.tar.gz',
+        sizeBytes: FEISHU_MEDIA_PRE_DOWNLOAD_LIMIT_BYTES,
+      },
+    })
+    expect(large.localPath).toBeUndefined()
+    expect(large.pendingDownload).toBe(true)
+    expect(execCalls).toHaveLength(1)
+
+    const failed = await downloadMessageResource({
+      runner,
+      famlrHome,
+      at: '2026-11-28T10:00:00.000Z',
+      attachment: {
+        messageId: 'om_fail_1',
+        fileKey: 'img_fail',
+        resourceType: 'image',
+        fileName: 'fail.png',
+      },
+    })
+    expect(failed.localPath).toBeUndefined()
+    expect(failed.pendingDownload).toBe(true)
+    expect(failed.downloadError).toContain('permission denied')
+  })
+
+  it('feishu source daemon pre-downloads <20MB media and preserves >=20MB metadata on inbound events', async () => {
+    const environment = makeTestEnvironment()
+    cleanups.push(() => {
+      environment.store.close()
+      fs.rmSync(environment.directory, { recursive: true, force: true })
+    })
+
+    const server = new BusServer({
+      engine: environment.engine,
+      store: environment.store,
+      outbox: environment.outbox,
+      policyView: environment.getPolicyView,
+    })
+    await server.listen(environment.socketPath)
+    cleanups.push(async () => {
+      await server.close()
+    })
+
+    const runner = new MockLarkRunner()
+    const downloadCwds: string[] = []
+    runner.exec = async (arguments_: string[], options?: { cwd?: string }): Promise<LarkCommandResult> => {
+      runner.execCalls.push(arguments_)
+      if (arguments_[1] === '+messages-resources-download' && options?.cwd !== undefined) {
+        downloadCwds.push(options.cwd)
+        const outIndex = arguments_.indexOf('--output')
+        if (outIndex !== -1) {
+          fs.writeFileSync(path.join(options.cwd, arguments_[outIndex + 1]), 'img-bytes')
+        }
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ messages: [] }), stderr: '' }
+    }
+
+    const daemon = new FeishuSourceDaemon({
+      client: new BusClient(environment.socketPath),
+      config: FeishuSourceConfigSchema.parse({ ownerOpenId: 'ou_owner', topicPollIntervalMs: 0 }),
+      famlrHome: environment.directory,
+      runner,
+      outboxPollMs: 50,
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+    })
+
+    const messageConsume = runner.spawnCalls.find(c => c.eventKey === 'im.message.receive_v1')!
+    const nowMs = String(Date.now())
+    messageConsume.handle.emitEvent({
+      event: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_media_small',
+          chat_id: 'oc_dm_1',
+          chat_type: 'p2p',
+          message_type: 'image',
+          content: JSON.stringify({ image_key: 'img_media_small' }),
+          create_time: nowMs,
+        },
+      },
+    })
+    messageConsume.handle.emitEvent({
+      event: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_media_large',
+          chat_id: 'oc_dm_1',
+          chat_type: 'p2p',
+          message_type: 'file',
+          content: JSON.stringify({
+            file_key: 'file_media_large',
+            file_name: 'big.zip',
+            file_size: 25 * 1024 * 1024,
+          }),
+          create_time: nowMs,
+        },
+      },
+    })
+
+    await new Promise(r => setTimeout(r, 120))
+
+    const smallTrigger = environment.store.triggers.get(key('feishu', 'om_media_small'))
+    const largeTrigger = environment.store.triggers.get(key('feishu', 'om_media_large'))
+    const smallAttachments = smallTrigger?.meta.attachments as Array<{ localPath?: string }>
+    const largeAttachments = largeTrigger?.meta.attachments as Array<{ localPath?: string, pendingDownload?: boolean }>
+
+    expect(downloadCwds).toHaveLength(1)
+    expect(smallAttachments?.[0]?.localPath).toBe(path.join(downloadCwds[0], 'img_media_small.png'))
+    expect(fs.existsSync(smallAttachments[0].localPath!)).toBe(true)
+    expect(largeAttachments?.[0]?.localPath).toBeUndefined()
+    expect(largeAttachments?.[0]?.pendingDownload).toBe(true)
   })
 })

@@ -1,4 +1,4 @@
-import type { Assignment, Candidate, Ticket, TicketInput, Trigger } from '../core/index.ts'
+import type { Assignment, Candidate, Ticket, TicketInput, Trigger, TriggerAttachment } from '../core/index.ts'
 import type { PolicyConfig, SourceRecord } from '../store/index.ts'
 import type { DriverKind } from './driver.ts'
 import fs from 'node:fs'
@@ -281,6 +281,80 @@ export function composeExecutorPrompt(
   return [base, ticketSection, paths, wiki, wikiIndex, policyText].filter(Boolean).join('\n\n')
 }
 
+function optionalNonEmptyString(record: Record<string, unknown>, field: string): string | undefined {
+  const value = record[field]
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+function optionalFiniteNumber(record: Record<string, unknown>, field: string): number | undefined {
+  const value = record[field]
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function parseAttachmentRecord(item: unknown): TriggerAttachment | undefined {
+  if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+    return undefined
+  }
+  const rec = item as Record<string, unknown>
+  const messageId = optionalNonEmptyString(rec, 'messageId')
+  const fileKey = optionalNonEmptyString(rec, 'fileKey')
+  const resourceType = rec.resourceType === 'image' || rec.resourceType === 'file' ? rec.resourceType : undefined
+  if (messageId === undefined || fileKey === undefined || resourceType === undefined) {
+    return undefined
+  }
+  return {
+    messageId,
+    fileKey,
+    resourceType,
+    fileName: optionalNonEmptyString(rec, 'fileName'),
+    sizeBytes: optionalFiniteNumber(rec, 'sizeBytes'),
+    localPath: optionalNonEmptyString(rec, 'localPath'),
+    pendingDownload: typeof rec.pendingDownload === 'boolean' ? rec.pendingDownload : undefined,
+    downloadError: optionalNonEmptyString(rec, 'downloadError'),
+  }
+}
+
+function extractMetaAttachments(meta?: Record<string, unknown>): TriggerAttachment[] {
+  const raw = meta?.attachments
+  if (!Array.isArray(raw)) {
+    return []
+  }
+  const attachments: TriggerAttachment[] = []
+  for (const item of raw) {
+    const parsed = parseAttachmentRecord(item)
+    if (parsed) {
+      attachments.push(parsed)
+    }
+  }
+  return attachments
+}
+
+function formatAttachmentLine(attachment: TriggerAttachment): string {
+  const label = attachment.fileName ?? attachment.fileKey
+  const sizePart = attachment.sizeBytes === undefined ? '' : ` (${attachment.sizeBytes}B)`
+  if (attachment.localPath !== undefined && attachment.localPath !== '') {
+    return `[${attachment.resourceType}] ${label}${sizePart}: localPath=${attachment.localPath} (use read_file)`
+  }
+  const downloadCommand = `lark-cli im +messages-resources-download --as bot --message-id ${attachment.messageId} --file-key ${attachment.fileKey} --type ${attachment.resourceType} --output ${label}`
+  return `[${attachment.resourceType}] ${label}${sizePart}: pendingDownload=true (run: ${downloadCommand})`
+}
+
+function renderCandidateTriggerLines(trigger: Trigger): string[] {
+  const details = [
+    `source=${trigger.source}`,
+    `isOwner=${trigger.isOwner}`,
+    `human=${trigger.human ?? true}`,
+    ...(trigger.addressed === undefined ? [] : [`addressed=${trigger.addressed}`]),
+    ...(trigger.scope === undefined ? [] : [`scope=${trigger.scope}`]),
+    `at=${trigger.at}`,
+  ].join(' ')
+  const lines = [`- [${trigger.id}] ${details}: ${trigger.text}`]
+  for (const attachment of extractMetaAttachments(trigger.meta)) {
+    lines.push(`  attachment ${formatAttachmentLine(attachment)}`)
+  }
+  return lines
+}
+
 /**
  * Formats an evaluation candidate envelope for delivery to `famlr-main`.
  */
@@ -303,16 +377,8 @@ export function formatCandidateEnvelope(
 
   if (triggers.length > 0) {
     lines.push('triggers:')
-    for (const t of triggers) {
-      const details = [
-        `source=${t.source}`,
-        `isOwner=${t.isOwner}`,
-        `human=${t.human ?? true}`,
-        ...(t.addressed === undefined ? [] : [`addressed=${t.addressed}`]),
-        ...(t.scope === undefined ? [] : [`scope=${t.scope}`]),
-        `at=${t.at}`,
-      ].join(' ')
-      lines.push(`- [${t.id}] ${details}: ${t.text}`)
+    for (const trigger of triggers) {
+      lines.push(...renderCandidateTriggerLines(trigger))
     }
   }
 
@@ -360,6 +426,14 @@ export function formatWorkerEnvelope(
   }
 
   lines.push(...renderContextMetadata(triggerMeta))
+
+  const attachments = extractMetaAttachments(triggerMeta)
+  if (attachments.length > 0) {
+    lines.push('attachments:')
+    for (const attachment of attachments) {
+      lines.push(`- ${formatAttachmentLine(attachment)}`)
+    }
+  }
 
   if (inputs.length > 0) {
     lines.push('inputs:')

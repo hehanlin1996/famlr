@@ -43,6 +43,7 @@ export {
   type TicketEnded,
   type TicketInput,
   type Trigger,
+  type TriggerAttachment,
   type TriggerDisposition,
   type WorkerReport,
 } from './model.ts'
