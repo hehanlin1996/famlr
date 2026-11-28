@@ -13,9 +13,11 @@
   "scripts": {
     "typecheck": "tsc --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
+    "test:e2e:coverage": "vitest run --config vitest.e2e.config.ts --coverage",
     "build": "tsdown && vite build",
     "check": "pnpm typecheck && pnpm test",
-    "lint": "eslint . --max-warnings=0 && node scripts/check-structure.mjs",
+    "lint": "eslint . --max-warnings=0 && node scripts/check-structure.mjs && node scripts/check-no-bypass.mjs && pnpm test:coverage && pnpm test:e2e:coverage",
     "lint:fix": "eslint . --fix --max-warnings=0",
     "prepare": "simple-git-hooks"
   },
@@ -29,6 +31,7 @@
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
+    "@vitest/coverage-v8": "5.1.2",
     "eslint": "^10.15.0",
     "eslint-plugin-format": "^2.0.1",
     "eslint-plugin-sonarjs": "^4.2.3",
