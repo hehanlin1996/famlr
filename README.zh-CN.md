@@ -74,23 +74,41 @@ flowchart TB
 
 ## 快速开始
 
+### 一键安装（推荐）
+
+```bash
+# 远程一键安装（自动补齐 Node >= 24、pnpm、herdr 与 famlr/famlr-mcp 命令）
+curl -fsSL https://raw.githubusercontent.com/hehanlin1996/famlr/master/scripts/install.sh | bash
+
+# 或在本地源码目录执行
+./scripts/install.sh
+
+# 检查核心依赖与运行状态
+famlr doctor
+```
+
+### 手动从源码构建
+
 ```bash
 # 1. 安装依赖并编译 dist/cli/main.js 与 dist/mcp/bin.js
 pnpm install
 pnpm build
 
-# 2. 初始化 ~/.famlr（或通过 --home <dir> 指定目录）
+# 2. 检查环境依赖
+node dist/cli/main.js doctor
+
+# 3. 初始化 ~/.famlr（或通过 --home <dir> 指定目录）
 node dist/cli/main.js init --owner-open-id <ou_xxx>
 # 如需启用飞书通道：
 # node dist/cli/main.js init --owner-open-id <ou_xxx> --enable-feishu [--lark-profile <profile>]
 
-# 3. 启动后台守护进程
+# 4. 启动后台守护进程
 node dist/cli/main.js daemon start
 
-# 4. 发送消息
+# 5. 发送消息
 node dist/cli/main.js send "记住我喜欢先看结论，再看原因。" --thread chat-1
 
-# 5. 查看工单、追踪链路或接入实时终端
+# 6. 查看工单、追踪链路或接入实时终端
 node dist/cli/main.js tickets list
 node dist/cli/main.js trace
 node dist/cli/main.js attach main
@@ -100,17 +118,18 @@ node dist/cli/main.js attach main
 
 ## CLI 与环境变量
 
-| 命令                                                                                 | 说明                                         |
-| ------------------------------------------------------------------------------------ | -------------------------------------------- |
-| `famlr init [--owner-open-id <ou_xxx>] [--enable-feishu] [--lark-profile <profile>]` | 初始化数据目录、Git 化 `wiki/` 与 `state.db` |
-| `famlr daemon <start [--foreground] \| stop \| restart \| status>`                   | 管理 `famlr` 守护进程                        |
-| `famlr send "<message>" [--thread <id>] [--wait \| --no-wait] [--timeout <ms>]`      | 发送本地消息并可选等待回复                   |
-| `famlr tickets [list \| show <id> \| stop <id> \| retry <id>]`                       | 查看或控制后台工单                           |
-| `famlr sources [list \| show <id> \| logs <id> \| enable <id> \| disable <id>]`      | 管理与查看事件源                             |
-| `famlr policy [show \| pause \| resume \| history \| rollback <rev>]`                | 查看、暂停/恢复或回滚策略版本                |
-| `famlr trace [<id>] [--limit <n>] [--json]`                                          | 查看评估、工单与 Driver 链路追踪             |
-| `famlr logs [<target>] [--lines <n>] [-f \| --follow]`                               | 查看守护进程或事件源日志                     |
-| `famlr attach [main \| <ticket-id>]`                                                 | 实时接入运行中的 `Herdr` Agent 终端          |
+| 命令                                                                                 | 说明                                            |
+| ------------------------------------------------------------------------------------ | ----------------------------------------------- |
+| `famlr init [--owner-open-id <ou_xxx>] [--enable-feishu] [--lark-profile <profile>]` | 初始化数据目录、Git 化 `wiki/` 与 `state.db`    |
+| `famlr doctor [--json]`                                                              | 检查核心运行时依赖、Agent Driver 与守护进程状态 |
+| `famlr daemon <start [--foreground] \| stop \| restart \| status>`                   | 管理 `famlr` 守护进程                           |
+| `famlr send "<message>" [--thread <id>] [--wait \| --no-wait] [--timeout <ms>]`      | 发送本地消息并可选等待回复                      |
+| `famlr tickets [list \| show <id> \| stop <id> \| retry <id>]`                       | 查看或控制后台工单                              |
+| `famlr sources [list \| show <id> \| logs <id> \| enable <id> \| disable <id>]`      | 管理与查看事件源                                |
+| `famlr policy [show \| pause \| resume \| history \| rollback <rev>]`                | 查看、暂停/恢复或回滚策略版本                   |
+| `famlr trace [<id>] [--limit <n>] [--json]`                                          | 查看评估、工单与 Driver 链路追踪                |
+| `famlr logs [<target>] [--lines <n>] [-f \| --follow]`                               | 查看守护进程或事件源日志                        |
+| `famlr attach [main \| <ticket-id>]`                                                 | 实时接入运行中的 `Herdr` Agent 终端             |
 
 常用环境变量：
 
