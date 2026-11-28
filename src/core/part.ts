@@ -81,7 +81,9 @@ export function effectiveModeForTrigger(dependencies: PartDependencies, trigger:
   if (trigger.mode) {
     return trigger.mode
   }
-  const gate = dependencies.policy.gate(trigger)
+  const gate = dependencies.policy.gate(trigger, {
+    hasOwnTickets: hasOwnThreadTickets(dependencies, trigger.threads),
+  })
   if (gate.allow) {
     return gate.mode
   }

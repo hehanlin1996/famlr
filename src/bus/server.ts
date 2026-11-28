@@ -26,7 +26,7 @@ import {
 import {
   DomainError,
   key,
-
+  threadKey,
 } from '../core/index.ts'
 import {
   buildPolicyView,
@@ -134,11 +134,30 @@ export class BusServer {
     return buildPolicyView(policy, sources, revision)
   }
 
+  private hasOwnThreadTickets(trigger: Trigger): boolean {
+    return trigger.threads.some((reference) => {
+      const thread = this.options.store.threads.get(threadKey(reference))
+      if (!thread) {
+        return false
+      }
+      const contextSet = new Set(thread.context)
+      return thread.subscriptions.some((ticketId) => {
+        if (contextSet.has(ticketId)) {
+          return false
+        }
+        const ticket = this.options.store.tickets.get(ticketId)
+        return ticket !== undefined && !(ticket.ended?.reason === 'stopped' || ticket.ended?.byOwner === true)
+      })
+    })
+  }
+
   private resolveEffectiveTriggerMode(trigger: Trigger, policyView: PolicyView): string {
     if (trigger.mode !== undefined) {
       return trigger.mode
     }
-    const gate = policyView.gate(trigger)
+    const gate = policyView.gate(trigger, {
+      hasOwnTickets: this.hasOwnThreadTickets(trigger),
+    })
     return gate.allow ? gate.mode : policyView.sourceMode(trigger.source)
   }
 
