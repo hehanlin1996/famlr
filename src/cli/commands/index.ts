@@ -3,6 +3,17 @@ export { formatDoctorReport, runDoctor, runDoctorCommand } from './doctor.ts'
 export type { DoctorCheckResult, DoctorEnvironment, DoctorReport } from './doctor.ts'
 export { runInternalCommand } from './internal.ts'
 export {
+  type LifecycleOptions,
+  type LifecycleStartResult,
+  type LifecycleStatusResult,
+  type LifecycleStopResult,
+  parseLifecycleFlags,
+  restartAll,
+  startAll,
+  statusAll,
+  stopAll,
+} from './lifecycle.ts'
+export {
   attachAgent,
   daemonStartBackground,
   daemonStartForeground,

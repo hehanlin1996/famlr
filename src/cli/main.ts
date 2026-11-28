@@ -12,12 +12,14 @@ import {
   goalsList,
   goalsShow,
   goalsUpdateStatus,
+  parseLifecycleFlags,
   policyHistory,
   policyPause,
   policyResume,
   policyRollback,
   policyShow,
   resolveFamlrHome,
+  restartAll,
   runDoctorCommand,
   runInternalCommand,
   runLogsCommand,
@@ -27,6 +29,9 @@ import {
   sourcesList,
   sourcesLogs,
   sourcesShow,
+  startAll,
+  statusAll,
+  stopAll,
   ticketsList,
   ticketsRetry,
   ticketsShow,
@@ -43,6 +48,10 @@ Usage:
 Commands:
   init [--owner-open-id <ou_xxx>] [--enable-feishu] [--lark-profile <profile>]
   doctor [--json]
+  start [--host <addr>] [--port <port>] [--no-web]
+  stop
+  restart [--host <addr>] [--port <port>] [--no-web]
+  status
   daemon <start [--foreground] | stop | restart | status>
   send "<message>" [--thread <id>] [--wait | --no-wait] [--timeout <ms>]
   tickets [list | show <id> | stop <id> | retry <id>]
@@ -51,7 +60,7 @@ Commands:
   policy [show | pause | resume | history | rollback <rev>]
   trace [<id>] [--limit <n>] [--json]
   logs [<target>] [--lines <n>] [-f | --follow]
-  web [--host <addr>] [--port <port>]
+  web [start [--foreground] | stop | restart | status] [--host <addr>] [--port <port>]
   attach [main | <ticket-id>]
   internal <hook-event | source-cron | source-feishu>
 `
@@ -339,6 +348,30 @@ const COMMAND_HANDLERS: Record<string, CommandHandler> = {
     const arguments_ = [sub, ...tail].filter((x): x is string => Boolean(x))
     return runDoctorCommand({ famlrHome, json: arguments_.includes('--json') })
   },
+  start: async (famlrHome, sub, tail) => {
+    const options = parseLifecycleFlags([sub, ...tail].filter((x): x is string => Boolean(x)))
+    process.stdout.write(`${JSON.stringify(await startAll(famlrHome, process.argv[1], options), null, 2)}\n`)
+    return 0
+  },
+  stop: async (famlrHome, sub, tail) => {
+    if (sub !== undefined || tail.length > 0) {
+      throw new Error('Usage: famlr stop')
+    }
+    process.stdout.write(`${JSON.stringify(await stopAll(famlrHome), null, 2)}\n`)
+    return 0
+  },
+  restart: async (famlrHome, sub, tail) => {
+    const options = parseLifecycleFlags([sub, ...tail].filter((x): x is string => Boolean(x)))
+    process.stdout.write(`${JSON.stringify(await restartAll(famlrHome, process.argv[1], options), null, 2)}\n`)
+    return 0
+  },
+  status: async (famlrHome, sub, tail) => {
+    if (sub !== undefined || tail.length > 0) {
+      throw new Error('Usage: famlr status')
+    }
+    process.stdout.write(`${JSON.stringify(await statusAll(famlrHome), null, 2)}\n`)
+    return 0
+  },
   daemon: handleDaemonCommand,
   send: handleSendCommand,
   tickets: handleTicketsCommand,
@@ -349,7 +382,7 @@ const COMMAND_HANDLERS: Record<string, CommandHandler> = {
   logs: handleLogsCommand,
   web: async (famlrHome, sub, tail) => {
     const arguments_ = [sub, ...tail].filter((x): x is string => Boolean(x))
-    return runWebCommand(famlrHome, arguments_)
+    return runWebCommand(famlrHome, arguments_, process.argv[1])
   },
   attach: async (_famlrHome, sub) => attachAgent(sub ?? 'main'),
   internal: async (famlrHome, sub, tail) => {
