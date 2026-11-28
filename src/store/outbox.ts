@@ -1,6 +1,6 @@
 import type { OutboundMessage, OutboxPort } from '../core/index.ts'
 import type { SqliteStore } from './store.ts'
-import { logStderr, threadKey } from '../core/index.ts'
+import { logStderr, threadKey } from '../shared/index.ts'
 
 export type OutboxStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'gone' | 'withdrawn'
 

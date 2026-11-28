@@ -16,7 +16,8 @@ import { Engine } from '../../src/core/engine.ts'
 import { DomainError } from '../../src/core/errors.ts'
 import { key, threadKey } from '../../src/core/ids.ts'
 import { MemoryRepositories } from '../../src/core/memory-repo.ts'
-import { buildPolicyView, PolicyConfigSchema } from '../../src/store/index.ts'
+import { buildPolicyView } from '../../src/core/policy.ts'
+import { PolicyConfigSchema } from '../../src/store/index.ts'
 
 function makePolicyMock(options?: {
   paused?: () => boolean

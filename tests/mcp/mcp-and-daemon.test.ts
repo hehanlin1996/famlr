@@ -14,15 +14,16 @@ import path from 'node:path'
 import process from 'node:process'
 import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { validateExecutorRouteDriver } from '../../src/agent/driver.ts'
 import { BusClient, BusError } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
 import { goalsList, goalsShow, goalsUpdateStatus, runInternalCommand } from '../../src/cli/commands.ts'
-import { Engine } from '../../src/core/index.ts'
+import { buildPolicyView, Engine } from '../../src/core/index.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
 import { resolveMcpConnectionOptions } from '../../src/mcp/config.ts'
 import { McpServer } from '../../src/mcp/server.ts'
 import { createMcpTools } from '../../src/mcp/tools.ts'
-import { buildPolicyView, DurableOutbox, EffectsQueue, openSqliteStore, PolicyConfigSchema } from '../../src/store/index.ts'
+import { DurableOutbox, EffectsQueue, openSqliteStore, PolicyConfigSchema } from '../../src/store/index.ts'
 
 interface RecordedPrompt {
   agentName: string
@@ -821,7 +822,8 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
       outbox,
       engine,
       policyView: getPolicyView,
-      detectInstalledDrivers: () => new Set(['claude', 'codex']),
+      validateRouteDriver: (driver, currentPolicy) =>
+        validateExecutorRouteDriver(driver, currentPolicy, () => new Set(['claude', 'codex'])),
       unlinkStaleSocket: true,
     })
     await server.listen(socketPath)

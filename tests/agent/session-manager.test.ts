@@ -32,9 +32,8 @@ import {
 import { SessionManager } from '../../src/agent/session-manager.ts'
 import { HerdrHost, resolveHerdrSessionName } from '../../src/agent/terminal-host.ts'
 import { initFamlrHome } from '../../src/cli/init.ts'
-import { Engine } from '../../src/core/index.ts'
+import { buildPolicyView, Engine } from '../../src/core/index.ts'
 import {
-  buildPolicyView,
   DEFAULT_MEMORY_UPKEEP_PROMPT,
   DurableOutbox,
   EffectsQueue,

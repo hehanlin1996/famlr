@@ -6,9 +6,8 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { renderWikiIndex } from '../../src/agent/prompt-composer.ts'
-import { DomainError, key, threadKey } from '../../src/core/index.ts'
+import { buildPolicyView, DomainError, key, threadKey } from '../../src/core/index.ts'
 import {
-  buildPolicyView,
   DurableOutbox,
   EffectsQueue,
   Later,

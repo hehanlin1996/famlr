@@ -1,6 +1,7 @@
 import type { Goal, GoalStatus } from '../core/index.ts'
 import type { SourceRecord } from './policy.ts'
 import type { SqliteStore } from './store.ts'
+import { asRecord } from '../shared/json.ts'
 
 export interface GoalCascadeResult {
   goal: Goal
@@ -9,16 +10,13 @@ export interface GoalCascadeResult {
   stoppedTicketIds: string[]
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
 function getLinkedGoalId(record: Record<string, unknown>): string | undefined {
   if (typeof record.goalId === 'string' && record.goalId !== '') {
     return record.goalId
   }
-  if (isRecord(record.meta) && typeof record.meta.goalId === 'string' && record.meta.goalId !== '') {
-    return record.meta.goalId
+  const meta = asRecord(record.meta)
+  if (meta && typeof meta.goalId === 'string' && meta.goalId !== '') {
+    return meta.goalId
   }
   return undefined
 }
@@ -31,13 +29,14 @@ function disableLinkedCronJobs(store: SqliteStore, goalId: string): string[] {
   const rawJobs = cron.config.jobs as unknown[]
   const disabledIds: string[] = []
   const nextJobs = rawJobs.map((job): unknown => {
-    if (!isRecord(job) || getLinkedGoalId(job) !== goalId || job.enabled === false) {
+    const jobRecord = asRecord(job)
+    if (!jobRecord || getLinkedGoalId(jobRecord) !== goalId || jobRecord.enabled === false) {
       return job
     }
-    if (typeof job.id === 'string') {
-      disabledIds.push(job.id)
+    if (typeof jobRecord.id === 'string') {
+      disabledIds.push(jobRecord.id)
     }
-    return { ...job, enabled: false }
+    return { ...jobRecord, enabled: false }
   })
   if (disabledIds.length === 0) {
     return []

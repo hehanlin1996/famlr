@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
+import { resolveExecutable } from '../shared/runtime.ts'
 
 export type DriverKind = 'claude' | 'codex' | 'agy'
 
@@ -15,30 +16,8 @@ export function asDriverKind(value: string): DriverKind | undefined {
   return (DRIVER_KINDS as readonly string[]).includes(value) ? (value as DriverKind) : undefined
 }
 
-function isExecutableFile(candidate: string): boolean {
-  try {
-    if (!fs.statSync(candidate).isFile()) {
-      return false
-    }
-    fs.accessSync(candidate, fs.constants.X_OK)
-    return true
-  }
-  catch {
-    return false
-  }
-}
-
 function isBinaryOnPath(bin: string): boolean {
-  const pathValue = process.env.PATH ?? ''
-  for (const entry of pathValue.split(path.delimiter)) {
-    if (entry === '') {
-      continue
-    }
-    if (isExecutableFile(path.join(entry, bin))) {
-      return true
-    }
-  }
-  return false
+  return resolveExecutable(bin) !== undefined
 }
 
 /**
@@ -64,6 +43,31 @@ export function resolveAvailableExecutorDrivers(
   return DRIVER_KINDS.filter(
     kind => installed.has(kind) && policy.executorDrivers?.[kind]?.enabled !== false,
   )
+}
+
+/**
+ * Validates a requested executor driver (or the policy default when omitted),
+ * returning an error message string if unavailable or `undefined` when valid.
+ */
+export function validateExecutorRouteDriver(
+  driver: string | undefined,
+  policy: PolicyConfig,
+  detectInstalled: () => ReadonlySet<DriverKind> = detectInstalledDrivers,
+): string | undefined {
+  const available = resolveAvailableExecutorDrivers(policy, detectInstalled())
+  const availableList = available.length > 0 ? available.join(', ') : 'none'
+  if (driver === undefined) {
+    const defaultKind = asDriverKind(policy.defaultExecutorDriver) ?? 'claude'
+    if (policy.executorDrivers?.[defaultKind]?.enabled === false) {
+      return `Default driver "${defaultKind}" is disabled. Available drivers: ${availableList}`
+    }
+    return undefined
+  }
+  const kind = asDriverKind(driver)
+  if (kind === undefined || !available.includes(kind)) {
+    return `Driver "${driver}" is not available. Available drivers: ${availableList}`
+  }
+  return undefined
 }
 
 /**

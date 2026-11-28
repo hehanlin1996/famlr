@@ -3,12 +3,17 @@ import type { GoalCascadeResult, PageResult, PolicyConfig, SourceRecord, Version
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { resolveHerdrSessionName } from '../agent/terminal-host.ts'
 import { BusClient } from '../bus/client.ts'
 import { FamlrDaemon } from '../daemon/daemon.ts'
+import {
+  isProcessAlive,
+  resolveExecutable,
+  resolveSocketPath,
+  sleep,
+} from '../shared/runtime.ts'
 import { runCronSourceCli } from '../sources/cron.ts'
 import { runFeishuSourceCli } from '../sources/feishu.ts'
 import { sendLocalMessage } from '../sources/local.ts'
@@ -18,43 +23,7 @@ import {
   updateGoalStatusOffline,
 } from '../store/index.ts'
 
-export function resolveFamlrHome(homeDirectory?: string): string {
-  return path.resolve(homeDirectory ?? process.env.FAMLR_HOME ?? path.join(os.homedir(), '.famlr'))
-}
-
-export function resolveSocketPath(famlrHome: string): string {
-  return process.env.FAMLR_SOCKET ?? path.join(famlrHome, 'famlr.sock')
-}
-
-async function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms))
-}
-
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0)
-    return false
-  try {
-    process.kill(pid, 0)
-    return true
-  }
-  catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
-function resolveExecutable(command: string): string | undefined {
-  const pathValue = process.env.PATH ?? ''
-  for (const directory of pathValue.split(path.delimiter)) {
-    if (directory === '') {
-      continue
-    }
-    const candidate = path.join(directory, command)
-    if (fs.existsSync(candidate)) {
-      return candidate
-    }
-  }
-  return undefined
-}
+export { resolveFamlrHome, resolveSocketPath } from '../shared/runtime.ts'
 
 async function tryBusRpc<T>(famlrHome: string, request: Parameters<BusClient['rpc']>[0]): Promise<T | undefined> {
   const socketPath = resolveSocketPath(famlrHome)
