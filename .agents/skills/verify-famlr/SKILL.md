@@ -56,7 +56,7 @@ Read [`features/README.md`](./features/README.md) first, then follow the matchin
   ```bash
   .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l1 --env /tmp/famlr-verify-<runId>/verify.env
   ```
-  Exercises `famlr doctor --json`, `policy show/pause/(paused send trace)/resume/history/rollback 1`, `sources list/show/enable/disable/logs`, `goals list`, `trace --json`, `daemon restart` (including 7-day attachment retention pruning), `! -d workflows`, `0o600` `famlr.sock`/`runtime/bus.token`, `USER.md` `## Repositories` + `wiki/wiki/goals/.gitkeep`, `famlr-mcp --home` (8 tools + `executor` 3-tool/ticket-pinning isolation), and `BusServer` `401`/`403` auth gates.
+  Exercises `famlr doctor --json`, `policy show/pause/(paused send trace)/resume/history/rollback 1`, `sources list/show/enable/disable/logs`, `goals list`, `trace --json`, `daemon restart` (including 7-day attachment retention pruning and `runtime/bus-auth.json` token persistence), `! -d workflows`, `0o600` `famlr.sock`/`runtime/bus.token`/`runtime/bus-auth.json`, `USER.md` `## Repositories` + `wiki/wiki/goals/.gitkeep`, `famlr-mcp --home` (8 tools + `executor` 3-tool/ticket-pinning isolation), and `BusServer` `401`/`403` auth gates.
 
 - **L2 — Real Herdr + Real Agent E2E (default `agy` + `gemini-4-hydrogen-medium`):**
   Configure the isolated policy to use `agy` (or override with `VERIFY_DRIVER` / `VERIFY_MODEL` for `codex`/`claude` spot checks):
@@ -70,6 +70,13 @@ Read [`features/README.md`](./features/README.md) first, then follow the matchin
   - [`restart-recovery-and-policy-gates.md`](./features/restart-recovery-and-policy-gates.md)
   - [`sources-cron-and-feishu.md`](./features/sources-cron-and-feishu.md)
   - [`goals-and-proactive-tracking.md`](./features/goals-and-proactive-tracking.md)
+  - [`web-dashboard.md`](./features/web-dashboard.md)
+
+- **Web Dashboard Smoke (0 tokens):**
+  ```bash
+  .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web --env /tmp/famlr-verify-<runId>/verify.env
+  ```
+  Launches `famlr --home "$FAMLR_HOME" web` on an ephemeral port and verifies static assets, `/api/overview`, SSE `/api/events`, `/api/goals`, `/api/policy` + rollback, `/api/sources` toggle, `/api/wiki/file` + Git commit + traversal `400` rejection, `/api/logs`, and paused `POST /api/chat` (`wait: false`).
 
 - **L3a — Automated Feishu Source (`mock lark-cli` driving real `famlr internal source-feishu`):**
   ```bash

@@ -579,6 +579,158 @@ cmd_smoke_v05_goals() {
   echo "SMOKE_V05_GOALS_OK evidence=$out_dir"
 }
 
+cmd_smoke_web() {
+  assert_isolated
+  local out_dir="$EVIDENCE_DIR/web"
+  mkdir -p "$out_dir"
+
+  local web_port
+  web_port="$(node --input-type=module -e '
+    import net from "node:net";
+    const s = net.createServer();
+    s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });
+  ')"
+
+  FAMLR_HERDR_SESSION="$FAMLR_HERDR_SESSION" famlr --home "$FAMLR_HOME" web --host 127.0.0.1 --port "$web_port" >"$out_dir/server.log" 2>&1 &
+  local web_pid=$!
+  trap 'kill "$web_pid" 2>/dev/null || true; wait "$web_pid" 2>/dev/null || true' RETURN
+
+  local ready=0
+  for _ in $(seq 1 40); do
+    if curl -fsS "http://127.0.0.1:${web_port}/api/overview" >"$out_dir/overview.json" 2>/dev/null; then
+      ready=1
+      break
+    fi
+    sleep 0.15
+  done
+  if [[ "$ready" -ne 1 ]]; then
+    echo "ERROR: famlr web did not become ready on port $web_port" >&2
+    cat "$out_dir/server.log" >&2 || true
+    exit 1
+  fi
+
+  node --input-type=module -e '
+    import fs from "node:fs";
+    const base = `http://127.0.0.1:${process.argv[1]}`;
+    const outDir = process.argv[2];
+
+    for (const path of ["/", "/styles.css", "/i18n.js", "/app.js"]) {
+      const r = await fetch(base + path);
+      if (r.status !== 200) throw new Error(`Expected 200 for ${path}, got ${r.status}`);
+    }
+    const r404 = await fetch(base + "/nope-missing");
+    if (r404.status !== 404) throw new Error(`Expected 404 for unknown asset, got ${r404.status}`);
+
+    const overview = JSON.parse(fs.readFileSync(`${outDir}/overview.json`, "utf8"));
+    if (overview.daemonStatus?.status !== "ok") {
+      throw new Error("Unexpected overview daemonStatus: " + JSON.stringify(overview));
+    }
+
+    const sseRes = await fetch(base + "/api/events");
+    if (sseRes.status !== 200 || !sseRes.headers.get("content-type")?.includes("text/event-stream")) {
+      throw new Error("Expected SSE text/event-stream");
+    }
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseHead = "";
+    const sseDeadline = Date.now() + 4000;
+    while (Date.now() < sseDeadline && !sseHead.includes("event: overview")) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      sseHead += decoder.decode(value ?? new Uint8Array(), { stream: true });
+    }
+    await reader.cancel();
+    if (!sseHead.includes("event: overview")) {
+      throw new Error("Expected initial SSE overview frame, got: " + sseHead);
+    }
+    fs.writeFileSync(`${outDir}/sse-head.txt`, sseHead, "utf8");
+
+    const goalCreate = await (await fetch(base + "/api/goals", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ slug: "web-smoke-goal", title: "Web Smoke Goal" }),
+    })).json();
+    if (goalCreate.status !== "active") throw new Error("Goal create failed: " + JSON.stringify(goalCreate));
+    const goalPause = await (await fetch(`${base}/api/goals/${goalCreate.id}/status`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ status: "paused", reason: "smoke" }),
+    })).json();
+    if ((goalPause.goal?.status ?? goalPause.status) !== "paused") throw new Error("Goal pause failed: " + JSON.stringify(goalPause));
+    await fetch(`${base}/api/goals/${goalCreate.id}/status`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ status: "cancelled", reason: "smoke cleanup" }),
+    });
+
+    const initialRev = overview.policy.revision;
+    const polUp = await (await fetch(base + "/api/policy", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ maxWorkers: 5 }),
+    })).json();
+    if ((polUp.value?.maxWorkers ?? polUp.maxWorkers) !== 5) throw new Error("Policy update failed: " + JSON.stringify(polUp));
+    const polRb = await (await fetch(base + "/api/policy/rollback", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ revision: initialRev }),
+    })).json();
+    if (polRb.revision <= initialRev) throw new Error("Policy rollback did not create new revision");
+
+    const srcOff = await (await fetch(base + "/api/sources/cron/toggle", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: false }),
+    })).json();
+    if ((srcOff.source?.enabled ?? srcOff.enabled) !== false) throw new Error("Source disable failed: " + JSON.stringify(srcOff));
+    await fetch(base + "/api/sources/cron/toggle", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ enabled: true }),
+    });
+
+    const wikiPut = await (await fetch(base + "/api/wiki/file", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ path: "notes/smoke-web.md", content: "# Web Smoke\nok\n" }),
+    })).json();
+    if (!wikiPut.committed) throw new Error("Expected wiki PUT to commit: " + JSON.stringify(wikiPut));
+    const wikiGet = await (await fetch(base + "/api/wiki/file?path=notes/smoke-web.md")).json();
+    if (!String(wikiGet.content ?? "").includes("Web Smoke")) throw new Error("Wiki GET mismatch");
+    for (const bad of ["../state.db", ".git/HEAD"]) {
+      const rBad = await fetch(`${base}/api/wiki/file?path=${encodeURIComponent(bad)}`);
+      if (rBad.status !== 400) throw new Error(`Expected 400 for ${bad}, got ${rBad.status}`);
+    }
+
+    const logsOk = await fetch(base + "/api/logs?target=daemon&lines=20");
+    const logsBad = await fetch(base + "/api/logs?target=invalid");
+    if (logsOk.status !== 200 || logsBad.status !== 400) throw new Error("Unexpected logs status");
+
+    await fetch(base + "/api/policy", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ paused: true }),
+    });
+    const chatRes = await (await fetch(base + "/api/chat", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text: "web paused check", wait: false }),
+    })).json();
+    if (!chatRes.triggerId) throw new Error("Expected triggerId from /api/chat");
+    await fetch(base + "/api/policy", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ paused: false }),
+    });
+
+    const missingTicket = await fetch(base + "/api/tickets/tkt_missing");
+    if (missingTicket.status !== 404) throw new Error("Expected 404 for missing ticket");
+  ' "$web_port" "$out_dir"
+
+  git -C "$FAMLR_HOME/wiki" log -n 1 --oneline >"$out_dir/wiki-git-log.txt"
+  echo "SMOKE_WEB_OK evidence=$out_dir"
+}
+
 cmd_capture_evidence() {
   assert_isolated
   local snap_dir="$EVIDENCE_DIR/snapshot"
@@ -642,6 +794,7 @@ case "$subcommand" in
   smoke-l1) cmd_smoke_l1 ;;
   smoke-l3a-feishu) cmd_smoke_l3a_feishu ;;
   smoke-v05-goals) cmd_smoke_v05_goals ;;
+  smoke-web) cmd_smoke_web ;;
   smoke-docker-install) bash "$REPO_ROOT/scripts/verify-docker-install.sh" --cleanup ;;
   capture-evidence) cmd_capture_evidence ;;
   cleanup) cmd_cleanup ;;
