@@ -255,12 +255,8 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   private async handleStopTicket(payload: StopPayload): Promise<void> {
     const agentName = workerAgentName(payload.ticketId)
     await this.withAgentLock(agentName, async () => {
-      const info = await this.opts.host.getAgentInfo?.(agentName)
-      if (info?.paneId !== undefined && info.paneId !== '') {
-        await this.opts.host.closePane(info.paneId)
-      }
+      await this.panes.closeWorkerPane(payload.ticketId)
       this.delivery.clearAgent(agentName)
-      this.slots.release(payload.ticketId)
     })
   }
 

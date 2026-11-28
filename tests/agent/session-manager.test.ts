@@ -1611,4 +1611,37 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(workerPrompt!.text).toContain('secondCtx: b')
     expect(workerPrompt!.text).toContain('messageId: om_2')
   })
+
+  it('closes working worker pane and frees slot immediately when ready report ends the ticket', async () => {
+    const { engine, manager } = createHarness()
+
+    const trig1 = makeTrigger('trg_ready_stuck_1', 'Investigate issue')
+    engine.receive(trig1)
+    const dec1 = engine.decide(trig1.id, {
+      kind: 'accept',
+      title: 'Issue 1',
+      scope: 'Investigate issue',
+    })
+    const ticketId1 = dec1.ticketId!
+    const workerName1 = `worker-${ticketId1}`
+    await effects.drain()
+
+    const firstPaneId = host.panes.get(workerName1)!.paneId
+    const expectedSessionId = host.panes.get(workerName1)!.sessionId
+    expect(host.panes.get(workerName1)?.state).toBe('working')
+    expect(manager.slots.snapshot().normal).toContain(ticketId1)
+
+    // Worker reports ready while still in working state (e.g. post-report LLM turn stuck retrying)
+    engine.report(ticketId1, {
+      state: 'ready',
+      summary: 'Investigation complete',
+      at: new Date(nowMs).toISOString(),
+    })
+    await effects.drain()
+
+    expect(host.closedPanes).toContain(firstPaneId)
+    expect(host.panes.has(workerName1)).toBe(false)
+    expect(store.tickets.get(ticketId1)!.assignments[0].sessionId).toBe(expectedSessionId)
+    expect(manager.slots.snapshot().normal).not.toContain(ticketId1)
+  })
 })
