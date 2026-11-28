@@ -129,6 +129,7 @@ node dist/cli/main.js attach main
 | `famlr policy [show \| pause \| resume \| history \| rollback <rev>]`                | View, pause/resume, or roll back policy revisions             |
 | `famlr trace [<id>] [--limit <n>] [--json]`                                          | Inspect evaluation, ticket, and driver trace timeline         |
 | `famlr logs [<target>] [--lines <n>] [-f \| --follow]`                               | View daemon or source logs                                    |
+| `famlr web [--host <addr>] [--port <port>]`                                          | Start local Web Dashboard (`http://127.0.0.1:4310`)           |
 | `famlr attach [main \| <ticket-id>]`                                                 | Attach interactively to a running `Herdr` agent pane          |
 
 Environment variables:

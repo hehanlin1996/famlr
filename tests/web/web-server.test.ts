@@ -1,0 +1,154 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { initFamlrHome } from '../../src/cli/init.ts'
+import { FamlrDaemon } from '../../src/daemon/daemon.ts'
+import { startWebServer } from '../../src/web/index.ts'
+
+describe('famlr web server', () => {
+  const cleanups: Array<() => Promise<void> | void> = []
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      const function_ = cleanups.pop()
+      await function_?.()
+    }
+  })
+
+  it('serves static assets, overview, goals, policy, wiki, logs, and SSE events', async () => {
+    const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-web-test-'))
+    cleanups.push(() => fs.rmSync(temporaryDirectory, { recursive: true, force: true }))
+
+    await initFamlrHome(temporaryDirectory)
+    fs.mkdirSync(path.join(temporaryDirectory, 'logs'), { recursive: true })
+    fs.writeFileSync(path.join(temporaryDirectory, 'logs', 'daemon.log'), '[daemon] line 1\n[daemon] line 2\n', 'utf8')
+
+    const daemon = new FamlrDaemon({ famlrHome: temporaryDirectory })
+    await daemon.start()
+    cleanups.push(async () => daemon.stop())
+
+    const web = await startWebServer({ famlrHome: temporaryDirectory, host: '127.0.0.1', port: 0 })
+    cleanups.push(async () => web.close())
+
+    // 1. Static assets
+    const htmlResponse = await fetch(`${web.url}/`)
+    expect(htmlResponse.status).toBe(200)
+    expect(htmlResponse.headers.get('content-type')).toContain('text/html')
+    const htmlBody = await htmlResponse.text()
+    expect(htmlBody).toContain('famlr')
+
+    const i18nResponse = await fetch(`${web.url}/i18n.js`)
+    expect(i18nResponse.status).toBe(200)
+    expect(i18nResponse.headers.get('content-type')).toContain('application/javascript')
+    const i18nBody = await i18nResponse.text()
+    expect(i18nBody).toContain('zh-CN')
+
+    // 2. GET /api/overview
+    const overviewResponse = await fetch(`${web.url}/api/overview`)
+    expect(overviewResponse.status).toBe(200)
+    const overview = await overviewResponse.json() as {
+      daemonStatus: { status: string }
+      policy: { revision: number }
+      goals: unknown[]
+      tickets: unknown[]
+      inboxCount: number
+    }
+    expect(overview.daemonStatus.status).toBe('ok')
+    expect(overview.policy.revision).toBeGreaterThanOrEqual(1)
+    expect(Array.isArray(overview.goals)).toBe(true)
+    expect(Array.isArray(overview.tickets)).toBe(true)
+    expect(typeof overview.inboxCount).toBe('number')
+
+    // 3. POST /api/goals + POST /api/goals/:id/status
+    const goalCreateResponse = await fetch(`${web.url}/api/goals`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ title: 'Web Test Goal', slug: 'web-test-goal' }),
+    })
+    expect(goalCreateResponse.status).toBe(200)
+    const createdGoal = await goalCreateResponse.json() as { id: string, status: string }
+    expect(createdGoal.status).toBe('active')
+
+    const pauseGoalResponse = await fetch(`${web.url}/api/goals/${encodeURIComponent(createdGoal.id)}/status`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: 'paused', reason: 'test pause' }),
+    })
+    expect(pauseGoalResponse.status).toBe(200)
+    const pausedPayload = await pauseGoalResponse.json() as { goal: { status: string } }
+    expect(pausedPayload.goal.status).toBe('paused')
+
+    // 4. POST /api/policy + POST /api/policy/rollback
+    const initialRev = overview.policy.revision
+    const policyUpdateResponse = await fetch(`${web.url}/api/policy`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ maxWorkers: 5 }),
+    })
+    expect(policyUpdateResponse.status).toBe(200)
+    const updatedPolicy = await policyUpdateResponse.json() as { revision: number, value: { maxWorkers: number } }
+    expect(updatedPolicy.value.maxWorkers).toBe(5)
+    expect(updatedPolicy.revision).toBeGreaterThan(initialRev)
+
+    const rollbackResponse = await fetch(`${web.url}/api/policy/rollback`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ revision: initialRev }),
+    })
+    expect(rollbackResponse.status).toBe(200)
+    const rolledBack = await rollbackResponse.json() as { value: { maxWorkers: number } }
+    expect(rolledBack.value.maxWorkers).not.toBe(5)
+
+    // 5. GET/PUT /api/wiki/file + 400 on path traversal
+    const putWikiResponse = await fetch(`${web.url}/api/wiki/file`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ path: 'notes/web-test.md', content: '# Web Test\nHello\n' }),
+    })
+    expect(putWikiResponse.status).toBe(200)
+    const putWikiPayload = await putWikiResponse.json() as { ok: boolean, path: string }
+    expect(putWikiPayload.ok).toBe(true)
+
+    const wikiReadResponse = await fetch(`${web.url}/api/wiki/file?path=notes/web-test.md`)
+    expect(wikiReadResponse.status).toBe(200)
+    const wikiReadPayload = await wikiReadResponse.json() as { content: string }
+    expect(wikiReadPayload.content).toContain('# Web Test')
+
+    const traversalResponse = await fetch(`${web.url}/api/wiki/file?path=../state.db`)
+    expect(traversalResponse.status).toBe(400)
+
+    const gitTraversalResponse = await fetch(`${web.url}/api/wiki/file?path=.git/HEAD`)
+    expect(gitTraversalResponse.status).toBe(400)
+
+    // 6. GET /api/logs
+    const logsResponse = await fetch(`${web.url}/api/logs?target=daemon&lines=10`)
+    expect(logsResponse.status).toBe(200)
+    const logsPayload = await logsResponse.json() as { content: string }
+    expect(logsPayload.content).toContain('[daemon] line 2')
+
+    const badLogsResponse = await fetch(`${web.url}/api/logs?target=invalid`)
+    expect(badLogsResponse.status).toBe(400)
+
+    // 7. GET /api/events SSE headers & initial event
+    const controller = new AbortController()
+    const sseResponse = await fetch(`${web.url}/api/events`, { signal: controller.signal })
+    expect(sseResponse.status).toBe(200)
+    expect(sseResponse.headers.get('content-type')).toContain('text/event-stream')
+    const reader = sseResponse.body?.getReader()
+    expect(reader).toBeDefined()
+    let sseText = ''
+    if (reader) {
+      const decoder = new TextDecoder()
+      while (!sseText.includes('event: overview')) {
+        const chunk = await reader.read()
+        if (chunk.done)
+          break
+        sseText += decoder.decode(chunk.value, { stream: true })
+      }
+      controller.abort()
+    }
+    expect(sseText).toContain('event: overview')
+    expect(sseText).toContain('"daemonStatus"')
+  })
+})

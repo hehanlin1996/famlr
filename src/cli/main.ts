@@ -2,6 +2,7 @@
 import fs from 'node:fs'
 import process from 'node:process'
 import { pathToFileURL } from 'node:url'
+import { runWebCommand } from '../web/index.ts'
 import {
   attachAgent,
   daemonStartBackground,
@@ -50,6 +51,7 @@ Commands:
   policy [show | pause | resume | history | rollback <rev>]
   trace [<id>] [--limit <n>] [--json]
   logs [<target>] [--lines <n>] [-f | --follow]
+  web [--host <addr>] [--port <port>]
   attach [main | <ticket-id>]
   internal <hook-event | source-cron | source-feishu>
 `
@@ -345,6 +347,10 @@ const COMMAND_HANDLERS: Record<string, CommandHandler> = {
   policy: handlePolicyCommand,
   trace: handleTraceCommand,
   logs: handleLogsCommand,
+  web: async (famlrHome, sub, tail) => {
+    const arguments_ = [sub, ...tail].filter((x): x is string => Boolean(x))
+    return runWebCommand(famlrHome, arguments_)
+  },
   attach: async (_famlrHome, sub) => attachAgent(sub ?? 'main'),
   internal: async (famlrHome, sub, tail) => {
     if (sub === undefined || sub === '')
