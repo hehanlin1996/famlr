@@ -209,11 +209,28 @@ export interface TicketEnded {
   byOwner?: boolean
 }
 
+export type GoalStatus = 'active' | 'paused' | 'achieved' | 'cancelled'
+
+export interface Goal {
+  id: string
+  slug: string
+  title: string
+  status: GoalStatus
+  wikiPath: string
+  channel: ChannelReference
+  cooldownUntil?: string
+  consecutiveFailures: number
+  createdAt: string
+  updatedAt: string
+  closedAt?: string
+}
+
 export interface Ticket {
   id: string
   slug: string
   title: string
   scope: string
+  goalId?: string
   mandate?: Mandate
   origin: {
     triggerId: string

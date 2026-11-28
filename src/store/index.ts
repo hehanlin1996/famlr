@@ -6,7 +6,16 @@ export {
   Later,
 } from './effects.ts'
 export {
+  buildUpdatedGoalStatus,
+  cascadeDisableGoalSources,
+  type GoalCascadeResult,
+  resolveGoalOrThrow,
+  stopChildTicketsInStore,
+  updateGoalStatusOffline,
+} from './goals.ts'
+export {
   DEFAULT_MEMORY_UPKEEP_PROMPT,
+  migrateGoalsSchema,
   migrateMemoryUpkeepPrompt,
   PREVIOUS_MEMORY_UPKEEP_PROMPTS,
 } from './migrations.ts'
@@ -41,6 +50,7 @@ export {
 } from './policy.ts'
 export { initializeSchema, STORE_PRAGMAS, STORE_SCHEMA } from './schema.ts'
 export {
+  type GoalRepo,
   openSqliteStore,
   type PageResult,
   type SourceRepo,

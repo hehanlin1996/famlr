@@ -358,6 +358,7 @@ export class FamlrDaemon {
       store,
       outbox,
       engine: engineReference,
+      wikiDir: path.join(this.famlrHome, 'wiki'),
       policyView: getPolicyView,
       detectInstalledDrivers: this.opts.detectInstalledDrivers,
       unlinkStaleSocket: true,

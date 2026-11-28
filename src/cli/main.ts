@@ -8,6 +8,9 @@ import {
   daemonStartForeground,
   daemonStatus,
   daemonStop,
+  goalsList,
+  goalsShow,
+  goalsUpdateStatus,
   policyHistory,
   policyPause,
   policyResume,
@@ -40,6 +43,7 @@ Commands:
   daemon <start [--foreground] | stop | restart | status>
   send "<message>" [--thread <id>] [--wait | --no-wait] [--timeout <ms>]
   tickets [list | show <id> | stop <id> | retry <id>]
+  goals [list | show <id> | pause <id> | resume <id> | close <id>]
   sources [list | show <id> | logs <id> | enable <id> | disable <id>]
   policy [show | pause | resume | history | rollback <rev>]
   trace [<id>] [--limit <n>] [--json]
@@ -192,6 +196,44 @@ async function handleTicketsCommand(famlrHome: string, sub: string | undefined, 
   throw new Error(`Unknown tickets action: ${action}`)
 }
 
+const VALID_GOAL_STATUSES = new Set(['active', 'paused', 'achieved', 'cancelled'])
+
+function parseGoalStatusFlag(rawStatus: string | undefined): 'active' | 'paused' | 'achieved' | 'cancelled' | undefined {
+  if (rawStatus !== undefined && VALID_GOAL_STATUSES.has(rawStatus)) {
+    return rawStatus as 'active' | 'paused' | 'achieved' | 'cancelled'
+  }
+  return undefined
+}
+
+async function handleGoalsCommand(famlrHome: string, sub: string | undefined, tail: string[]): Promise<number> {
+  const action = sub ?? 'list'
+  if (action === 'list') {
+    const status = parseGoalStatusFlag(getFlagValue(tail, '--status'))
+    process.stdout.write(`${JSON.stringify(await goalsList(famlrHome, status), null, 2)}\n`)
+    return 0
+  }
+  const id = tail[0]
+  if (!id) {
+    throw new Error(`Usage: famlr goals ${action} <id>`)
+  }
+  if (action === 'show') {
+    process.stdout.write(`${JSON.stringify(await goalsShow(famlrHome, id), null, 2)}\n`)
+    return 0
+  }
+  const reason = getFlagValue(tail.slice(1), '--reason')
+  const statusMap: Record<string, 'paused' | 'active' | 'achieved' | 'cancelled'> = {
+    pause: 'paused',
+    resume: 'active',
+    close: tail.includes('--cancel') ? 'cancelled' : 'achieved',
+  }
+  const nextStatus = Object.hasOwn(statusMap, action) ? statusMap[action] : undefined
+  if (!nextStatus) {
+    throw new Error(`Unknown goals action: ${action}`)
+  }
+  process.stdout.write(`${JSON.stringify(await goalsUpdateStatus(famlrHome, id, nextStatus, reason), null, 2)}\n`)
+  return 0
+}
+
 async function handleSourcesCommand(famlrHome: string, sub: string | undefined, tail: string[]): Promise<number> {
   const action = sub ?? 'list'
   if (action === 'list') {
@@ -292,6 +334,7 @@ const COMMAND_HANDLERS: Record<string, CommandHandler> = {
   daemon: handleDaemonCommand,
   send: handleSendCommand,
   tickets: handleTicketsCommand,
+  goals: handleGoalsCommand,
   sources: handleSourcesCommand,
   policy: handlePolicyCommand,
   trace: handleTraceCommand,
