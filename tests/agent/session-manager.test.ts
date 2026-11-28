@@ -1402,4 +1402,74 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     const userMd = fs.readFileSync(path.join(initHome, 'wiki', 'USER.md'), 'utf8')
     expect(userMd).toContain('## Repositories')
   })
+
+  it('formatCandidateEnvelope and formatWorkerEnvelope render localPath and pendingDownload attachments', () => {
+    const attachments = [
+      {
+        messageId: 'om_att_1',
+        fileKey: 'img_1',
+        resourceType: 'image' as const,
+        fileName: 'shot.png',
+        sizeBytes: 1024,
+        localPath: '/var/lib/famlr/attachments/2026-11-28/om_att_1/shot.png',
+      },
+      {
+        messageId: 'om_att_1',
+        fileKey: 'file_big',
+        resourceType: 'file' as const,
+        fileName: 'dump.zip',
+        sizeBytes: 25 * 1024 * 1024,
+        pendingDownload: true,
+      },
+    ]
+
+    const candidateText = formatCandidateEnvelope(
+      {
+        evalId: 'eval_att_1',
+        threadKey: 'feishu:oc_1',
+        triggerIds: ['trg_att_1'],
+        mode: 'auto',
+        deadlineAt: '2026-11-28T10:01:00.000Z',
+      },
+      [
+        {
+          id: 'trg_att_1',
+          source: 'feishu',
+          threads: [{ source: 'feishu', id: 'oc_1:om_att_1' }],
+          actor: { source: 'feishu', id: 'ou_owner' },
+          isOwner: true,
+          strength: 'explicit',
+          addressed: 'direct',
+          at: '2026-11-28T10:00:00.000Z',
+          text: '[image]',
+          meta: { attachments },
+        },
+      ],
+    )
+    expect(candidateText).toContain('localPath=/var/lib/famlr/attachments/2026-11-28/om_att_1/shot.png')
+    expect(candidateText).toContain('use read_file')
+    expect(candidateText).toContain('pendingDownload=true')
+    expect(candidateText).toContain('lark-cli im +messages-resources-download --as bot --message-id om_att_1 --file-key file_big --type file --output dump.zip')
+
+    const ticket = {
+      id: 'tk_att_1',
+      slug: 'inspect-media',
+      title: 'Inspect media',
+      scope: 'Inspect attached screenshot and archive',
+      origin: { triggerId: 'trg_att_1', triggerIds: ['trg_att_1'] },
+      channels: [],
+      inputs: [{ id: 'in_1', kind: 'trigger' as const, text: '[image]', at: '2026-11-28T10:00:00.000Z', isOwner: true }],
+      undelivered: ['in_1'],
+      assignments: [{ id: 'asg_1', state: 'queued' as const, createdAt: '2026-11-28T10:00:00.000Z' }],
+      createdAt: '2026-11-28T10:00:00.000Z',
+      updatedAt: '2026-11-28T10:00:00.000Z',
+    }
+    const workerText = formatWorkerEnvelope(ticket, ticket.assignments[0], ticket.inputs, undefined, {
+      messageId: 'om_att_1',
+      attachments,
+    })
+    expect(workerText).toContain('attachments:')
+    expect(workerText).toContain('localPath=/var/lib/famlr/attachments/2026-11-28/om_att_1/shot.png')
+    expect(workerText).toContain('pendingDownload=true')
+  })
 })

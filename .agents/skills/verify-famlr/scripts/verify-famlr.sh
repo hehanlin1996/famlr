@@ -258,11 +258,31 @@ if [[ "$cmd" == "event" && "$sub" == "consume" ]]; then
     sleep 0.5
     now_ms="$(( $(date +%s) * 1000 ))"
     printf '%s\n' "{\"schema\":\"2.0\",\"header\":{\"event_id\":\"evt_l3a_owner_1\",\"event_type\":\"im.message.receive_v1\",\"create_time\":\"${now_ms}\"},\"event\":{\"sender\":{\"sender_id\":{\"open_id\":\"ou_verify_owner\"},\"sender_type\":\"user\"},\"message\":{\"message_id\":\"om_l3a_owner_1\",\"chat_id\":\"oc_l3a_1\",\"chat_type\":\"p2p\",\"message_type\":\"text\",\"content\":\"{\\\"text\\\":\\\"l3a feishu smoke\\\"}\"}}}"
+    printf '%s\n' "{\"schema\":\"2.0\",\"header\":{\"event_id\":\"evt_l3a_img_1\",\"event_type\":\"im.message.receive_v1\",\"create_time\":\"${now_ms}\"},\"event\":{\"sender\":{\"sender_id\":{\"open_id\":\"ou_verify_owner\"},\"sender_type\":\"user\"},\"message\":{\"message_id\":\"om_l3a_img_1\",\"chat_id\":\"oc_l3a_1\",\"chat_type\":\"p2p\",\"message_type\":\"image\",\"content\":\"{\\\"image_key\\\":\\\"img_l3a_1\\\"}\"}}}"
+    printf '%s\n' "{\"schema\":\"2.0\",\"header\":{\"event_id\":\"evt_l3a_bigfile_1\",\"event_type\":\"im.message.receive_v1\",\"create_time\":\"${now_ms}\"},\"event\":{\"sender\":{\"sender_id\":{\"open_id\":\"ou_verify_owner\"},\"sender_type\":\"user\"},\"message\":{\"message_id\":\"om_l3a_bigfile_1\",\"chat_id\":\"oc_l3a_1\",\"chat_type\":\"p2p\",\"message_type\":\"file\",\"content\":\"{\\\"file_key\\\":\\\"file_l3a_big_1\\\",\\\"file_name\\\":\\\"archive.zip\\\",\\\"file_size\\\":26214400}\"}}}"
     printf '%s\n' "{\"schema\":\"2.0\",\"header\":{\"event_id\":\"evt_l3a_echo_1\",\"event_type\":\"im.message.receive_v1\",\"create_time\":\"${now_ms}\"},\"event\":{\"sender\":{\"sender_id\":{\"open_id\":\"ou_verify_bot\"},\"sender_type\":\"app\"},\"message\":{\"message_id\":\"om_l3a_echo_1\",\"chat_id\":\"oc_l3a_1\",\"chat_type\":\"p2p\",\"message_type\":\"text\",\"content\":\"{\\\"text\\\":\\\"bot self echo\\\"}\"}}}"
   fi
   while IFS= read -r _line; do
     :
   done
+  exit 0
+fi
+if [[ "$cmd" == "im" && "$sub" == "+messages-resources-download" ]]; then
+  out_file=""
+  while [[ $# -gt 0 ]]; do
+    if [[ "$1" == "--output" ]]; then
+      out_file="${2:-}"
+      shift 2
+      continue
+    fi
+    shift
+  done
+  if [[ -z "$out_file" ]]; then
+    echo "missing --output" >&2
+    exit 1
+  fi
+  printf 'mock-feishu-media' >"./$out_file"
+  printf '{"code":0,"data":{}}\n'
   exit 0
 fi
 if [[ "$cmd" == "im" && "$sub" == "+messages-search" ]]; then
@@ -293,17 +313,24 @@ EOF
   local ok=0
   for _ in $(seq 1 40); do
     if node --input-type=module -e '
+      import fs from "node:fs";
       import { DatabaseSync } from "node:sqlite";
       const db = new DatabaseSync(process.argv[1], { readOnly: true });
       const rows = db.prepare("SELECT id, source, payload FROM triggers WHERE source = ?").all("feishu");
       db.close();
-      const texts = rows.map(r => {
-        try { return String(JSON.parse(String(r.payload)).text ?? ""); } catch { return String(r.payload ?? ""); }
+      const parsed = rows.map(r => {
+        try { return JSON.parse(String(r.payload)); } catch { return {}; }
       });
+      const texts = parsed.map(p => String(p.text ?? ""));
+      const attachments = parsed.flatMap(p => Array.isArray(p.meta?.attachments) ? p.meta.attachments : []);
       const hasOwner = texts.some(t => t.includes("l3a feishu smoke"));
       const hasEcho = texts.some(t => t.includes("bot self echo"));
+      const imgAtt = attachments.find(a => a.fileKey === "img_l3a_1");
+      const bigAtt = attachments.find(a => a.fileKey === "file_l3a_big_1");
+      const hasImageLocal = Boolean(imgAtt?.localPath && fs.existsSync(imgAtt.localPath));
+      const hasBigPending = Boolean(bigAtt?.pendingDownload === true && !bigAtt?.localPath);
       if (hasEcho) process.exit(2);
-      if (hasOwner) process.exit(0);
+      if (hasOwner && hasImageLocal && hasBigPending) process.exit(0);
       process.exit(1);
     ' "$FAMLR_HOME/state.db"; then
       ok=1

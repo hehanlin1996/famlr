@@ -46,6 +46,17 @@ export interface Mandate {
   at: string
 }
 
+export interface TriggerAttachment {
+  messageId: string
+  fileKey: string
+  resourceType: 'image' | 'file'
+  fileName?: string
+  sizeBytes?: number
+  localPath?: string
+  pendingDownload?: boolean
+  downloadError?: string
+}
+
 export interface Trigger {
   id: string
   source: string
