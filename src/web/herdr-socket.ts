@@ -24,6 +24,10 @@ function parseJsonObject(raw: string): Record<string, unknown> | undefined {
   }
 }
 
+function resolvePaneTitle(record: Record<string, unknown>): string | undefined {
+  return asString(record.title ?? record.label) ?? asString(record.terminal_title_stripped ?? record.terminal_title)
+}
+
 function toPaneSummary(item: unknown): HerdrPaneSummaryDto | undefined {
   if (item === null || typeof item !== 'object') {
     return undefined
@@ -35,7 +39,7 @@ function toPaneSummary(item: unknown): HerdrPaneSummaryDto | undefined {
   }
   return {
     paneId,
-    title: asString(record.title ?? record.label),
+    title: resolvePaneTitle(record),
     agentName: asString(record.agent_name ?? record.name),
     state: asString(record.agent_status ?? record.state ?? record.status),
     cwd: asString(record.cwd),
@@ -64,7 +68,7 @@ const SESSION_FLAG = '--session'
 export const defaultHerdrBridge: HerdrBridge = {
   async listPanes(herdrSession?: string): Promise<{ available: boolean, panes: HerdrPaneSummaryDto[] }> {
     const session = resolveHerdrSessionName(herdrSession)
-    const result = await execCommand('herdr', [SESSION_FLAG, session, 'pane', 'list', '--json'])
+    const result = await execCommand('herdr', [SESSION_FLAG, session, 'pane', 'list'])
     if (result.exitCode !== 0) {
       return { available: false, panes: [] }
     }
@@ -88,7 +92,6 @@ export const defaultHerdrBridge: HerdrBridge = {
       String(lines),
       '--format',
       'ansi',
-      '--json',
     ])
     if (result.exitCode !== 0) {
       return null

@@ -103,21 +103,23 @@ export class HerdrHost implements TerminalHost {
     this.defaultCwd = options.defaultCwd ?? process.cwd()
     this.herdrBin = options.herdrBin ?? 'herdr'
     this.exec = options.exec ?? defaultExecCommand
-    this.spawnServer = options.spawnServer ?? (() => {
-      const child = spawn(this.herdrBin, ['--session', this.sessionName], {
-        cwd: this.defaultCwd,
-        detached: true,
-        stdio: 'ignore',
-      })
-      child.unref()
-    })
+    this.spawnServer = options.spawnServer ?? (options.exec
+      ? undefined
+      : () => {
+          const child = spawn(this.herdrBin, ['--session', this.sessionName, 'server'], {
+            cwd: this.defaultCwd,
+            detached: true,
+            stdio: 'ignore',
+          })
+          child.unref()
+        })
   }
 
   private async runHerdr(
     arguments_: string[],
     shouldAllowFailure = false,
   ): Promise<{ stdout: string, stderr: string, exitCode: number }> {
-    const fullArguments = ['--session', this.sessionName, ...arguments_, '--json']
+    const fullArguments = ['--session', this.sessionName, ...arguments_]
     const result = await this.exec(this.herdrBin, fullArguments, { cwd: this.defaultCwd })
     if (!shouldAllowFailure && result.exitCode !== 0) {
       const detail = result.stderr.trim() || result.stdout.trim() || `exit code ${result.exitCode}`
