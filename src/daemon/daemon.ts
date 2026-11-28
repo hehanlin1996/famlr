@@ -30,6 +30,7 @@ export interface FamlrDaemonOptions {
   dbPath?: string
   wikiDir?: string
   defaultCwd?: string
+  herdrSession?: string
   host?: TerminalHost
   evalWindowMs?: number
   passIntervalMs?: number
@@ -269,7 +270,10 @@ export class FamlrDaemon {
     outbox: DurableOutbox
     getPolicy: () => PolicyConfig
   }): SessionManager {
-    const host = this.opts.host ?? new HerdrHost({ defaultCwd: this.opts.defaultCwd ?? this.famlrHome })
+    const host = this.opts.host ?? new HerdrHost({
+      sessionName: this.opts.herdrSession,
+      defaultCwd: this.opts.defaultCwd ?? this.famlrHome,
+    })
     const defaults = resolveDefaultBinaries()
     return new SessionManager({
       engine: arguments_.engineProxy,

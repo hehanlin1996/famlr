@@ -30,7 +30,7 @@ import {
   renderWikiIndex,
 } from '../../src/agent/prompt-composer.ts'
 import { SessionManager } from '../../src/agent/session-manager.ts'
-import { HerdrHost } from '../../src/agent/terminal-host.ts'
+import { HerdrHost, resolveHerdrSessionName } from '../../src/agent/terminal-host.ts'
 import { Engine } from '../../src/core/index.ts'
 import {
   buildPolicyView,
@@ -1221,5 +1221,32 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
 
     const mainSubmitted = host.submittedPrompts.find(p => p.agentName === 'famlr-main')
     expect(mainSubmitted?.text).toContain('availableDrivers: claude')
+  })
+
+  it('resolveHerdrSessionName and HerdrHost respect FAMLR_HERDR_SESSION and explicit override', () => {
+    const previous = process.env.FAMLR_HERDR_SESSION
+    try {
+      delete process.env.FAMLR_HERDR_SESSION
+      expect(resolveHerdrSessionName()).toBe('famlr')
+      expect(new HerdrHost({ exec: async () => ({ stdout: '', stderr: '', exitCode: 0 }) }).sessionName).toBe('famlr')
+
+      process.env.FAMLR_HERDR_SESSION = '  famlr-verify-123  '
+      expect(resolveHerdrSessionName()).toBe('famlr-verify-123')
+      expect(new HerdrHost({ exec: async () => ({ stdout: '', stderr: '', exitCode: 0 }) }).sessionName).toBe('famlr-verify-123')
+
+      expect(resolveHerdrSessionName('explicit-sess')).toBe('explicit-sess')
+      expect(new HerdrHost({
+        sessionName: 'explicit-sess',
+        exec: async () => ({ stdout: '', stderr: '', exitCode: 0 }),
+      }).sessionName).toBe('explicit-sess')
+    }
+    finally {
+      if (previous === undefined) {
+        delete process.env.FAMLR_HERDR_SESSION
+      }
+      else {
+        process.env.FAMLR_HERDR_SESSION = previous
+      }
+    }
   })
 })

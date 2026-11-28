@@ -6,6 +6,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
+import { resolveHerdrSessionName } from '../agent/terminal-host.ts'
 import { BusClient } from '../bus/client.ts'
 import { FamlrDaemon } from '../daemon/daemon.ts'
 import { runCronSourceCli } from '../sources/cron.ts'
@@ -477,7 +478,7 @@ export async function daemonStop(famlrHome: string): Promise<{ stopped: boolean,
     return { stopped: false }
   }
   process.kill(pid, 'SIGTERM')
-  const deadline = Date.now() + 10_000
+  const deadline = Date.now() + 20_000
   while (Date.now() < deadline) {
     if (!isProcessAlive(pid)) {
       return { stopped: true, pid }
@@ -487,7 +488,8 @@ export async function daemonStop(famlrHome: string): Promise<{ stopped: boolean,
   throw new Error(`Timed out waiting for daemon pid ${pid} to exit`)
 }
 
-export async function attachAgent(target = 'main', sessionName = 'famlr'): Promise<number> {
+export async function attachAgent(target = 'main', sessionName?: string): Promise<number> {
+  const resolvedSession = resolveHerdrSessionName(sessionName)
   let agentName = `worker-${target}`
   if (target === 'main') {
     agentName = 'famlr-main'
@@ -500,7 +502,7 @@ export async function attachAgent(target = 'main', sessionName = 'famlr'): Promi
     throw new Error('herdr executable not found in PATH')
   }
   return new Promise<number>((resolve, reject) => {
-    const child = spawn(herdrBin, ['--session', sessionName, 'agent', 'attach', agentName], {
+    const child = spawn(herdrBin, ['--session', resolvedSession, 'agent', 'attach', agentName], {
       stdio: 'inherit',
     })
     child.once('error', reject)
