@@ -9,6 +9,17 @@ function shouldQueueForState(state: AgentPaneState, activeTurnCount: number): bo
   return state === 'working' || state === 'blocked' || (state === 'unknown' && activeTurnCount > 0)
 }
 
+async function readPolledAgentInfo(
+  host: SessionManagerOptions['host'],
+  agentName: string,
+): Promise<{ state: AgentPaneState, sessionId?: string }> {
+  const info = await host.getAgentInfo?.(agentName)
+  if (info) {
+    return { state: info.state, sessionId: info.sessionId }
+  }
+  return { state: await host.getAgentState(agentName) }
+}
+
 export class DeliveryQueue {
   private readonly opts: SessionManagerOptions
   private readonly now: () => string
@@ -222,7 +233,7 @@ export class DeliveryQueue {
 
   async pollSingleAgent(agentName: string): Promise<void> {
     const previous = this.lastObservedState.get(agentName)
-    const next = await this.opts.host.getAgentState(agentName)
+    const { state: next, sessionId } = await readPolledAgentInfo(this.opts.host, agentName)
     this.lastObservedState.set(agentName, next)
 
     if (next === 'missing') {
@@ -230,8 +241,13 @@ export class DeliveryQueue {
       return
     }
 
+    const ticketId = ticketIdFromAgentName(agentName)
+    if (ticketId !== undefined && ticketId !== '') {
+      this.panes.syncObservedSessionId(ticketId, sessionId)
+    }
+
     if (next === 'blocked') {
-      this.emitBlockedAlert(agentName, ticketIdFromAgentName(agentName))
+      this.emitBlockedAlert(agentName, ticketId)
       return
     }
     if (previous === 'working' && (next === 'idle' || next === 'done')) {
