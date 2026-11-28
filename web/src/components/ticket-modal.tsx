@@ -1,0 +1,225 @@
+import type { ReactElement, SyntheticEvent } from 'react'
+import type { TranslateFunction } from '../i18n.ts'
+import type { OverviewData, Ticket, TicketDetail, TraceEntry } from '../types.ts'
+import { useCallback, useEffect, useState } from 'react'
+import { apiFetch } from '../api.ts'
+import { ticketDriver, ticketOrigin, ticketSummary } from '../types.ts'
+
+interface TicketModalProperties {
+  ticketId: string | null
+  overview: OverviewData
+  t: TranslateFunction
+  onClose: () => void
+  onRefresh: () => Promise<void>
+  onToast: (message: string) => void
+}
+
+function formatTraceRows(traces: TraceEntry[] | undefined): string[] {
+  return (traces ?? []).flatMap((entry) => {
+    const items = [`• [${entry.at}] trigger ${entry.source}: ${entry.textPreview}`]
+    if (entry.decision) {
+      items.push(`• [${entry.decision.at}] decision: ${entry.decision.kind}`)
+    }
+    return items
+  })
+}
+
+function toErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function ModalBody(properties: Readonly<{
+  ticket: Ticket
+  detail: TicketDetail
+  followupText: string
+  t: TranslateFunction
+  onChangeFollowup: (value: string) => void
+  onSubmitFollowup: (event: SyntheticEvent<HTMLFormElement>) => void
+}>): ReactElement {
+  const { ticket, detail, followupText, t, onChangeFollowup, onSubmitFollowup } = properties
+  const traceRows = formatTraceRows(detail.traces)
+
+  return (
+    <div className="sheet-body" id="modal-body">
+      <div className="layer">
+        <div className="layer-title">{t('modal.progress')}</div>
+        <div style={{ marginBottom: 10 }}>{ticketSummary(ticket)}</div>
+        <form style={{ display: 'flex', gap: 8 }} onSubmit={onSubmitFollowup}>
+          <input
+            className="input"
+            name="text"
+            placeholder={t('modal.followupPlaceholder')}
+            value={followupText}
+            onChange={event => onChangeFollowup(event.target.value)}
+          />
+          <button className="btn btn-terra btn-sm" type="submit">{t('modal.send')}</button>
+        </form>
+      </div>
+      <div className="layer">
+        <div className="layer-title">{t('modal.trace')}</div>
+        {traceRows.length > 0
+          ? traceRows.map((row, index) => <div key={`${index}-${row.slice(0, 20)}`} style={{ padding: '3px 0' }}>{row}</div>)
+          : <div className="empty-note" style={{ padding: 0 }}>{t('modal.noTrace')}</div>}
+      </div>
+      <details className="layer">
+        <summary>{t('modal.tech')}</summary>
+        <pre>{detail.terminal ?? t('modal.noTerm')}</pre>
+        <pre>{detail.diff ?? t('modal.noDiff')}</pre>
+      </details>
+    </div>
+  )
+}
+
+function buildSubtitle(ticket: Ticket | undefined, overview: OverviewData): string {
+  if (!ticket) {
+    return ''
+  }
+  const goal = overview.goals.find(g => g.id === ticket.goalId)
+  const goalSuffix = goal ? ` · Goal: ${goal.slug}` : ''
+  return `${ticket.id} · ${ticketOrigin(ticket)} · ${ticketDriver(ticket, overview)}${goalSuffix}`
+}
+
+function useTicketDetail(ticketId: string | null, onToast: (message: string) => void): {
+  detail: TicketDetail | null
+  loadDetail: (id: string) => Promise<void>
+} {
+  const [detail, setDetail] = useState<TicketDetail | null>(null)
+
+  const loadDetail = useCallback(async (id: string): Promise<void> => {
+    setDetail(await apiFetch<TicketDetail>(`/api/tickets/${encodeURIComponent(id)}`))
+  }, [])
+
+  useEffect(() => {
+    if (ticketId === null || ticketId === '') {
+      setDetail(null)
+      return
+    }
+    void loadDetail(ticketId).catch((error: unknown) => onToast(toErrorMessage(error)))
+  }, [ticketId, loadDetail, onToast])
+
+  return { detail, loadDetail }
+}
+
+function ModalHeader(properties: Readonly<{
+  subtitle: string
+  title: string
+  t: TranslateFunction
+  onRetry: () => void
+  onStop: () => void
+  onClose: () => void
+}>): ReactElement {
+  const { subtitle, title, t, onRetry, onStop, onClose } = properties
+  return (
+    <div className="sheet-hdr">
+      <div>
+        <div className="modal-sub" id="modal-sub">{subtitle}</div>
+        <h2 className="modal-title" id="modal-title">{title}</h2>
+      </div>
+      <div className="modal-actions">
+        <button className="btn btn-sm" id="modal-retry-btn" type="button" onClick={onRetry}>{t('modal.retry')}</button>
+        <button className="btn btn-sm" id="modal-stop-btn" type="button" onClick={onStop}>{t('modal.stop')}</button>
+        <button className="btn btn-sm" id="modal-close-btn" type="button" onClick={onClose}>{t('modal.close')}</button>
+      </div>
+    </div>
+  )
+}
+
+function useTicketActions(options: Readonly<{
+  ticketId: string | null
+  t: TranslateFunction
+  loadDetail: (id: string) => Promise<void>
+  onClose: () => void
+  onRefresh: () => Promise<void>
+  onToast: (message: string) => void
+}>): {
+  followupText: string
+  setFollowupText: (value: string) => void
+  runAction: (action: 'stop' | 'retry') => void
+  handleFollowup: (event: SyntheticEvent<HTMLFormElement>) => void
+} {
+  const { ticketId, t, loadDetail, onClose, onRefresh, onToast } = options
+  const [followupText, setFollowupText] = useState('')
+
+  const runAction = (action: 'stop' | 'retry'): void => {
+    if (ticketId === null || ticketId === '') {
+      return
+    }
+    void apiFetch(`/api/tickets/${encodeURIComponent(ticketId)}/${action}`, { method: 'POST', body: '{}' })
+      .then(async () => {
+        onToast(t(action === 'stop' ? 'toast.stopped' : 'toast.retried'))
+        await (action === 'stop' ? Promise.resolve(onClose()) : loadDetail(ticketId))
+        await onRefresh()
+      })
+      .catch((error: unknown) => onToast(toErrorMessage(error)))
+  }
+
+  const handleFollowup = (event: SyntheticEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    const trimmed = followupText.trim()
+    if (ticketId === null || ticketId === '' || trimmed === '') {
+      return
+    }
+    void apiFetch(`/api/tickets/${encodeURIComponent(ticketId)}/followup`, {
+      method: 'POST',
+      body: JSON.stringify({ text: trimmed }),
+    })
+      .then(async () => {
+        setFollowupText('')
+        onToast(t('toast.replied'))
+        await onRefresh()
+        await loadDetail(ticketId)
+      })
+      .catch((error: unknown) => onToast(toErrorMessage(error)))
+  }
+
+  return { followupText, setFollowupText, runAction, handleFollowup }
+}
+
+export function TicketModal(properties: Readonly<TicketModalProperties>): ReactElement {
+  const { ticketId, overview, t, onClose, onRefresh, onToast } = properties
+  const { detail, loadDetail } = useTicketDetail(ticketId, onToast)
+  const { followupText, setFollowupText, runAction, handleFollowup } = useTicketActions({
+    ticketId,
+    t,
+    loadDetail,
+    onClose,
+    onRefresh,
+    onToast,
+  })
+
+  const ticket = detail?.ticket
+  const isOpen = ticketId !== null && ticketId !== ''
+
+  return (
+    <div
+      className={isOpen ? 'modal-bg open' : 'modal-bg'}
+      id="ticket-modal"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) {
+          onClose()
+        }
+      }}
+    >
+      <div className="sheet">
+        <ModalHeader
+          subtitle={buildSubtitle(ticket, overview)}
+          title={ticket?.title ?? ''}
+          t={t}
+          onRetry={() => runAction('retry')}
+          onStop={() => runAction('stop')}
+          onClose={onClose}
+        />
+        {ticket !== undefined && detail !== null && (
+          <ModalBody
+            ticket={ticket}
+            detail={detail}
+            followupText={followupText}
+            t={t}
+            onChangeFollowup={setFollowupText}
+            onSubmitFollowup={handleFollowup}
+          />
+        )}
+      </div>
+    </div>
+  )
+}

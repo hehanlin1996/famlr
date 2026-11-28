@@ -614,9 +614,14 @@ cmd_smoke_web() {
     const base = `http://127.0.0.1:${process.argv[1]}`;
     const outDir = process.argv[2];
 
-    for (const path of ["/", "/styles.css", "/i18n.js", "/app.js"]) {
-      const r = await fetch(base + path);
-      if (r.status !== 200) throw new Error(`Expected 200 for ${path}, got ${r.status}`);
+    const htmlRes = await fetch(base + "/");
+    if (htmlRes.status !== 200) throw new Error(`Expected 200 for /, got ${htmlRes.status}`);
+    const html = await htmlRes.text();
+    const assetPaths = [...html.matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)].map(m => m[1]);
+    if (assetPaths.length === 0) throw new Error("Expected /assets/ script or stylesheet in HTML");
+    for (const assetPath of assetPaths) {
+      const r = await fetch(base + assetPath);
+      if (r.status !== 200) throw new Error(`Expected 200 for ${assetPath}, got ${r.status}`);
     }
     const r404 = await fetch(base + "/nope-missing");
     if (r404.status !== 404) throw new Error(`Expected 404 for unknown asset, got ${r404.status}`);
