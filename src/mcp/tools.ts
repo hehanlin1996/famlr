@@ -124,7 +124,16 @@ function defineTool<TArguments>(definition: {
   }
 }
 
-function requireTicketId(explicit: string | undefined, defaultTicketId: string | undefined, toolName: string): string {
+function resolveTicketId(options: {
+  explicit: string | undefined
+  defaultTicketId: string | undefined
+  toolName: string
+  isPinned: boolean
+}): string {
+  const { explicit, defaultTicketId, toolName, isPinned } = options
+  if (isPinned && defaultTicketId !== undefined && explicit !== undefined && explicit !== defaultTicketId) {
+    throw new Error(`${toolName} ticketId "${explicit}" does not match pinned ticket "${defaultTicketId}"`)
+  }
   const resolved = explicit ?? defaultTicketId
   if (resolved === undefined || resolved === '') {
     throw new Error(`${toolName} requires ticketId (pass explicitly or set FAMLR_TICKET_ID)`)
@@ -168,7 +177,11 @@ function createReplyTool(client: BusClient, defaultTicketId: string | undefined)
   }) as McpToolDefinition
 }
 
-function createTicketActionTools(client: BusClient, defaultTicketId: string | undefined): McpToolDefinition[] {
+function createTicketActionTools(
+  client: BusClient,
+  defaultTicketId: string | undefined,
+  isExecutor: boolean,
+): McpToolDefinition[] {
   return [
     defineTool({
       name: 'famlr_route',
@@ -191,7 +204,7 @@ function createTicketActionTools(client: BusClient, defaultTicketId: string | un
       handler: async arguments_ =>
         client.rpc({
           method: 'ack',
-          ticketId: requireTicketId(arguments_.ticketId, defaultTicketId, 'famlr_ack'),
+          ticketId: resolveTicketId({ explicit: arguments_.ticketId, defaultTicketId, toolName: 'famlr_ack', isPinned: isExecutor }),
           triggerId: arguments_.triggerId,
           text: arguments_.text,
         }),
@@ -203,7 +216,7 @@ function createTicketActionTools(client: BusClient, defaultTicketId: string | un
       handler: async arguments_ =>
         client.rpc({
           method: 'report',
-          ticketId: requireTicketId(arguments_.ticketId, defaultTicketId, 'famlr_report'),
+          ticketId: resolveTicketId({ explicit: arguments_.ticketId, defaultTicketId, toolName: 'famlr_report', isPinned: isExecutor }),
           report: {
             state: arguments_.state,
             summary: arguments_.summary,
@@ -216,27 +229,50 @@ function createTicketActionTools(client: BusClient, defaultTicketId: string | un
   ] as McpToolDefinition[]
 }
 
-function createManagementTools(
-  client: BusClient,
-  defaultTicketId: string | undefined,
-  defaultActor: string,
-): McpToolDefinition[] {
+function createSubscriptionTool(options: {
+  client: BusClient
+  defaultTicketId: string | undefined
+  isExecutor: boolean
+}): McpToolDefinition {
+  const { client, defaultTicketId, isExecutor } = options
+  return defineTool({
+    name: 'famlr_subscription',
+    description: 'Manage thread/ticket subscriptions (unsubscribe, followForContext, markUnrelated, handback).',
+    schema: SubscriptionArgumentsSchema,
+    handler: async (arguments_) => {
+      if (isExecutor && arguments_.action === 'unsubscribe') {
+        throw new Error('Executor role is not allowed to call famlr_subscription with action "unsubscribe"')
+      }
+      if (
+        isExecutor
+        && defaultTicketId !== undefined
+        && arguments_.ticketId !== undefined
+        && arguments_.ticketId !== defaultTicketId
+      ) {
+        throw new Error(`famlr_subscription ticketId "${arguments_.ticketId}" does not match pinned ticket "${defaultTicketId}"`)
+      }
+      return client.rpc({
+        method: 'subscription',
+        action: arguments_.action,
+        ticketId: arguments_.ticketId ?? defaultTicketId,
+        threadKey: arguments_.threadKey,
+        thread: arguments_.thread,
+        triggerId: arguments_.triggerId,
+        reason: arguments_.reason,
+      })
+    },
+  }) as McpToolDefinition
+}
+
+function createManagementTools(options: {
+  client: BusClient
+  defaultTicketId: string | undefined
+  defaultActor: string
+  isExecutor: boolean
+}): McpToolDefinition[] {
+  const { client, defaultTicketId, defaultActor, isExecutor } = options
   return [
-    defineTool({
-      name: 'famlr_subscription',
-      description: 'Manage thread/ticket subscriptions (unsubscribe, followForContext, markUnrelated, handback).',
-      schema: SubscriptionArgumentsSchema,
-      handler: async arguments_ =>
-        client.rpc({
-          method: 'subscription',
-          action: arguments_.action,
-          ticketId: arguments_.ticketId ?? defaultTicketId,
-          threadKey: arguments_.threadKey,
-          thread: arguments_.thread,
-          triggerId: arguments_.triggerId,
-          reason: arguments_.reason,
-        }),
-    }),
+    createSubscriptionTool({ client, defaultTicketId, isExecutor }),
     defineTool({
       name: 'famlr_query',
       description: 'Query tickets, triggers, decisions, threads, sources, or policy from the daemon store.',
@@ -303,17 +339,29 @@ function createGoalTool(client: BusClient): McpToolDefinition {
   }) as McpToolDefinition
 }
 
+const EXECUTOR_ALLOWED_TOOLS = new Set([
+  'famlr_report',
+  'famlr_ack',
+  'famlr_subscription',
+])
+
 /**
- * Builds the 8 famlr_* MCP tools forwarding RPCs over BusClient.
+ * Builds the famlr_* MCP tools forwarding RPCs over BusClient, enforcing role-based
+ * least privilege when `role === 'executor'`.
  */
 export function createMcpTools(options: CreateMcpToolsOptions): McpToolDefinition[] {
   const { client } = options
+  const isExecutor = options.role === 'executor'
   const defaultTicketId = options.ticketId !== undefined && options.ticketId !== '' ? options.ticketId : undefined
   const defaultActor = options.role !== undefined && options.role !== '' ? `mcp:${options.role}` : 'mcp'
 
-  return [
-    ...createTicketActionTools(client, defaultTicketId),
-    ...createManagementTools(client, defaultTicketId, defaultActor),
+  const allTools = [
+    ...createTicketActionTools(client, defaultTicketId, isExecutor),
+    ...createManagementTools({ client, defaultTicketId, defaultActor, isExecutor }),
     createGoalTool(client),
   ]
+
+  return isExecutor
+    ? allTools.filter(tool => EXECUTOR_ALLOWED_TOOLS.has(tool.name))
+    : allTools
 }

@@ -6,7 +6,10 @@ import type {
   TriggerInput,
 } from './protocol.ts'
 import { Buffer } from 'node:buffer'
+import fs from 'node:fs'
 import http from 'node:http'
+import path from 'node:path'
+import process from 'node:process'
 
 export interface BusErrorDetails {
   code: string
@@ -49,31 +52,64 @@ function parseResponsePayload<T>(statusCode: number, raw: string): T {
   return parsed as T
 }
 
+export interface BusClientOptions {
+  token?: string
+}
+
+function readBusTokenFile(socketPath: string): string | undefined {
+  const tokenPath = path.join(path.dirname(socketPath), 'runtime', 'bus.token')
+  try {
+    const raw = fs.readFileSync(tokenPath, 'utf8').trim()
+    return raw === '' ? undefined : raw
+  }
+  catch {
+    return undefined
+  }
+}
+
 /**
  * Typed client SDK communicating with BusServer over a local Unix domain socket.
  */
 export class BusClient {
   private readonly socketPath: string
+  private readonly explicitToken?: string
 
-  constructor(socketPath: string) {
+  constructor(socketPath: string, options?: BusClientOptions | string) {
     this.socketPath = socketPath
+    const rawToken = typeof options === 'string' ? options : options?.token
+    this.explicitToken = rawToken !== undefined && rawToken !== '' ? rawToken : undefined
+  }
+
+  private resolveToken(): string | undefined {
+    if (this.explicitToken !== undefined) {
+      return this.explicitToken
+    }
+    const environmentToken = process.env.FAMLR_BUS_TOKEN?.trim()
+    if (environmentToken !== undefined && environmentToken !== '') {
+      return environmentToken
+    }
+    return readBusTokenFile(this.socketPath)
   }
 
   private async request<T>(method: string, urlPath: string, body?: unknown): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const payload = body === undefined ? undefined : JSON.stringify(body)
+      const headers: Record<string, string | number> = {}
+      const token = this.resolveToken()
+      if (token !== undefined) {
+        headers.authorization = `Bearer ${token}`
+      }
+      if (payload !== undefined) {
+        headers['content-type'] = 'application/json'
+        headers['content-length'] = Buffer.byteLength(payload)
+      }
       const request = http.request(
         {
           socketPath: this.socketPath,
           path: urlPath,
           method,
           agent: false,
-          headers: payload === undefined
-            ? undefined
-            : {
-                'content-type': 'application/json',
-                'content-length': Buffer.byteLength(payload),
-              },
+          headers: Object.keys(headers).length > 0 ? headers : undefined,
         },
         (response) => {
           const chunks: Buffer[] = []

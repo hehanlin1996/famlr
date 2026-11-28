@@ -51,6 +51,8 @@ export interface SessionManagerOptions {
   mcpCommand?: string
   mcpArgs?: string[]
   famlrBin?: string
+  mainBusToken?: string
+  executorBusToken?: string
   detectInstalledDrivers?: () => ReadonlySet<DriverKind>
 }
 
@@ -537,6 +539,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       famlrHome: this.famlrHome,
       runtimeDir: path.join(this.opts.runtimeDir, 'famlr-main'),
       socketPath: this.opts.socketPath,
+      busToken: this.opts.mainBusToken,
       mcpCommand: this.opts.mcpCommand,
       mcpArgs: this.opts.mcpArgs,
       famlrBin: this.opts.famlrBin,
@@ -590,6 +593,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       famlrHome: this.famlrHome,
       runtimeDir: path.join(this.opts.runtimeDir, agentName),
       socketPath: this.opts.socketPath,
+      busToken: this.opts.executorBusToken,
       mcpCommand: this.opts.mcpCommand,
       mcpArgs: this.opts.mcpArgs,
       famlrBin: this.opts.famlrBin,

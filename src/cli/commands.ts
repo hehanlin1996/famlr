@@ -131,6 +131,7 @@ export async function ticketsStop(famlrHome: string, id: string, reason?: string
     method: 'policyAction',
     action: 'stopTicket',
     ticketId: id,
+    actor: { source: 'local', id: 'cli:owner' },
     reason,
   })
 }
@@ -141,6 +142,7 @@ export async function ticketsRetry(famlrHome: string, id: string): Promise<unkno
     method: 'policyAction',
     action: 'retryTicket',
     ticketId: id,
+    actor: { source: 'local', id: 'cli:owner' },
   })
 }
 
