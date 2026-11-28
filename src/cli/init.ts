@@ -56,6 +56,18 @@ function hasBinary(bin: string): boolean {
   return resolveExecutable(bin) !== undefined
 }
 
+const DEFAULT_USER_MD = [
+  '# User',
+  '',
+  'Owner preferences and working context.',
+  '',
+  '## Repositories',
+  '',
+  '<!-- Map short aliases to local Git repository paths and default base branches, e.g.: -->',
+  '<!-- - `famlr`: `/path/to/famlr` (base: `master`) -->',
+  '',
+].join('\n')
+
 function initWikiGitRepo(wikiDirectory: string, nowIso: string): void {
   const datePart = nowIso.slice(0, 10)
   writeIfMissing(
@@ -64,7 +76,7 @@ function initWikiGitRepo(wikiDirectory: string, nowIso: string): void {
   )
   writeIfMissing(
     path.join(wikiDirectory, 'USER.md'),
-    '# User\n\nOwner preferences and working context.\n',
+    DEFAULT_USER_MD,
   )
   writeIfMissing(
     path.join(wikiDirectory, 'MEMORY.md'),
