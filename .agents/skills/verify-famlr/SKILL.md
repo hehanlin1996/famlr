@@ -52,11 +52,11 @@ Run the read-only health check before driving any feature or whenever an instanc
 
 Read [`features/README.md`](./features/README.md) first, then follow the matching feature recipe.
 
-- **L1 — Real compiled CLI + Bus + MCP + Lifecycle smoke (0 tokens, ~10s, mandatory every iteration):**
+- **L1 — Real compiled CLI + Bus + MCP + Lifecycle + Retention smoke (0 tokens, ~10s, mandatory every iteration):**
   ```bash
   .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l1 --env /tmp/famlr-verify-<runId>/verify.env
   ```
-  Exercises `policy show/pause/resume/history/rollback 1`, `sources list/show/enable/disable/logs`, `trace --json`, `daemon restart`, and real `famlr-mcp` stdio JSON-RPC (`initialize` + `tools/list`).
+  Exercises `policy show/pause/resume/history/rollback 1`, `sources list/show/enable/disable/logs`, `goals list`, `trace --json`, `daemon restart` (including 7-day attachment retention pruning), `USER.md` `## Repositories` + `wiki/goals/.gitkeep`, and real `famlr-mcp` stdio JSON-RPC (`initialize` + `tools/list` including `famlr_goal`).
 
 - **L2 — Real Herdr + Real Agent E2E (default `agy` + `gemini-4-hydrogen-medium`):**
   Configure the isolated policy to use `agy` (or override with `VERIFY_DRIVER` / `VERIFY_MODEL` for `codex`/`claude` spot checks):
@@ -69,12 +69,19 @@ Read [`features/README.md`](./features/README.md) first, then follow the matchin
   - [`ticket-worker-and-drivers.md`](./features/ticket-worker-and-drivers.md)
   - [`restart-recovery-and-policy-gates.md`](./features/restart-recovery-and-policy-gates.md)
   - [`sources-cron-and-feishu.md`](./features/sources-cron-and-feishu.md)
+  - [`goals-and-proactive-tracking.md`](./features/goals-and-proactive-tracking.md)
 
 - **L3a — Automated Feishu Source (`mock lark-cli` driving real `famlr internal source-feishu`):**
   ```bash
   .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l3a-feishu --env /tmp/famlr-verify-<runId>/verify.env
   ```
-  Installs a temporary mock `lark-cli` shim in `$VERIFY_BIN`, enables `feishu` in the isolated `FAMLR_HOME`, confirms real `source-feishu` reaches `[feishu] ws.ready`, ingests an owner `im.message.receive_v1` event into `state.db`, filters bot self-echo, and restores `feishu` to disabled.
+  Installs a temporary mock `lark-cli` shim in `$VERIFY_BIN`, enables `feishu` in the isolated `FAMLR_HOME`, confirms real `source-feishu` reaches `[feishu] ws.ready`, ingests text/image (`<20MB` pre-downloaded into `attachments/YYYY-MM-DD/<msgId>/`)/large-file (`>=20MB` `pendingDownload: true`) events into `state.db`, filters bot self-echo, and restores `feishu` to disabled.
+
+- **v0.5 Goals & Probe Gate Smoke (0 tokens):**
+  ```bash
+  .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-v05-goals --env /tmp/famlr-verify-<runId>/verify.env
+  ```
+  Creates a `Goal` via `famlr-mcp` (`famlr_goal`), seeds `SILENT` and hitting `probeCommand` cron jobs, runs `famlr internal source-cron`, verifies 0-token suppression vs `[Probe output]` trigger, and tests `famlr goals close --cancel` cascade.
 
 - **L3b — Manual Real Feishu Bot (on-demand only):**
   Used only when changing real Feishu OpenAPI / `lark-cli` integration; see [`features/sources-cron-and-feishu.md`](./features/sources-cron-and-feishu.md).
@@ -109,7 +116,8 @@ Always run `cleanup` after verification (including after any failed attempt):
 | `launch` | Create isolated `FAMLR_HOME`, `VERIFY_BIN`, `EVIDENCE_DIR`, init & start daemon |
 | `doctor --env <file>` | Read-only health & isolation check |
 | `configure-agy --env <file>` | Insert new policy revision for `VERIFY_DRIVER` (default `agy`) + `VERIFY_MODEL` (default `gemini-4-hydrogen-medium`) |
-| `smoke-l1 --env <file>` | Run 0-token L1 CLI, policy, sources, daemon restart, and `famlr-mcp` stdio JSON-RPC suite |
-| `smoke-l3a-feishu --env <file>` | Run automated `source-feishu` ingestion & self-echo filter smoke with mock `lark-cli` |
+| `smoke-l1 --env <file>` | Run 0-token L1 CLI, policy, sources, goals list, 7-day attachment pruning, and `famlr-mcp` stdio JSON-RPC suite |
+| `smoke-l3a-feishu --env <file>` | Run automated `source-feishu` text, `<20MB`/`>=20MB` media, & self-echo filter smoke with mock `lark-cli` |
+| `smoke-v05-goals --env <file>` | Run 0-token `famlr_goal` MCP create, `probeCommand` silent/hit gate, & `famlr goals close` cascade smoke |
 | `capture-evidence --env <file>` | Snapshot logs, trace, CLI views, and `state.db` summary to `$EVIDENCE_DIR/snapshot/` |
 | `cleanup --env <file>` | Stop isolated daemon & Herdr session, delete scratch dirs, preserve `$EVIDENCE_DIR` |

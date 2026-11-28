@@ -5,7 +5,7 @@ Direct chat and wiki lets a user send a lightweight preference or question via `
 ## Sub-features
 
 - `direct-reply` answers a simple message via `famlr_route(kind: 'direct_reply')`.
-- `wiki-memory` persists user preferences into `$FAMLR_HOME/wiki/USER.md`.
+- `wiki-memory` persists user preferences into `$FAMLR_HOME/wiki/USER.md` while preserving `## Repositories`, and `renderWikiIndex` surfaces `wiki/projects`, `wiki/topics`, and `wiki/goals` slugs.
 - `no-ticket` guarantees no row is created in `tickets` for a direct chat.
 
 ## How to get to it (user POV)
@@ -21,7 +21,7 @@ Preconditions:
 - `famlr --home "$FAMLR_HOME" tickets list` is empty (`[]`).
 
 - **Send preference message.** Run `famlr --home "$FAMLR_HOME" send "记住我喜欢先看结论，再看原因。直接回复并更新 wiki/USER.md。" --thread verify-chat-1 --wait --timeout 60000 >"$EVIDENCE_DIR/direct-reply.txt"`. Exit code is `0` and `$EVIDENCE_DIR/direct-reply.txt` contains a non-empty reply.
-- **Confirm wiki persistence.** Run `cat "$FAMLR_HOME/wiki/USER.md" >"$EVIDENCE_DIR/wiki-user.md"`. The file reflects the new preference.
+- **Confirm wiki persistence.** Run `cat "$FAMLR_HOME/wiki/USER.md" >"$EVIDENCE_DIR/wiki-user.md"`. The file reflects the new preference and preserves `## Repositories`.
 - **Confirm zero tickets.** Run `famlr --home "$FAMLR_HOME" tickets list >"$EVIDENCE_DIR/tickets-after-direct.json"`. Output remains `[]`.
 - **Confirm trace.** Run `famlr --home "$FAMLR_HOME" trace --json >"$EVIDENCE_DIR/direct-trace.json"`. The evaluation decision records `direct_reply`.
 
