@@ -103,6 +103,23 @@ export class DurableOutbox implements OutboxPort {
   }
 
   /**
+   * Returns true if a non-withdrawn reply/proactive message for `ticketId` was enqueued at or after `sinceIso`.
+   */
+  hasTicketReplySince(ticketId: string, sinceIso: string): boolean {
+    const row = this.store.db
+      .prepare(
+        `SELECT 1 FROM outbox
+         WHERE ticket_id = ?
+           AND created_at >= ?
+           AND kind IN ('result', 'attention', 'direct_reply', 'proactive')
+           AND status != 'withdrawn'
+         LIMIT 1`,
+      )
+      .get(ticketId, sinceIso)
+    return row !== undefined
+  }
+
+  /**
    * Returns the current outbox row for `id`, or undefined if not found.
    */
   status(id: string): OutboxRow | undefined {

@@ -1,5 +1,5 @@
 import type { DriverKind } from '../agent/driver.ts'
-import type { HookEvent } from '../agent/session-manager.ts'
+import type { HookEvent, ReportReplyFallback } from '../agent/session/types.ts'
 import type { TerminalHost } from '../agent/terminal-host.ts'
 import type { BusAuthTokens } from '../bus/server.ts'
 import type { ChannelReference, DomainEvent, Engine, PolicyView } from '../core/index.ts'
@@ -179,7 +179,10 @@ export class FamlrDaemon {
         }
         const notice = noticeFromDomainEvent(event, store)
         if (notice) {
-          effects.enqueue('main.notice', notice.key, { text: notice.text })
+          effects.enqueue('main.notice', notice.key, {
+            text: notice.text,
+            ...(notice.fallback && { fallback: notice.fallback }),
+          })
         }
         store.afterCommit(() => this.scheduleImmediatePass())
         this.opts.onDomainEvent?.(event)
@@ -358,9 +361,9 @@ export class FamlrDaemon {
     this._sessionManager = sessionManager
 
     effects.handle('main.notice', async (payload) => {
-      const text = (payload as { text?: string })?.text
-      if (text !== undefined && text !== '') {
-        await sessionManager.deliverMainNotice(text)
+      const typed = payload as { text?: string, fallback?: ReportReplyFallback } | undefined
+      if (typed?.text !== undefined && typed.text !== '') {
+        await sessionManager.deliverMainNotice(typed.text, typed.fallback)
       }
     })
 

@@ -94,6 +94,7 @@ export interface OutboundMessage {
 
 export interface OutboxPort {
   enqueue: (message: OutboundMessage) => void
+  hasTicketReplySince?: (ticketId: string, sinceIso: string) => boolean
 }
 
 export type DomainEvent
