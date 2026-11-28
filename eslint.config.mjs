@@ -26,6 +26,8 @@ export default antfu(
   {
     ignores: [
       'dist/**',
+      'coverage/**',
+      'coverage-e2e/**',
       'references/**',
       '.superpowers/**',
       '.worktrees/**',
@@ -63,6 +65,7 @@ export default antfu(
       'no-empty': 'error',
       'no-console': ['error', { allow: ['warn', 'error'] }],
       'eslint-comments/no-unlimited-disable': 'error',
+      'eslint-comments/no-use': ['error', { allow: [] }],
       'eslint-comments/require-description': 'error',
       'unicorn/prevent-abbreviations': 'off',
       'unicorn/no-null': 'off',
