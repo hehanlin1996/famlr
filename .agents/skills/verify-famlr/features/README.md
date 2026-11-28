@@ -44,3 +44,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [Restart Recovery and Policy Gates](./restart-recovery-and-policy-gates.md) covers `daemon restart` reconciliation, stale `famlr-main` recycling on policy change, attachment retention pruning, and `policy pause/resume/rollback` gating.
 - [Sources, Cron, and Feishu](./sources-cron-and-feishu.md) covers `sources` management, `cron` (`probeCommand`, `memory-upkeep` pruning), L3a automated `source-feishu` text & `<20MB`/`>=20MB` media smoke, and L3b manual checklist.
 - [Goals and Proactive Tracking](./goals-and-proactive-tracking.md) covers `famlr_goal`, `famlr goals` CLI, atomic cascade closeout, `probeCommand` 0-token gating, `silent` reports, `waiting` wakeups, and `cooldownUntil` / 3-failure auto-pause.
+- [Web Dashboard](./web-dashboard.md) covers `famlr web` HTTP/SSE server, `zh-CN`/`en` Claude-warm UI, Board/Inbox/Goals/Chat/Wiki/Control/Logs APIs, and `smoke-web`.
