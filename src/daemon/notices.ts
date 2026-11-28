@@ -1,3 +1,4 @@
+import type { ReportReplyFallback } from '../agent/session/types.ts'
 import type { DomainEvent, Ticket, WorkerReport } from '../core/index.ts'
 import type { SqliteStore } from '../store/index.ts'
 import { key, latestAssignment } from '../core/index.ts'
@@ -5,6 +6,7 @@ import { key, latestAssignment } from '../core/index.ts'
 export interface MainNotice {
   key: string
   text: string
+  fallback?: ReportReplyFallback
 }
 
 /**
@@ -24,6 +26,39 @@ export function formatReportNotice(ticket: Ticket, report: WorkerReport): string
   return lines.join('\n')
 }
 
+function buildReportFallback(
+  event: Extract<DomainEvent, { type: 'assignment.reported' }>,
+  ticket: Ticket,
+  report: WorkerReport,
+): ReportReplyFallback | undefined {
+  if (ticket.channels.length === 0) {
+    return undefined
+  }
+  const fallbackText = [report.summary, report.question].filter(Boolean).join('\n\n').trim()
+  if (fallbackText === '') {
+    return undefined
+  }
+  return {
+    idempotencyKey: key('fallback_reply', event.ticketId, event.assignmentId, event.state, event.at),
+    ticketId: event.ticketId,
+    purpose: event.state === 'ready' ? 'result' : 'attention',
+    text: fallbackText,
+    reportedAt: event.at,
+  }
+}
+
+function resolveAssignmentReport(
+  event: Extract<DomainEvent, { type: 'assignment.reported' }>,
+  ticket: Ticket,
+): WorkerReport {
+  const assignment = ticket.assignments.find(a => a.id === event.assignmentId) ?? latestAssignment(ticket)
+  return assignment?.report ?? {
+    state: event.state,
+    summary: '',
+    at: event.at,
+  }
+}
+
 function noticeFromAssignmentReported(
   event: Extract<DomainEvent, { type: 'assignment.reported' }>,
   store: SqliteStore,
@@ -38,19 +73,15 @@ function noticeFromAssignmentReported(
       text: `[Worker Report] Ticket ${event.ticketId} — state: ${event.state} at ${event.at}`,
     }
   }
-  const assignment
-    = ticket.assignments.find(a => a.id === event.assignmentId) ?? latestAssignment(ticket)
-  const report: WorkerReport = assignment?.report ?? {
-    state: event.state,
-    summary: '',
-    at: event.at,
-  }
+  const report = resolveAssignmentReport(event, ticket)
   const text = formatReportNotice(ticket, report)
   if (text === undefined || text === '')
     return undefined
+  const fallback = buildReportFallback(event, ticket, report)
   return {
     key: key('report', event.ticketId, event.assignmentId, event.state, event.at),
     text,
+    ...(fallback && { fallback }),
   }
 }
 

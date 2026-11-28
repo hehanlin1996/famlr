@@ -1,6 +1,6 @@
 import type { AgentPaneState } from '../terminal-host.ts'
 import type { PaneLifecycle } from './pane-lifecycle.ts'
-import type { PendingDelivery, SessionManagerOptions } from './types.ts'
+import type { PendingDelivery, ReportReplyFallback, SessionManagerOptions } from './types.ts'
 import type { WorkerSlots } from './worker-slots.ts'
 import { key, logStderr, runningAssignment } from '../../core/index.ts'
 import { isIdleCloseableState, ticketIdFromAgentName } from './types.ts'
@@ -98,6 +98,9 @@ export class DeliveryQueue {
       return
     }
     if (agentName === 'famlr-main') {
+      const active = this.activeTurns.get(agentName) ?? []
+      this.activeTurns.delete(agentName)
+      this.recordCompletedTurnItems(active)
       const pending = this.pendingMessages.get(agentName)
       if (pending && pending.length > 0) {
         await this.panes.ensureMainPane()
@@ -107,17 +110,50 @@ export class DeliveryQueue {
     }
   }
 
+  private ensureMainReportFallback(fallback: ReportReplyFallback): void {
+    if (this.opts.outbox.hasTicketReplySince?.(fallback.ticketId, fallback.reportedAt) === true) {
+      return
+    }
+    const ticket = this.opts.store.tickets.get(fallback.ticketId)
+    const channel = ticket?.channels[0]
+    if (!channel) {
+      return
+    }
+    this.opts.outbox.enqueue({
+      idempotencyKey: fallback.idempotencyKey,
+      ticketId: fallback.ticketId,
+      channel,
+      kind: fallback.purpose,
+      text: fallback.text,
+      at: this.now(),
+    })
+    logStderr('session', 'main.notice.fallback_reply', {
+      ticketId: fallback.ticketId,
+      kind: fallback.purpose,
+    })
+  }
+
+  private recordCompletedItem(item: PendingDelivery): void {
+    if (item.role === 'main') {
+      if (item.reportFallback) {
+        this.ensureMainReportFallback(item.reportFallback)
+      }
+      return
+    }
+    if (item.role !== 'executor' || item.ticketId === undefined || item.ticketId === '') {
+      return
+    }
+    if (item.inputIds && item.inputIds.length > 0) {
+      this.opts.engine.inputsRead(item.ticketId, item.inputIds)
+    }
+    if (item.assignmentId !== undefined && item.assignmentId !== '') {
+      this.opts.engine.turnEnded(item.ticketId, item.assignmentId)
+    }
+  }
+
   private recordCompletedTurnItems(active: PendingDelivery[]): void {
     for (const item of active) {
-      if (item.role !== 'executor' || item.ticketId === undefined || item.ticketId === '') {
-        continue
-      }
-      if (item.inputIds && item.inputIds.length > 0) {
-        this.opts.engine.inputsRead(item.ticketId, item.inputIds)
-      }
-      if (item.assignmentId !== undefined && item.assignmentId !== '') {
-        this.opts.engine.turnEnded(item.ticketId, item.assignmentId)
-      }
+      this.recordCompletedItem(item)
     }
   }
 
