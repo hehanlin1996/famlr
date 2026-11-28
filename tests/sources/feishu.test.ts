@@ -10,7 +10,7 @@ import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BusClient } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
-import { Engine, key, threadKey } from '../../src/core/index.ts'
+import { buildPolicyView, Engine, key, threadKey } from '../../src/core/index.ts'
 import {
   downloadMessageResource,
   FEISHU_MEDIA_PRE_DOWNLOAD_LIMIT_BYTES,
@@ -20,7 +20,6 @@ import {
   normalizeFeishuMessageEvent,
 } from '../../src/sources/feishu.ts'
 import {
-  buildPolicyView,
   DurableOutbox,
   openSqliteStore,
   PolicyConfigSchema,

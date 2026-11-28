@@ -4,6 +4,7 @@ import type { DriverKind } from './driver.ts'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
+import { asRecord, optionalNonEmptyString } from '../shared/json.ts'
 import { renderSourcePromptSummary } from '../sources/feishu-policy.ts'
 import { asDriverKind, resolveAvailableExecutorDrivers } from './driver.ts'
 
@@ -291,18 +292,9 @@ export function composeExecutorPrompt(
   return [base, ticketSection, paths, wiki, wikiIndex, policyText].filter(Boolean).join('\n\n')
 }
 
-function optionalNonEmptyString(record: Record<string, unknown>, field: string): string | undefined {
-  const value = record[field]
-  return typeof value === 'string' && value !== '' ? value : undefined
-}
-
 function optionalFiniteNumber(record: Record<string, unknown>, field: string): number | undefined {
   const value = record[field]
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function hasAnyAttachmentField(attachment: TriggerAttachment): boolean {
@@ -315,18 +307,19 @@ function hasAnyAttachmentField(attachment: TriggerAttachment): boolean {
 }
 
 function parseAttachmentRecord(item: unknown): TriggerAttachment | undefined {
-  if (!isPlainRecord(item)) {
+  const record = asRecord(item)
+  if (!record) {
     return undefined
   }
   const attachment: TriggerAttachment = {
-    kind: optionalNonEmptyString(item, 'kind') ?? optionalNonEmptyString(item, 'resourceType'),
-    fileName: optionalNonEmptyString(item, 'fileName'),
-    sizeBytes: optionalFiniteNumber(item, 'sizeBytes'),
-    localPath: optionalNonEmptyString(item, 'localPath'),
-    pendingDownload: typeof item.pendingDownload === 'boolean' ? item.pendingDownload : undefined,
-    downloadHint: optionalNonEmptyString(item, 'downloadHint'),
-    downloadError: optionalNonEmptyString(item, 'downloadError'),
-    sourceMeta: isPlainRecord(item.sourceMeta) ? item.sourceMeta : undefined,
+    kind: optionalNonEmptyString(record, 'kind') ?? optionalNonEmptyString(record, 'resourceType'),
+    fileName: optionalNonEmptyString(record, 'fileName'),
+    sizeBytes: optionalFiniteNumber(record, 'sizeBytes'),
+    localPath: optionalNonEmptyString(record, 'localPath'),
+    pendingDownload: typeof record.pendingDownload === 'boolean' ? record.pendingDownload : undefined,
+    downloadHint: optionalNonEmptyString(record, 'downloadHint'),
+    downloadError: optionalNonEmptyString(record, 'downloadError'),
+    sourceMeta: asRecord(record.sourceMeta),
   }
   return hasAnyAttachmentField(attachment) ? attachment : undefined
 }
@@ -444,10 +437,10 @@ function renderContextMetadata(triggerMeta?: Record<string, unknown>): string[] 
   if (!triggerMeta) {
     return []
   }
-  const explicitContext = triggerMeta.contextFields
-  const lines = isPlainRecord(explicitContext)
-    ? collectMetadataEntries(explicitContext, Object.keys(explicitContext))
-    : collectMetadataEntries(triggerMeta, resolveMetadataKeys(triggerMeta, explicitContext))
+  const explicitContextRecord = asRecord(triggerMeta.contextFields)
+  const lines = explicitContextRecord
+    ? collectMetadataEntries(explicitContextRecord, Object.keys(explicitContextRecord))
+    : collectMetadataEntries(triggerMeta, resolveMetadataKeys(triggerMeta, triggerMeta.contextFields))
   return lines.length === 0 ? [] : ['[Context Metadata]', ...lines]
 }
 

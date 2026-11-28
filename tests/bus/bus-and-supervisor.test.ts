@@ -7,9 +7,8 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BusClient } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
-import { Engine } from '../../src/core/index.ts'
+import { buildPolicyView, Engine } from '../../src/core/index.ts'
 import {
-  buildPolicyView,
   DurableOutbox,
   openSqliteStore,
   PolicyConfigSchema,

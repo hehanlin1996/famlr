@@ -7,7 +7,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BusClient } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
-import { Engine } from '../../src/core/index.ts'
+import { buildPolicyView, Engine } from '../../src/core/index.ts'
 import { pruneExpiredAttachments } from '../../src/daemon/daemon.ts'
 import { noticeFromDomainEvent } from '../../src/daemon/notices.ts'
 import { createMcpTools } from '../../src/mcp/tools.ts'
@@ -20,7 +20,6 @@ import {
 } from '../../src/sources/cron.ts'
 import { runLocalOutboxDrainer, sendLocalMessage } from '../../src/sources/local.ts'
 import {
-  buildPolicyView,
   DEFAULT_MEMORY_UPKEEP_PROMPT,
   DurableOutbox,
   migrateMemoryUpkeepPrompt,

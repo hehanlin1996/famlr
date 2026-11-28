@@ -1,9 +1,8 @@
 import type { SourceRecord } from '../store/index.ts'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
-import process from 'node:process'
+import { resolveExecutable, resolveFamlrHome } from '../shared/runtime.ts'
 import { createDefaultCronSourceRecord } from '../sources/cron.ts'
 import { createDefaultFeishuSourceRecord } from '../sources/feishu.ts'
 import { openSqliteStore, PolicyConfigSchema } from '../store/index.ts'
@@ -26,7 +25,7 @@ export interface InitFamlrHomeResult {
 }
 
 function defaultHomeDirectory(): string {
-  return process.env.FAMLR_HOME ?? path.join(os.homedir(), '.famlr')
+  return resolveFamlrHome()
 }
 
 function writeIfMissing(filePath: string, content: string): void {
@@ -36,20 +35,6 @@ function writeIfMissing(filePath: string, content: string): void {
 
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   fs.writeFileSync(filePath, content, 'utf8')
-}
-
-function resolveExecutable(command: string): string | undefined {
-  const pathValue = process.env.PATH ?? ''
-  for (const directory of pathValue.split(path.delimiter)) {
-    if (directory === '') {
-      continue
-    }
-    const candidate = path.join(directory, command)
-    if (fs.existsSync(candidate)) {
-      return candidate
-    }
-  }
-  return undefined
 }
 
 function hasBinary(bin: string): boolean {

@@ -1,7 +1,8 @@
 import { execFile, spawn } from 'node:child_process'
 import process from 'node:process'
-import { setTimeout as delay } from 'node:timers/promises'
 import { promisify } from 'node:util'
+import { asString } from '../shared/json.ts'
+import { sleep } from '../shared/runtime.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -95,31 +96,27 @@ function extractRecordArray(
   return Array.isArray(nested) ? (nested as Array<Record<string, unknown>>) : []
 }
 
-function extractOptionalString(value: unknown): string | undefined {
-  return typeof value === 'string' && value !== '' ? value : undefined
-}
-
 function extractAgentSessionId(agent: Record<string, unknown>): string | undefined {
   const session = agent.agent_session
   const nested = typeof session === 'object' && session !== null
     ? (session as Record<string, unknown>).value
     : undefined
-  return extractOptionalString(nested ?? agent.session_id ?? agent.sessionId)
+  return asString(nested ?? agent.session_id ?? agent.sessionId)
 }
 
 function parseAgentInfoFromJson(agentName: string, parsed: Record<string, unknown>): PaneInfo | undefined {
   const result = (parsed.result as Record<string, unknown> | undefined) ?? parsed
   const agent = (result.agent as Record<string, unknown> | undefined) ?? result
-  const paneId = extractOptionalString(agent.pane_id ?? result.pane_id)
+  const paneId = asString(agent.pane_id ?? result.pane_id)
   if (paneId === undefined) {
     return undefined
   }
   return {
     paneId,
-    agentName: extractOptionalString(agent.name) ?? agentName,
+    agentName: asString(agent.name) ?? agentName,
     state: normalizePaneState(agent.agent_status ?? agent.state ?? agent.status),
-    cwd: extractOptionalString(agent.cwd),
-    kind: extractOptionalString(agent.agent ?? agent.kind),
+    cwd: asString(agent.cwd),
+    kind: asString(agent.agent ?? agent.kind),
     sessionId: extractAgentSessionId(agent),
     raw: parsed,
   }
@@ -128,7 +125,7 @@ function parseAgentInfoFromJson(agentName: string, parsed: Record<string, unknow
 function extractPaneIdFromResponse(parsed: Record<string, unknown> | undefined): string | undefined {
   const body = (parsed?.result as Record<string, unknown> | undefined) ?? parsed
   const rootPane = (body?.root_pane as Record<string, unknown> | undefined) ?? (body?.pane as Record<string, unknown> | undefined) ?? body
-  return extractOptionalString(rootPane?.pane_id ?? rootPane?.id)
+  return asString(rootPane?.pane_id ?? rootPane?.id)
 }
 
 async function defaultExec(
@@ -217,7 +214,7 @@ export class HerdrHost implements TerminalHost {
       return undefined
     }
     const panes = extractRecordArray(parseJsonSafe(panesResult.stdout), 'panes')
-    return extractOptionalString(panes[0]?.pane_id ?? panes[0]?.id)
+    return asString(panes[0]?.pane_id ?? panes[0]?.id)
   }
 
   private async ensureServerRunning(): Promise<void> {
@@ -226,7 +223,7 @@ export class HerdrHost implements TerminalHost {
     }
     this.spawnServer()
     for (let attempt = 0; attempt < 25; attempt += 1) {
-      await delay(200)
+      await sleep(200)
       const probe = await this.runHerdr(['workspace', 'list'], true)
       if (probe.exitCode === 0) {
         return
@@ -255,7 +252,7 @@ export class HerdrHost implements TerminalHost {
     }
     const workspaces = extractRecordArray(parseJsonSafe(listResult.stdout), 'workspaces')
     const match = workspaces.find(w => w.label === this.workspaceLabel) ?? workspaces[0]
-    const wsId = extractOptionalString(match?.workspace_id ?? match?.id)
+    const wsId = asString(match?.workspace_id ?? match?.id)
     if (wsId === undefined) {
       return false
     }
@@ -282,8 +279,8 @@ export class HerdrHost implements TerminalHost {
     const result = (created?.result as Record<string, unknown> | undefined) ?? created
     const ws = (result?.workspace as Record<string, unknown> | undefined) ?? {}
     const rootPane = (result?.root_pane as Record<string, unknown> | undefined) ?? {}
-    this.workspaceId = extractOptionalString(ws.workspace_id ?? ws.id)
-    this.anchorPaneId = extractOptionalString(rootPane.pane_id ?? rootPane.id)
+    this.workspaceId = asString(ws.workspace_id ?? ws.id)
+    this.anchorPaneId = asString(rootPane.pane_id ?? rootPane.id)
   }
 
   private buildSplitArguments(spec: EnsureAgentPaneSpec): string[] {
@@ -304,7 +301,7 @@ export class HerdrHost implements TerminalHost {
     const splitParsed = parseJsonSafe(splitResult.stdout)
     const splitBody = (splitParsed?.result as Record<string, unknown> | undefined) ?? splitParsed
     const paneObject = (splitBody?.pane as Record<string, unknown> | undefined) ?? splitBody
-    const paneId = extractOptionalString(paneObject?.pane_id ?? paneObject?.id)
+    const paneId = asString(paneObject?.pane_id ?? paneObject?.id)
     if (paneId === undefined) {
       throw new Error(`herdr pane split did not return a pane_id for ${spec.agentName}`)
     }
@@ -356,11 +353,11 @@ export class HerdrHost implements TerminalHost {
     }
     if (spec.kind === 'claude') {
       await this.sendKeys(spec.agentName, ['Down'])
-      await delay(150)
+      await sleep(150)
     }
     await this.sendKeys(spec.agentName, ['Enter'])
     for (let attempt = 0; attempt < 50; attempt += 1) {
-      await delay(300)
+      await sleep(300)
       const state = await this.getAgentState(spec.agentName)
       if (state === 'idle' || state === 'working') {
         return true

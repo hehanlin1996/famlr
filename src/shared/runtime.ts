@@ -1,5 +1,7 @@
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
+import process from 'node:process'
 
 const DEFAULT_ATTACHMENT_RETENTION_DAYS = 7
 const MS_PER_DAY = 86_400_000
@@ -8,6 +10,83 @@ const DATE_DIRECTORY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/
 export interface PruneExpiredAttachmentsOptions {
   retentionDays?: number
   nowMs?: number
+}
+
+/**
+ * Resolves the active famlr home directory from an explicit override, `FAMLR_HOME`, or `~/.famlr`.
+ */
+export function resolveFamlrHome(
+  homeDirectory?: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): string {
+  return path.resolve(homeDirectory ?? environment.FAMLR_HOME ?? path.join(os.homedir(), '.famlr'))
+}
+
+/**
+ * Resolves the Unix domain socket path from an explicit override, `FAMLR_SOCKET`, or `<famlrHome>/famlr.sock`.
+ */
+export function resolveSocketPath(
+  famlrHome: string,
+  socketPath?: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): string {
+  return path.resolve(socketPath ?? environment.FAMLR_SOCKET ?? path.join(famlrHome, 'famlr.sock'))
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    if (!fs.statSync(candidate).isFile()) {
+      return false
+    }
+    fs.accessSync(candidate, fs.constants.X_OK)
+    return true
+  }
+  catch {
+    return false
+  }
+}
+
+/**
+ * Resolves an executable command name on `PATH`, requiring it to be an executable file.
+ */
+export function resolveExecutable(command: string): string | undefined {
+  if (command === '') {
+    return undefined
+  }
+  const pathValue = process.env.PATH ?? ''
+  for (const directory of pathValue.split(path.delimiter)) {
+    if (directory === '') {
+      continue
+    }
+    const candidate = path.join(directory, command)
+    if (isExecutableFile(candidate)) {
+      return candidate
+    }
+  }
+  return undefined
+}
+
+/**
+ * Checks whether a process with the given PID is currently alive.
+ */
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return false
+  }
+  try {
+    process.kill(pid, 0)
+    return true
+  }
+  catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+/**
+ * Resolves after `ms` milliseconds.
+ */
+export async function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
 }
 
 function parseUtcDateDirectoryMs(name: string): number | undefined {

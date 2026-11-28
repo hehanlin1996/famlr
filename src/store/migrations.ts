@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { SourceRepo } from './store.ts'
+import { asRecord } from '../shared/json.ts'
 
 export const PREVIOUS_MEMORY_UPKEEP_PROMPTS: readonly string[] = [
   'Nightly Memory Upkeep: review recent conversations and wiki notes, consolidate durable facts into the wiki, and commit updates to Git.',
@@ -20,10 +21,10 @@ export const DEFAULT_MEMORY_UPKEEP_PROMPT = [
 ].join(' ')
 
 function updateUpkeepJobPrompt(job: unknown): { isUpdated: boolean, value: unknown } {
-  if (typeof job !== 'object' || job === null || Array.isArray(job)) {
+  const record = asRecord(job)
+  if (!record) {
     return { isUpdated: false, value: job }
   }
-  const record = job as Record<string, unknown>
   if (
     record.id === 'memory-upkeep'
     && typeof record.prompt === 'string'

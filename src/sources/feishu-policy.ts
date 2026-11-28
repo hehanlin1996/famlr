@@ -1,4 +1,5 @@
 import type { ScopeResolution } from '../core/index.ts'
+import { asRecord } from '../shared/json.ts'
 
 export interface SourcePromptContribution {
   renderPromptSummary: (source: { id: string, enabled: boolean, config: Record<string, unknown> }) => string[]
@@ -15,13 +16,6 @@ export interface SourcePolicyAdapter extends Partial<SourcePromptContribution> {
     sourceConfig: Record<string, unknown>,
     globalOwnerId: string,
   ) => boolean
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    return value as Record<string, unknown>
-  }
-  return undefined
 }
 
 /**

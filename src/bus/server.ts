@@ -1,5 +1,4 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { DriverKind } from '../agent/driver.ts'
 import type {
   DecisionOutcome,
   Engine,
@@ -10,6 +9,7 @@ import type {
 import type {
   DurableOutbox,
   GoalCascadeResult,
+  PolicyConfig,
   SourceRecord,
   SqliteStore,
 } from '../store/index.ts'
@@ -21,17 +21,12 @@ import http from 'node:http'
 import path from 'node:path'
 import { ZodError } from 'zod'
 import {
-  asDriverKind,
-  detectInstalledDrivers,
-  resolveAvailableExecutorDrivers,
-} from '../agent/driver.ts'
-import {
+  buildPolicyView,
   DomainError,
   key,
   threadKey,
 } from '../core/index.ts'
 import {
-  buildPolicyView,
   buildUpdatedGoalStatus,
   cascadeDisableGoalSources,
   mergePolicyConfig,
@@ -46,10 +41,6 @@ import {
   RpcRequestSchema,
 } from './protocol.ts'
 
-function formatAvailableList(available: DriverKind[]): string {
-  return available.length > 0 ? available.join(', ') : 'none'
-}
-
 export interface BusAuthTokens {
   admin: string
   executor: string
@@ -59,9 +50,9 @@ export interface BusServerOptions {
   store: SqliteStore
   outbox: DurableOutbox
   engine: Engine
-  wikiDir?: string
   policyView?: () => PolicyView
-  detectInstalledDrivers?: () => ReadonlySet<DriverKind>
+  validateRouteDriver?: (driver: string | undefined, policy: PolicyConfig) => string | undefined
+  ensureGoalWikiFile?: (goal: Goal) => void
   unlinkStaleSocket?: boolean
   authTokens?: BusAuthTokens
   onPolicyOrSourcesChanged?: () => void
@@ -146,32 +137,6 @@ function slugifyGoalInput(raw: string): string {
     .split(/[^a-z0-9]+/)
     .filter(Boolean)
     .join('-')
-}
-
-function ensureGoalWikiFile(wikiDirectory: string | undefined, goal: Goal): void {
-  if (wikiDirectory === undefined || wikiDirectory === '') {
-    return
-  }
-  const targetPath = path.join(wikiDirectory, goal.wikiPath)
-  if (fs.existsSync(targetPath)) {
-    return
-  }
-  fs.mkdirSync(path.dirname(targetPath), { recursive: true })
-  const content = [
-    `# ${goal.title}`,
-    '',
-    `- Goal ID: ${goal.id}`,
-    `- Status: ${goal.status}`,
-    `- Created: ${goal.createdAt}`,
-    '',
-    '## Objective',
-    '',
-    '## Acceptance / Stop Conditions',
-    '',
-    '## Progress Log',
-    '',
-  ].join('\n')
-  fs.writeFileSync(targetPath, content, 'utf8')
 }
 
 /**
@@ -340,27 +305,14 @@ export class BusServer {
     sendJson(response, 200, { ok: true })
   }
 
-  private assertDefaultDriverEnabled(
-    policy: ReturnType<typeof PolicyConfigSchema.parse>,
-    available: DriverKind[],
-  ): void {
-    const defaultKind = asDriverKind(policy.defaultExecutorDriver) ?? 'claude'
-    if (policy.executorDrivers?.[defaultKind]?.enabled === false) {
-      throw new HttpError(400, 'invalidDriver', `Default driver "${defaultKind}" is disabled. Available drivers: ${formatAvailableList(available)}`)
-    }
-  }
-
   private validateRouteDriver(driver: string | undefined): void {
-    const policy = this.options.store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
-    const detectInstalled = this.options.detectInstalledDrivers ?? detectInstalledDrivers
-    const available = resolveAvailableExecutorDrivers(policy, detectInstalled())
-    if (driver === undefined) {
-      this.assertDefaultDriverEnabled(policy, available)
+    if (!this.options.validateRouteDriver) {
       return
     }
-    const kind = asDriverKind(driver)
-    if (kind === undefined || !available.includes(kind)) {
-      throw new HttpError(400, 'invalidDriver', `Driver "${driver}" is not available. Available drivers: ${formatAvailableList(available)}`)
+    const policy = this.options.store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
+    const errorMessage = this.options.validateRouteDriver(driver, policy)
+    if (errorMessage !== undefined) {
+      throw new HttpError(400, 'invalidDriver', errorMessage)
     }
   }
 
@@ -571,7 +523,7 @@ export class BusServer {
       createdAt: nowIso,
       updatedAt: nowIso,
     }
-    ensureGoalWikiFile(this.options.wikiDir, goal)
+    this.options.ensureGoalWikiFile?.(goal)
     return store.goals.create(goal)
   }
 

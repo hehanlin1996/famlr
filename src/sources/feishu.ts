@@ -13,6 +13,7 @@ import { pathToFileURL } from 'node:url'
 import { z } from 'zod'
 import { BusClient } from '../bus/client.ts'
 import { isoTime, key, logStderr } from '../core/index.ts'
+import { asRecord, asString, parseJsonRecord } from '../shared/json.ts'
 
 export const FeishuChatRuleSchema = z.object({
   mode: z.enum(['mention_only', 'all_messages']).default('mention_only'),
@@ -176,17 +177,6 @@ export function createDefaultLarkRunner(larkCliBin = 'lark-cli', larkCliProfile?
   }
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    return value as Record<string, unknown>
-  }
-  return undefined
-}
-
-function asString(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined
-}
-
 function parseNumericTimestamp(rawNumber: number): string {
   const ms = rawNumber < 1e12 ? rawNumber * 1000 : rawNumber
   return new Date(ms).toISOString()
@@ -253,19 +243,6 @@ function extractPostText(postObject: Record<string, unknown>): string {
     }
   }
   return parts.join('\n').trim()
-}
-
-function parseJsonRecord(raw: string): Record<string, unknown> | undefined {
-  const trimmed = raw.trim()
-  if (!trimmed.startsWith('{')) {
-    return undefined
-  }
-  try {
-    return asRecord(JSON.parse(trimmed) as unknown)
-  }
-  catch {
-    return undefined
-  }
 }
 
 function parsePositiveInt(value: unknown): number | undefined {
