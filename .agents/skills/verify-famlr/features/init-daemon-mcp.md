@@ -15,6 +15,7 @@ Init, daemon, and MCP lets a user initialize an isolated `famlr` home directory,
 - Run `famlr --home "$FAMLR_HOME" init --owner-open-id ou_verify_owner`.
 - Run `famlr --home "$FAMLR_HOME" doctor [--json]`.
 - Run `famlr --home "$FAMLR_HOME" daemon <start | status | restart | stop>`.
+- Run `famlr --home "$FAMLR_HOME" <start | restart | stop | status>` (unified daemon + web lifecycle) and `famlr --home "$FAMLR_HOME" web <start | stop | restart | status>`.
 - Run `famlr --home "$FAMLR_HOME" trace --json` and `famlr --home "$FAMLR_HOME" logs --lines 50`.
 - Run `famlr-mcp --home "$FAMLR_HOME"` (or with `FAMLR_HOME="$FAMLR_HOME"`) over stdio JSON-RPC.
 
