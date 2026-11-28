@@ -4,7 +4,6 @@ import type { TerminalHost } from '../agent/terminal-host.ts'
 import type { BusAuthTokens } from '../bus/server.ts'
 import type { ChannelReference, DomainEvent, Engine, PolicyView } from '../core/index.ts'
 import type { EffectsQueue, PolicyConfig, SqliteStore } from '../store/index.ts'
-import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -23,6 +22,7 @@ import { pruneExpiredAttachments } from '../shared/runtime.ts'
 import { registerFeishuSourceAdapter } from '../sources/feishu-policy.ts'
 import { cascadeDisableGoalSources, DurableOutbox, openSqliteStore } from '../store/index.ts'
 import { SourceSupervisor } from '../supervisor/supervisor.ts'
+import { loadOrCreateBusAuthTokens } from './auth-tokens.ts'
 import {
   acquireLockFile,
   createEffectsQueue,
@@ -90,6 +90,7 @@ export class FamlrDaemon {
   readonly dbPath: string
   readonly lockPath: string
   readonly busTokenPath: string
+  readonly busAuthPath: string
 
   constructor(options: FamlrDaemonOptions = {}) {
     this.opts = options
@@ -98,6 +99,7 @@ export class FamlrDaemon {
     this.dbPath = options.dbPath ?? path.join(this.famlrHome, 'state.db')
     this.lockPath = path.join(this.famlrHome, 'famlr.lock')
     this.busTokenPath = path.join(this.famlrHome, 'runtime', 'bus.token')
+    this.busAuthPath = path.join(this.famlrHome, 'runtime', 'bus-auth.json')
     this.passIntervalMs = options.passIntervalMs ?? 2000
   }
 
@@ -394,10 +396,7 @@ export class FamlrDaemon {
   }
 
   private prepareBusAuthTokens(): void {
-    const tokens = this.opts.authTokens ?? {
-      admin: randomBytes(24).toString('hex'),
-      executor: randomBytes(24).toString('hex'),
-    }
+    const tokens = this.opts.authTokens ?? loadOrCreateBusAuthTokens(this.busAuthPath)
     this.authTokens = tokens
     fs.mkdirSync(path.dirname(this.busTokenPath), { recursive: true })
     fs.writeFileSync(this.busTokenPath, `${tokens.admin}\n`, { encoding: 'utf8', mode: 0o600 })

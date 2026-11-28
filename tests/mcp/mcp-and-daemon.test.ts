@@ -1226,4 +1226,53 @@ describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
     await activeDaemon.stop()
     expect(fs.existsSync(tokenPath)).toBe(false)
   })
+
+  it('persists runtime/bus-auth.json across daemon restarts so surviving pane tokens stay valid', async () => {
+    const host = new FakeTerminalHost()
+    daemon = new FamlrDaemon({
+      famlrHome: temporaryDirectory,
+      host,
+      evalWindowMs: 10,
+      passIntervalMs: 5000,
+    })
+    await daemon.start()
+
+    const busAuthPath = path.join(temporaryDirectory, 'runtime', 'bus-auth.json')
+    expect(fs.existsSync(busAuthPath)).toBe(true)
+    expect(fs.statSync(busAuthPath).mode & 0o777).toBe(0o600)
+
+    const tokenPath = path.join(temporaryDirectory, 'runtime', 'bus.token')
+    const adminToken = fs.readFileSync(tokenPath, 'utf8').trim()
+    const persisted = JSON.parse(fs.readFileSync(busAuthPath, 'utf8')) as { admin: string, executor: string }
+    expect(persisted.admin).toBe(adminToken)
+    expect(persisted.executor.length).toBeGreaterThanOrEqual(16)
+    expect(persisted.executor).not.toBe(adminToken)
+
+    const firstDaemon = daemon
+    daemon = undefined
+    await firstDaemon.stop()
+
+    expect(fs.existsSync(tokenPath)).toBe(false)
+    expect(fs.existsSync(busAuthPath)).toBe(true)
+
+    daemon = new FamlrDaemon({
+      famlrHome: temporaryDirectory,
+      host,
+      evalWindowMs: 10,
+      passIntervalMs: 5000,
+    })
+    await daemon.start()
+
+    const adminClient = new BusClient(daemon.socketPath, { token: adminToken })
+    const status = await adminClient.rpc<{ status: string }>({ method: 'daemonStatus' })
+    expect(status.status).toBe('ok')
+
+    const executorClient = new BusClient(daemon.socketPath, { token: persisted.executor })
+    const hookResult = await executorClient.rpc<{ ok: boolean }>({
+      method: 'hookEvent',
+      event: { agentName: 'worker-nonexistent', event: 'stop' },
+    })
+    expect(hookResult.ok).toBe(true)
+    await expect(executorClient.rpc({ method: 'daemonStatus' })).rejects.toThrow(/not authorized/)
+  })
 })
