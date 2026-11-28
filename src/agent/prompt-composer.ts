@@ -128,6 +128,22 @@ function renderPolicySection(
   return lines.join('\n')
 }
 
+function renderExecutorPolicySection(
+  policy: PolicyConfig,
+  sources?: SourceRecord[],
+): string {
+  const lines: string[] = [
+    '## Policy Constraints (from SQLite PolicyConfig)',
+    `- paused: ${policy.paused}`,
+    `- maxWorkers: ${policy.maxWorkers}`,
+    renderQuietHours(policy.quietHours),
+    ...renderEnabledSourceSummaries(sources),
+    ...renderPolicyRules(policy.rules),
+  ]
+
+  return lines.join('\n')
+}
+
 function listWikiSlugs(directoryPath: string): string[] {
   try {
     const entries = fs.readdirSync(directoryPath, { withFileTypes: true })
@@ -148,27 +164,21 @@ function listWikiSlugs(directoryPath: string): string[] {
 }
 
 /**
- * Scans `<wikiDir>/wiki/projects`, `<wikiDir>/wiki/topics`, and `<wikiDir>/wiki/goals` for existing
- * markdown pages and renders a compact index so agents reuse existing slugs instead of creating duplicates.
+ * Scans `<wikiDir>/wiki/{projects,people,topics,goals}` for existing markdown pages
+ * and renders a compact index so agents reuse existing slugs instead of creating duplicates.
  */
 export function renderWikiIndex(wikiDirectory: string): string {
-  const projects = listWikiSlugs(path.join(wikiDirectory, 'wiki', 'projects'))
-  const topics = listWikiSlugs(path.join(wikiDirectory, 'wiki', 'topics'))
-  const goals = listWikiSlugs(path.join(wikiDirectory, 'wiki', 'goals'))
-  if (projects.length === 0 && topics.length === 0 && goals.length === 0) {
+  const categories = ['projects', 'people', 'topics', 'goals'] as const
+  const entries = categories
+    .map(category => ({ category, slugs: listWikiSlugs(path.join(wikiDirectory, 'wiki', category)) }))
+    .filter(entry => entry.slugs.length > 0)
+  if (entries.length === 0) {
     return ''
   }
-  const lines = ['## Wiki Index']
-  if (projects.length > 0) {
-    lines.push(`- projects: ${projects.join(', ')}`)
-  }
-  if (topics.length > 0) {
-    lines.push(`- topics: ${topics.join(', ')}`)
-  }
-  if (goals.length > 0) {
-    lines.push(`- goals: ${goals.join(', ')}`)
-  }
-  return lines.join('\n')
+  return [
+    '## Wiki Index',
+    ...entries.map(entry => `- ${entry.category}: ${entry.slugs.join(', ')}`),
+  ].join('\n')
 }
 
 function renderWikiIdentity(wikiDirectory: string): string {
@@ -180,16 +190,16 @@ function renderWikiIdentity(wikiDirectory: string): string {
   if (identity)
     sections.push(`## Identity\n${identity}`)
   if (user)
-    sections.push(`## Owner\n${user}`)
+    sections.push(`## Owner (USER.md)\n${user}`)
   if (memory)
     sections.push(`## Memory\n${memory}`)
   return sections.join('\n\n')
 }
 
-function findPromptsDirectory(): string | undefined {
+function findPackageAssetDirectory(directoryName: string): string | undefined {
   let directory = import.meta.dirname
   for (let index = 0; index < 5; index += 1) {
-    const candidate = path.join(directory, 'prompts')
+    const candidate = path.join(directory, directoryName)
     if (fs.existsSync(candidate)) {
       return candidate
     }
@@ -198,7 +208,7 @@ function findPromptsDirectory(): string | undefined {
       break
     directory = parent
   }
-  const cwdCandidate = path.resolve(process.cwd(), 'prompts')
+  const cwdCandidate = path.resolve(process.cwd(), directoryName)
   return fs.existsSync(cwdCandidate) ? cwdCandidate : undefined
 }
 
@@ -208,18 +218,19 @@ function resolveDefaultPrompt(filename: string, fallback: string, overridePath?:
     if (custom)
       return custom
   }
-  const promptsDirectory = findPromptsDirectory()
+  const promptsDirectory = findPackageAssetDirectory('prompts')
   const repoPrompt = promptsDirectory === undefined ? '' : readOptionalFile(path.join(promptsDirectory, filename))
   return repoPrompt || fallback
 }
 
 function renderWorkspacePaths(wikiDirectory: string, famlrHome?: string): string {
   const home = famlrHome ?? path.dirname(wikiDirectory)
+  const skillsDirectory = findPackageAssetDirectory('skills')
   return [
     '## Workspace Paths',
     `- wikiDir: ${wikiDirectory}`,
     `- sourcesDir: ${path.join(home, 'sources')}`,
-    `- workflowsDir: ${path.join(home, 'workflows')}`,
+    ...(skillsDirectory === undefined ? [] : [`- skillsDir: ${skillsDirectory}`]),
   ].join('\n')
 }
 
@@ -269,7 +280,7 @@ export function composeExecutorPrompt(
   const paths = renderWorkspacePaths(wikiDirectory, options?.famlrHome)
   const wiki = renderWikiIdentity(wikiDirectory)
   const wikiIndex = renderWikiIndex(wikiDirectory)
-  const policyText = renderPolicySection(policy, options?.sources)
+  const policyText = renderExecutorPolicySection(policy, options?.sources)
   const ticketSection = [
     '## Assigned Ticket',
     `- ticketId: ${ticket.id}`,
