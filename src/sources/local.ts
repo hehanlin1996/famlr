@@ -1,6 +1,7 @@
 import type { BusClient } from '../bus/client.ts'
 import type { OutboxRow } from '../store/index.ts'
 import { randomUUID } from 'node:crypto'
+import { sleep } from '../shared/runtime.ts'
 
 export interface SendLocalMessageOptions {
   threadId?: string
@@ -15,10 +16,6 @@ export interface LocalOutboxDrainerOptions {
   timeoutMs?: number
   pollIntervalMs?: number
   stopOnFirstReply?: boolean
-}
-
-async function sleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms))
 }
 
 /**

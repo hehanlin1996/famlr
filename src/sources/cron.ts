@@ -8,7 +8,7 @@ import { promisify } from 'node:util'
 import { CronExpressionParser } from 'cron-parser'
 import { z } from 'zod'
 import { BusClient } from '../bus/client.ts'
-import { pruneExpiredAttachments } from '../daemon/attachments-retention.ts'
+import { pruneExpiredAttachments } from '../shared/runtime.ts'
 import { DEFAULT_MEMORY_UPKEEP_PROMPT, isInQuietHours } from '../store/index.ts'
 
 const execFileAsync = promisify(execFile)

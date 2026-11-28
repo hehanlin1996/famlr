@@ -2,34 +2,37 @@ import type { DriverKind } from '../agent/driver.ts'
 import type { HookEvent } from '../agent/session-manager.ts'
 import type { TerminalHost } from '../agent/terminal-host.ts'
 import type { BusAuthTokens } from '../bus/server.ts'
-import type { ChannelReference, DomainEvent } from '../core/index.ts'
+import type { ChannelReference, DomainEvent, Goal } from '../core/index.ts'
 import type { PolicyConfig, SourceRecord, SqliteStore } from '../store/index.ts'
 import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
-import { AgyDriver, asDriverKind, ClaudeDriver, CodexDriver, resolveExecutorModel } from '../agent/driver.ts'
+import {
+  AgyDriver,
+  asDriverKind,
+  ClaudeDriver,
+  CodexDriver,
+  resolveExecutorModel,
+  validateExecutorRouteDriver,
+} from '../agent/driver.ts'
 import { SessionManager } from '../agent/session-manager.ts'
 import { HerdrHost } from '../agent/terminal-host.ts'
 import { BusServer } from '../bus/server.ts'
-import { Engine, logStderr } from '../core/index.ts'
+import { buildPolicyView, Engine, logStderr } from '../core/index.ts'
+import { isProcessAlive, pruneExpiredAttachments } from '../shared/runtime.ts'
 import {
-  buildPolicyView,
   cascadeDisableGoalSources,
   DurableOutbox,
   EffectsQueue,
   openSqliteStore,
-
   PolicyConfigSchema,
-
 } from '../store/index.ts'
 import { SourceSupervisor } from '../supervisor/supervisor.ts'
-import { pruneExpiredAttachments } from './attachments-retention.ts'
 import { noticeFromDomainEvent } from './notices.ts'
 
-export { pruneExpiredAttachments } from './attachments-retention.ts'
-export type { PruneExpiredAttachmentsOptions } from './attachments-retention.ts'
+export { pruneExpiredAttachments, type PruneExpiredAttachmentsOptions } from '../shared/runtime.ts'
 
 export interface FamlrDaemonOptions {
   famlrHome?: string
@@ -50,16 +53,30 @@ export interface FamlrDaemonOptions {
   onDomainEvent?: (event: DomainEvent) => void
 }
 
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0)
-    return false
-  try {
-    process.kill(pid, 0)
-    return true
+function ensureGoalWikiFile(wikiDirectory: string | undefined, goal: Goal): void {
+  if (wikiDirectory === undefined || wikiDirectory === '') {
+    return
   }
-  catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  const targetPath = path.join(wikiDirectory, goal.wikiPath)
+  if (fs.existsSync(targetPath)) {
+    return
   }
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true })
+  const content = [
+    `# ${goal.title}`,
+    '',
+    `- Goal ID: ${goal.id}`,
+    `- Status: ${goal.status}`,
+    `- Created: ${goal.createdAt}`,
+    '',
+    '## Objective',
+    '',
+    '## Acceptance / Stop Conditions',
+    '',
+    '## Progress Log',
+    '',
+  ].join('\n')
+  fs.writeFileSync(targetPath, content, 'utf8')
 }
 
 function removeStaleLockFile(lockPath: string): void {
@@ -412,13 +429,15 @@ export class FamlrDaemon {
     getPolicyView: () => ReturnType<typeof buildPolicyView>
   }): BusServer {
     const { store, outbox, engineReference, supervisor, sessionManager, getPolicyView } = arguments_
+    const wikiDirectory = this.opts.wikiDir ?? path.join(this.famlrHome, 'wiki')
     return new BusServer({
       store,
       outbox,
       engine: engineReference,
-      wikiDir: this.opts.wikiDir ?? path.join(this.famlrHome, 'wiki'),
       policyView: getPolicyView,
-      detectInstalledDrivers: this.opts.detectInstalledDrivers,
+      validateRouteDriver: (driver, policy) =>
+        validateExecutorRouteDriver(driver, policy, this.opts.detectInstalledDrivers),
+      ensureGoalWikiFile: goal => ensureGoalWikiFile(wikiDirectory, goal),
       unlinkStaleSocket: true,
       authTokens: this.authTokens,
       onPolicyOrSourcesChanged: () => {

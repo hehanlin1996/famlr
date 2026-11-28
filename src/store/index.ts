@@ -29,7 +29,6 @@ export {
   AdmissionCellSchema,
   type AdmissionRow,
   AdmissionRowSchema,
-  buildPolicyView,
   BUILTIN_TRUSTED_SOURCES,
   type ExecutorDriverPolicy,
   ExecutorDriverPolicySchema,
@@ -59,4 +58,13 @@ export {
   SqliteStore,
   type StoreQueries,
 } from './store.ts'
+export {
+  queryTrace,
+  type TraceEffectItem,
+  type TraceEntry,
+  type TraceLatency,
+  type TraceOutboxItem,
+  type TraceReport,
+  type TraceTicketSummary,
+} from './trace.ts'
 export { type VersionEntry, Versions, type VersionsOptions } from './versions.ts'

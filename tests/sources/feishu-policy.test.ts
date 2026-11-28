@@ -2,6 +2,7 @@ import type { SourceRecord } from '../../src/store/index.ts'
 import fs from 'node:fs'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { buildPolicyView } from '../../src/core/index.ts'
 import {
   isFeishuOwner,
   renderFeishuPromptSummary,
@@ -9,7 +10,7 @@ import {
   resolveFeishuGroupScope,
   resolveFeishuScope,
 } from '../../src/sources/feishu-policy.ts'
-import { buildPolicyView, PolicyConfigSchema } from '../../src/store/index.ts'
+import { PolicyConfigSchema } from '../../src/store/index.ts'
 
 describe('feishu-policy & generic source adapter decoupling', () => {
   it('resolves Feishu direct messages, named chats, allowedChats, and otherChats', () => {

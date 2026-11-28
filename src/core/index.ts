@@ -50,6 +50,14 @@ export {
   type WorkerReport,
 } from './model.ts'
 export type { EngineConfig, EnqueueForEvalOptions, PartDependencies, UpdateDispositionOptions } from './part.ts'
+export {
+  buildPolicyView,
+  BUILTIN_TRUSTED_SOURCES,
+  evaluateGate,
+  isBuiltinTrustedSource,
+  isInQuietHours,
+  revalidateMandate,
+} from './policy.ts'
 export type {
   AssessorPort,
   Candidate,
