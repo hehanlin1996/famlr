@@ -5,11 +5,11 @@ Ticket, worker, and drivers lets a user submit a multi-step task that `famlr-mai
 ## Sub-features
 
 - `ticket-accept` creates a `Ticket` and immediately returns an acknowledgement.
-- `worker-isolation` launches `worker-<ticketId>` in `$FAMLR_HOME/work/<ticketId>-<slug>`.
+- `worker-isolation` launches `worker-<ticketId>` in `$FAMLR_HOME/work/<ticketId>-<slug>` with `FAMLR_ROLE=executor`, `FAMLR_TICKET_ID=<ticketId>`, and an `executor` `FAMLR_BUS_TOKEN` (restricting MCP to `famlr_report`, `famlr_ack`, `famlr_subscription` without `unsubscribe`, and rejecting privileged RPCs with `403`).
 - `concurrent-chat` answers a second unrelated `famlr send` while the worker is still running.
-- `mid-turn-followup` queues a same-thread follow-up while the worker is actively running (`deliver.queued` with `state=working` in `daemon.log`) and delivers it into the worker session once the turn settles instead of dropping it.
+- `mid-turn-followup` queues a same-thread follow-up while the worker is actively running (`deliver.queued` with `state=working` in `daemon.log`) and merges metadata/attachments across batched inputs (`resolveTriggerMeta`) into the worker session once the turn settles.
 - `driver-observability` records chosen driver, pane metadata, `daemon.log` `ticket.start`, and `famlr trace` driver fields (`v0.4`).
-- `repo-worktree-isolation` resolves repository aliases from `USER.md` (`## Repositories`), creates an isolated `git worktree` + `famlr/<ticketId>-<slug>` branch, keeps the main repo working tree clean, pushes and opens a Draft PR (never auto-merging), and removes the temporary worktree.
+- `repo-worktree-isolation` resolves repository aliases from `USER.md` (`## Repositories`), creates an isolated `git worktree` + `famlr/<ticketId>-<slug>` branch, keeps the main repo working tree clean, pushes and opens a VCS-agnostic Draft PR/MR (never auto-merging), supports `silent: true` for routine upkeep reports, updates `wiki/{projects,topics,goals,people}/` + `memory/`, and removes the temporary worktree.
 
 ## How to get to it (user POV)
 

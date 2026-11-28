@@ -56,7 +56,7 @@ Read [`features/README.md`](./features/README.md) first, then follow the matchin
   ```bash
   .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l1 --env /tmp/famlr-verify-<runId>/verify.env
   ```
-  Exercises `policy show/pause/resume/history/rollback 1`, `sources list/show/enable/disable/logs`, `goals list`, `trace --json`, `daemon restart` (including 7-day attachment retention pruning), `USER.md` `## Repositories` + `wiki/goals/.gitkeep`, and real `famlr-mcp` stdio JSON-RPC (`initialize` + `tools/list` including `famlr_goal`).
+  Exercises `famlr doctor --json`, `policy show/pause/(paused send trace)/resume/history/rollback 1`, `sources list/show/enable/disable/logs`, `goals list`, `trace --json`, `daemon restart` (including 7-day attachment retention pruning), `! -d workflows`, `0o600` `famlr.sock`/`runtime/bus.token`, `USER.md` `## Repositories` + `wiki/wiki/goals/.gitkeep`, `famlr-mcp --home` (8 tools + `executor` 3-tool/ticket-pinning isolation), and `BusServer` `401`/`403` auth gates.
 
 - **L2 — Real Herdr + Real Agent E2E (default `agy` + `gemini-4-hydrogen-medium`):**
   Configure the isolated policy to use `agy` (or override with `VERIFY_DRIVER` / `VERIFY_MODEL` for `codex`/`claude` spot checks):

@@ -184,8 +184,27 @@ cmd_smoke_l1() {
   local out_dir="$EVIDENCE_DIR/l1"
   mkdir -p "$out_dir"
 
+  famlr --home "$FAMLR_HOME" doctor --json >"$out_dir/famlr-doctor.json"
+  node --input-type=module -e '
+    import fs from "node:fs";
+    const doc = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    if (!doc.ok || !doc.optional?.home?.initialized || !doc.optional?.daemon?.running) {
+      throw new Error("Unexpected famlr doctor output: " + JSON.stringify(doc));
+    }
+  ' "$out_dir/famlr-doctor.json"
+
   famlr --home "$FAMLR_HOME" policy show >"$out_dir/policy-show-initial.json"
   famlr --home "$FAMLR_HOME" policy pause >"$out_dir/policy-pause.json"
+  famlr --home "$FAMLR_HOME" send "paused check" --thread verify-pause-1 --no-wait >"$out_dir/paused-send.json"
+  famlr --home "$FAMLR_HOME" trace --json >"$out_dir/trace-paused.json"
+  node --input-type=module -e '
+    import fs from "node:fs";
+    const trace = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const serialized = JSON.stringify(trace);
+    if (!serialized.includes("paused")) {
+      throw new Error("Expected paused gate trace entry, got: " + serialized.slice(0, 400));
+    }
+  ' "$out_dir/trace-paused.json"
 
   # Seed expired + current attachment dirs to verify 7-day retention pruning on daemon restart
   local old_att="$FAMLR_HOME/attachments/2000-01-01/om_old"
@@ -199,6 +218,19 @@ cmd_smoke_l1() {
   famlr --home "$FAMLR_HOME" daemon status >"$out_dir/daemon-status-after-restart.json"
   if [[ -d "$FAMLR_HOME/attachments/2000-01-01" || ! -f "$today_att/new.png" ]]; then
     echo "ERROR: attachment 7-day retention pruning failed on daemon restart" >&2
+    exit 1
+  fi
+
+  if [[ -d "$FAMLR_HOME/workflows" ]]; then
+    echo "ERROR: obsolete workflows directory should not be created" >&2
+    exit 1
+  fi
+
+  local sock_mode token_mode
+  sock_mode="$(stat -c '%a' "$FAMLR_HOME/famlr.sock")"
+  token_mode="$(stat -c '%a' "$FAMLR_HOME/runtime/bus.token")"
+  if [[ "$sock_mode" != "600" || "$token_mode" != "600" ]]; then
+    echo "ERROR: expected 600 perms on famlr.sock ($sock_mode) and runtime/bus.token ($token_mode)" >&2
     exit 1
   fi
 
@@ -219,36 +251,92 @@ cmd_smoke_l1() {
   famlr --home "$FAMLR_HOME" trace --json >"$out_dir/trace.json"
   famlr --home "$FAMLR_HOME" logs --lines 50 >"$out_dir/logs-tail.txt" 2>&1 || true
 
+  # Verify famlr-mcp --home flag, executor 3-tool isolation + ticketId pinning, and BusServer 401/403 gates
   node --input-type=module -e '
     import { spawn } from "node:child_process";
     import fs from "node:fs";
-    const child = spawn("famlr-mcp", [], {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, FAMLR_HOME: process.argv[1] },
-    });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
-    child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
-    const reqs = [
+    import http from "node:http";
+
+    async function callMcp(args, envOverrides, reqs) {
+      const cleanEnv = { ...process.env, ...envOverrides };
+      if (envOverrides.FAMLR_HOME === undefined) delete cleanEnv.FAMLR_HOME;
+      if (envOverrides.FAMLR_SOCKET === undefined) delete cleanEnv.FAMLR_SOCKET;
+      const child = spawn("famlr-mcp", args, {
+        stdio: ["pipe", "pipe", "pipe"],
+        env: cleanEnv,
+      });
+      let stdout = "";
+      let stderr = "";
+      child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+      child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+      for (const r of reqs) {
+        child.stdin.write(JSON.stringify(r) + "\n");
+      }
+      const lastId = reqs[reqs.length - 1].id;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (stdout.includes(`"id":${lastId}`)) break;
+        await new Promise(r => setTimeout(r, 50));
+      }
+      child.stdin.end();
+      child.kill("SIGTERM");
+      return { stdout, stderr };
+    }
+
+    const famlrHome = process.argv[1];
+    const adminRes = await callMcp(["--home", famlrHome], {}, [
       { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "verify-famlr", version: "1.0.0" } } },
       { jsonrpc: "2.0", id: 2, method: "notifications/initialized", params: {} },
       { jsonrpc: "2.0", id: 3, method: "tools/list", params: {} },
-    ];
-    for (const r of reqs) {
-      child.stdin.write(JSON.stringify(r) + "\n");
+    ]);
+    if (!adminRes.stdout.includes("\"id\":1") || !adminRes.stdout.includes("\"id\":3") || !adminRes.stdout.includes("famlr_route") || !adminRes.stdout.includes("famlr_goal")) {
+      throw new Error("Unexpected famlr-mcp --home output: stdout=" + adminRes.stdout + " stderr=" + adminRes.stderr);
     }
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline) {
-      if (stdout.includes("\"id\":3")) break;
-      await new Promise(r => setTimeout(r, 50));
+
+    const execRes = await callMcp(["--home", famlrHome], { FAMLR_ROLE: "executor", FAMLR_TICKET_ID: "ticket-pin-1" }, [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "verify-famlr", version: "1.0.0" } } },
+      { jsonrpc: "2.0", id: 2, method: "notifications/initialized", params: {} },
+      { jsonrpc: "2.0", id: 3, method: "tools/list", params: {} },
+      { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "famlr_subscription", arguments: { action: "unsubscribe", threadKey: "t1" } } },
+      { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "famlr_report", arguments: { ticketId: "ticket-other", state: "ready", summary: "spoof" } } },
+    ]);
+    const lines = execRes.stdout.trim().split("\n").map(l => JSON.parse(l));
+    const listMsg = lines.find(m => m.id === 3);
+    const toolNames = (listMsg?.result?.tools ?? []).map(t => t.name).sort();
+    if (JSON.stringify(toolNames) !== JSON.stringify(["famlr_ack", "famlr_report", "famlr_subscription"])) {
+      throw new Error("Expected 3 executor tools, got: " + JSON.stringify(toolNames));
     }
-    child.stdin.end();
-    child.kill("SIGTERM");
-    if (!stdout.includes("\"id\":1") || !stdout.includes("\"id\":3") || !stdout.includes("famlr_route") || !stdout.includes("famlr_goal")) {
-      throw new Error("Unexpected famlr-mcp output: stdout=" + stdout + " stderr=" + stderr);
+    const unsubMsg = lines.find(m => m.id === 4);
+    const spoofMsg = lines.find(m => m.id === 5);
+    if (!unsubMsg?.result?.isError || !spoofMsg?.result?.isError) {
+      throw new Error("Expected executor unsubscribe and cross-ticket spoof to fail: " + execRes.stdout);
     }
-    fs.writeFileSync(process.argv[2], stdout, "utf8");
+
+    function postRpc(body, token) {
+      return new Promise((resolve, reject) => {
+        const headers = { "content-type": "application/json" };
+        if (token) headers.authorization = `Bearer ${token}`;
+        const req = http.request({ socketPath: `${famlrHome}/famlr.sock`, path: "/v1/rpc", method: "POST", headers }, (res) => {
+          let data = "";
+          res.on("data", c => { data += c; });
+          res.on("end", () => resolve({ status: res.statusCode, body: data }));
+        });
+        req.on("error", reject);
+        req.end(JSON.stringify(body));
+      });
+    }
+
+    const unauth = await postRpc({ method: "daemonStatus" });
+    if (unauth.status !== 401) {
+      throw new Error("Expected HTTP 401 for unauthenticated bus RPC, got: " + JSON.stringify(unauth));
+    }
+    const adminToken = fs.readFileSync(`${famlrHome}/runtime/bus.token`, "utf8").trim();
+    const missingActor = await postRpc({ method: "policyAction", action: "stopTicket", ticketId: "t_missing" }, adminToken);
+    if (missingActor.status !== 403) {
+      throw new Error("Expected HTTP 403 for stopTicket without actor, got: " + JSON.stringify(missingActor));
+    }
+
+    fs.writeFileSync(process.argv[2], adminRes.stdout, "utf8");
   ' "$FAMLR_HOME" "$out_dir/mcp-tools.jsonl"
 
   echo "SMOKE_L1_OK evidence=$out_dir"
@@ -305,7 +393,7 @@ if [[ "$cmd" == "im" && "$sub" == "+messages-resources-download" ]]; then
   printf '{"code":0,"data":{}}\n'
   exit 0
 fi
-if [[ "$cmd" == "im" && "$sub" == "+messages-search" ]]; then
+if [[ "$cmd" == "im" && ( "$sub" == "+messages-search" || "$sub" == "+chat-messages-list" ) ]]; then
   printf '{"code":0,"data":{"items":[]}}\n'
   exit 0
 fi
@@ -348,7 +436,7 @@ EOF
       const imgAtt = attachments.find(a => (a.sourceMeta?.fileKey ?? a.fileKey) === "img_l3a_1");
       const bigAtt = attachments.find(a => (a.sourceMeta?.fileKey ?? a.fileKey) === "file_l3a_big_1");
       const hasImageLocal = Boolean(imgAtt?.localPath && fs.existsSync(imgAtt.localPath));
-      const hasBigPending = Boolean(bigAtt?.pendingDownload === true && !bigAtt?.localPath);
+      const hasBigPending = Boolean(bigAtt?.pendingDownload === true && !bigAtt?.localPath && typeof bigAtt?.downloadHint === "string" && bigAtt.downloadHint.includes("lark-cli"));
       if (hasEcho) process.exit(2);
       if (hasOwner && hasImageLocal && hasBigPending) process.exit(0);
       process.exit(1);
@@ -454,7 +542,7 @@ cmd_smoke_v05_goals() {
     db.close();
   ' "$FAMLR_HOME/state.db" "$goal_id"
 
-  FAMLR_HOME="$FAMLR_HOME" famlr internal source-cron >/dev/null || true
+  famlr --home "$FAMLR_HOME" internal source-cron >/dev/null
 
   node --input-type=module -e '
     import { DatabaseSync } from "node:sqlite";

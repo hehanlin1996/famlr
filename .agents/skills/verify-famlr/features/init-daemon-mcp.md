@@ -4,17 +4,19 @@ Init, daemon, and MCP lets a user initialize an isolated `famlr` home directory,
 
 ## Sub-features
 
-- `init-home` creates `wiki/` (Git-backed, including `USER.md` with `## Repositories` and `wiki/wiki/goals/.gitkeep`), `state.db` (`policy` rev 1 + default `sources` + `goals` table), and runtime directories.
-- `daemon-lifecycle` starts, reports status, restarts, stops cleanly via `famlr.lock`/`famlr.sock`, and prunes `attachments/YYYY-MM-DD/` older than 7 days on startup.
-- `mcp-stdio` starts `famlr-mcp` (configured via `FAMLR_HOME` / `FAMLR_SOCKET` env vars) over stdio JSON-RPC and exposes `famlr_route`, `famlr_reply`, `famlr_report`, `famlr_ack`, `famlr_subscription`, `famlr_query`, `famlr_configure`, and `famlr_goal`.
+- `init-home` creates `wiki/` (Git-backed, including `USER.md` with `## Repositories` and `wiki/wiki/goals/.gitkeep`, with no obsolete `workflows/` dir), `state.db` (`policy` rev 1 + default `sources` + `goals` table), and runtime directories (`skillsDir` surfaced in prompt workspace paths).
+- `env-doctor` checks core dependencies (`node >= 24`, `node:sqlite`, `git`, `herdr`, `famlr-mcp`) and reports optional drivers (`claude`, `codex`, `agy`), `lark-cli`, and workspace/daemon status via `famlr doctor [--json]`.
+- `daemon-lifecycle` starts, reports status, restarts, stops cleanly via `famlr.lock`/`famlr.sock` (`0o600`), generates `admin`/`executor` Bus bearer tokens (`runtime/bus.token` at `0o600`, `401`/`403` enforcement), and prunes `attachments/YYYY-MM-DD/` older than 7 days on startup.
+- `mcp-stdio` starts `famlr-mcp` (via `--home`/`--socket` CLI flags or `FAMLR_HOME`/`FAMLR_SOCKET` env vars) over stdio JSON-RPC; exposes all 8 tools to `main`/`cli`, while `FAMLR_ROLE=executor` is restricted to `famlr_report`, `famlr_ack`, and `famlr_subscription` (no `unsubscribe`, `ticketId` pinned to `FAMLR_TICKET_ID`).
 - `trace-and-logs` returns structured JSON trace records and recent daemon logs.
 
 ## How to get to it (user POV)
 
 - Run `famlr --home "$FAMLR_HOME" init --owner-open-id ou_verify_owner`.
+- Run `famlr --home "$FAMLR_HOME" doctor [--json]`.
 - Run `famlr --home "$FAMLR_HOME" daemon <start | status | restart | stop>`.
 - Run `famlr --home "$FAMLR_HOME" trace --json` and `famlr --home "$FAMLR_HOME" logs --lines 50`.
-- Run `FAMLR_HOME="$FAMLR_HOME" famlr-mcp` over stdio JSON-RPC.
+- Run `famlr-mcp --home "$FAMLR_HOME"` (or with `FAMLR_HOME="$FAMLR_HOME"`) over stdio JSON-RPC.
 
 ## Driving it with verify-famlr.sh
 
@@ -25,11 +27,11 @@ Preconditions:
 
 - **Run L1 smoke.** Execute `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l1 --env "$VERIFY_ENV_FILE"`. Exit code is `0` and stdout prints `SMOKE_L1_OK`.
 - **Verify daemon restart and attachment pruning.** Inspect `$EVIDENCE_DIR/l1/daemon-status-after-restart.json` (`"running": true` and live PID) and confirm `attachments/2000-01-01` was pruned while today's attachment remains.
-- **Verify MCP handshake and tool list.** Inspect `$EVIDENCE_DIR/l1/mcp-tools.jsonl`. Both `"id":1` (`initialize`) and `"id":3` (`tools/list` containing `famlr_route` and `famlr_goal`) are present.
+- **Verify MCP handshake, role isolation, and Bus auth.** Inspect `$EVIDENCE_DIR/l1/mcp-tools.jsonl` (8 tools via `famlr-mcp --home "$FAMLR_HOME"`). `smoke-l1` also verifies `famlr doctor --json`, `! -d "$FAMLR_HOME/workflows"`, `0o600` perms on `famlr.sock`/`runtime/bus.token`, `FAMLR_ROLE=executor` 3-tool isolation + `ticketId` pinning, and `401`/`403` Bus auth gates.
 - **Verify bare-OS installer (Docker).** Run `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-docker-install` to confirm `scripts/install.sh` bootstraps Node 24, `pnpm`, `herdr`, and `famlr` shims on a clean `ubuntu:24.04` image (`DOCKER_INSTALL_VERIFY_OK`).
 - **Capture snapshot.** Run `.agents/skills/verify-famlr/scripts/verify-famlr.sh capture-evidence --env "$VERIFY_ENV_FILE"`. `$EVIDENCE_DIR/snapshot/state-summary.json` confirms `versions >= 1`, `sources >= 3`, and `goals >= 0`.
 
 ## Gotchas
 
-- `famlr-mcp` reads `FAMLR_HOME` and `FAMLR_SOCKET` from environment variables and ignores `--home` CLI flags.
+- `famlr-mcp` parses `--home` and `--socket` CLI flags (taking precedence over `FAMLR_HOME` and `FAMLR_SOCKET`) and reads `<socketDir>/runtime/bus.token` when `FAMLR_BUS_TOKEN` is unset.
 - Do not skip `pnpm build` after editing `src/`; `VERIFY_BIN` symlinks directly to `dist/`.
