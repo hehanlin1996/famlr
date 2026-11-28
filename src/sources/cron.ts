@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url'
 import { CronExpressionParser } from 'cron-parser'
 import { z } from 'zod'
 import { BusClient } from '../bus/client.ts'
+import { pruneExpiredAttachments } from '../daemon/attachments-retention.ts'
 import { DEFAULT_MEMORY_UPKEEP_PROMPT, isInQuietHours } from '../store/index.ts'
 
 export const CronJobSpecSchema = z
@@ -346,7 +347,11 @@ async function loadActiveCronState(
  * coalescing missed ticks within `catchUpWindowMs` to at most one trigger per job,
  * respecting policy `quietHours`, and persisting per-job cursors in `sources/cron/cursor`.
  */
-export async function runCronTick(client: BusClient, now: Date = new Date()): Promise<number> {
+export async function runCronTick(
+  client: BusClient,
+  now: Date = new Date(),
+  famlrHome?: string,
+): Promise<number> {
   const state = await loadActiveCronState(client)
   if (!state) {
     return 0
@@ -365,6 +370,10 @@ export async function runCronTick(client: BusClient, now: Date = new Date()): Pr
 
   if (triggersToEmit.length > 0) {
     await client.submitTriggers(triggersToEmit)
+    const hasMemoryUpkeep = triggersToEmit.some(t => t.meta?.jobId === DEFAULT_MEMORY_UPKEEP_JOB.id)
+    if (hasMemoryUpkeep && famlrHome !== undefined && famlrHome !== '') {
+      pruneExpiredAttachments(famlrHome, { nowMs: now.getTime() })
+    }
   }
   if (isCursorChanged) {
     await client.setCursor('cron', nextCursor)
@@ -378,13 +387,14 @@ export async function runCronTick(client: BusClient, now: Date = new Date()): Pr
  */
 export async function runCronSourceCli(argv: string[] = process.argv.slice(2)): Promise<number> {
   const socketIndex = argv.indexOf('--socket')
+  const famlrHome = process.env.FAMLR_HOME ?? path.join(process.env.HOME ?? '.', '.famlr')
   const socketPath
     = (socketIndex === -1 ? undefined : argv[socketIndex + 1])
       ?? process.env.FAMLR_SOCKET
-      ?? path.join(process.env.FAMLR_HOME ?? path.join(process.env.HOME ?? '.', '.famlr'), 'famlr.sock')
+      ?? path.join(famlrHome, 'famlr.sock')
 
   const client = new BusClient(socketPath)
-  return runCronTick(client)
+  return runCronTick(client, new Date(), famlrHome)
 }
 
 const isDirectExecution
