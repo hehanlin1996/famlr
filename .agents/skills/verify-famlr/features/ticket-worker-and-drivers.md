@@ -9,6 +9,7 @@ Ticket, worker, and drivers lets a user submit a multi-step task that `famlr-mai
 - `concurrent-chat` answers a second unrelated `famlr send` while the worker is still running.
 - `mid-turn-followup` queues a same-thread follow-up while the worker is actively running (`deliver.queued` with `state=working` in `daemon.log`) and delivers it into the worker session once the turn settles instead of dropping it.
 - `driver-observability` records chosen driver, pane metadata, `daemon.log` `ticket.start`, and `famlr trace` driver fields (`v0.4`).
+- `repo-worktree-isolation` resolves repository aliases from `USER.md` (`## Repositories`), creates an isolated `git worktree` + `famlr/<ticketId>-<slug>` branch, keeps the main repo working tree clean, pushes and opens a Draft PR (never auto-merging), and removes the temporary worktree.
 
 ## How to get to it (user POV)
 

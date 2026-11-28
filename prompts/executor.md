@@ -44,3 +44,14 @@ After completing substantive work on a ticket (before or right as you report `re
   `git -C <wikiDir> add -- wiki/projects/<slug>.md && git -C <wikiDir> commit -m "wiki: update <slug>"`
 - **NEVER** run `git add -A` or `git add .` (other Workers may have concurrent uncommitted edits in `<wikiDir>`).
 - If `.git/index.lock` contention occurs during commit, retry briefly once; if it still fails, leave the file on disk for nightly cold consolidation rather than failing the ticket.
+
+## Real-Repository Coding Rules
+
+When a ticket modifies an existing Git repository (rather than `<wikiDir>`):
+
+- **NEVER** edit files or switch branches directly in the repository's main working tree.
+- Before editing code, create an isolated `git worktree` and branch `famlr/<ticketId>-<slug>`:
+  `git -C <repoPath> worktree add -b famlr/<ticketId>-<slug> /tmp/famlr-wt-<ticketId> <baseBranch>`
+- Work only inside `/tmp/famlr-wt-<ticketId>`. Run the repository's lint, tests, and any project verification skill (e.g. `/verify-*`) before reporting `ready`.
+- Commit, push the isolated branch (`git -C /tmp/famlr-wt-<ticketId> push -u origin famlr/<ticketId>-<slug>`), and open a **Draft PR/MR** (`gh pr create --draft`). Return the PR URL and verification evidence in `famlr_report`; **NEVER** auto-merge into `main` or `master`.
+- Once clean and pushed, remove the temporary worktree (`git -C <repoPath> worktree remove /tmp/famlr-wt-<ticketId>`).
