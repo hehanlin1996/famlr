@@ -3,34 +3,39 @@ import { HerdrHost } from '../../src/agent/terminal-host.ts'
 
 describe('herdrHost.getAgentInfo', () => {
   it('parses Herdr 0.9.5 agent get JSON fields (agent_status, agent, agent_session.value)', async () => {
+    const recordedCalls: string[][] = []
     const host = new HerdrHost({
       sessionName: 'test-session',
-      exec: async () => ({
-        stdout: JSON.stringify({
-          id: 'cli:agent:get',
-          result: {
-            agent: {
-              agent: 'agy',
-              agent_session: {
+      exec: async (_command, arguments_) => {
+        recordedCalls.push(arguments_)
+        return {
+          stdout: JSON.stringify({
+            id: 'cli:agent:get',
+            result: {
+              agent: {
                 agent: 'agy',
-                kind: 'id',
-                source: 'herdr:antigravity_cli',
-                value: '24d9426d-8961-4466-901d-463d68bfdd22',
+                agent_session: {
+                  agent: 'agy',
+                  kind: 'id',
+                  source: 'herdr:antigravity_cli',
+                  value: '24d9426d-8961-4466-901d-463d68bfdd22',
+                },
+                agent_status: 'working',
+                cwd: '/var/lib/famlr/work',
+                name: 'worker-ticket_1',
+                pane_id: 'w1:p0',
               },
-              agent_status: 'working',
-              cwd: '/var/lib/famlr/work',
-              name: 'worker-ticket_1',
-              pane_id: 'w1:p0',
             },
-          },
-          type: 'agent_info',
-        }),
-        stderr: '',
-        exitCode: 0,
-      }),
+            type: 'agent_info',
+          }),
+          stderr: '',
+          exitCode: 0,
+        }
+      },
     })
 
     const info = await host.getAgentInfo('worker-ticket_1')
+    expect(recordedCalls.every(arguments_ => !arguments_.includes('--json'))).toBe(true)
     expect(info).toBeDefined()
     expect(info?.paneId).toBe('w1:p0')
     expect(info?.agentName).toBe('worker-ticket_1')
