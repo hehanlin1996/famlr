@@ -12,8 +12,9 @@ Subcommands:
   launch             Create isolated FAMLR_HOME/VERIFY_BIN/EVIDENCE_DIR, init & start daemon
   doctor             Read-only isolation and health check
   configure-agy      Add a policy revision setting VERIFY_DRIVER (default: agy) and VERIFY_MODEL (default: gemini-4-hydrogen-medium)
-  smoke-l1           Run 0-token L1 compiled CLI + Bus + famlr-mcp stdio JSON-RPC smoke
+  smoke-l1           Run 0-token L1 compiled CLI + Bus + famlr-mcp stdio JSON-RPC + retention smoke
   smoke-l3a-feishu   Run automated Feishu source smoke with a temporary mock lark-cli shim
+  smoke-v05-goals    Run 0-token v0.5 Goal, probeCommand, and cascade-closeout smoke
   capture-evidence   Snapshot daemon.log, trace, CLI views, and state.db into EVIDENCE_DIR
   cleanup            Stop isolated daemon & Herdr session, delete temp dirs, preserve EVIDENCE_DIR
 EOF
@@ -184,8 +185,26 @@ cmd_smoke_l1() {
 
   famlr --home "$FAMLR_HOME" policy show >"$out_dir/policy-show-initial.json"
   famlr --home "$FAMLR_HOME" policy pause >"$out_dir/policy-pause.json"
+
+  # Seed expired + current attachment dirs to verify 7-day retention pruning on daemon restart
+  local old_att="$FAMLR_HOME/attachments/2000-01-01/om_old"
+  local today_att
+  today_att="$FAMLR_HOME/attachments/$(date -u +%F)/om_today"
+  mkdir -p "$old_att" "$today_att"
+  printf 'old' >"$old_att/old.png"
+  printf 'new' >"$today_att/new.png"
+
   famlr --home "$FAMLR_HOME" daemon restart >"$out_dir/daemon-restart.json"
   famlr --home "$FAMLR_HOME" daemon status >"$out_dir/daemon-status-after-restart.json"
+  if [[ -d "$FAMLR_HOME/attachments/2000-01-01" || ! -f "$today_att/new.png" ]]; then
+    echo "ERROR: attachment 7-day retention pruning failed on daemon restart" >&2
+    exit 1
+  fi
+
+  grep -q '## Repositories' "$FAMLR_HOME/wiki/USER.md"
+  test -f "$FAMLR_HOME/wiki/wiki/goals/.gitkeep"
+  famlr --home "$FAMLR_HOME" goals list >"$out_dir/goals-list.json"
+
   famlr --home "$FAMLR_HOME" policy resume >"$out_dir/policy-resume.json"
   famlr --home "$FAMLR_HOME" policy history >"$out_dir/policy-history.json"
   famlr --home "$FAMLR_HOME" policy rollback 1 >"$out_dir/policy-rollback.json"
@@ -202,9 +221,9 @@ cmd_smoke_l1() {
   node --input-type=module -e '
     import { spawn } from "node:child_process";
     import fs from "node:fs";
-    const child = spawn("famlr-mcp", ["--home", process.argv[1]], {
+    const child = spawn("famlr-mcp", [], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: process.env,
+      env: { ...process.env, FAMLR_HOME: process.argv[1] },
     });
     let stdout = "";
     let stderr = "";
@@ -225,7 +244,7 @@ cmd_smoke_l1() {
     }
     child.stdin.end();
     child.kill("SIGTERM");
-    if (!stdout.includes("\"id\":1") || !stdout.includes("\"id\":3") || !stdout.includes("famlr_route")) {
+    if (!stdout.includes("\"id\":1") || !stdout.includes("\"id\":3") || !stdout.includes("famlr_route") || !stdout.includes("famlr_goal")) {
       throw new Error("Unexpected famlr-mcp output: stdout=" + stdout + " stderr=" + stderr);
     }
     fs.writeFileSync(process.argv[2], stdout, "utf8");
@@ -361,6 +380,116 @@ EOF
   echo "SMOKE_L3A_FEISHU_OK evidence=$out_dir"
 }
 
+cmd_smoke_v05_goals() {
+  assert_isolated
+  local out_dir="$EVIDENCE_DIR/v05-goals"
+  mkdir -p "$out_dir"
+
+  # 1. Create a Goal via real famlr-mcp famlr_goal tool
+  node --input-type=module -e '
+    import { spawn } from "node:child_process";
+    import fs from "node:fs";
+    const child = spawn("famlr-mcp", [], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: { ...process.env, FAMLR_HOME: process.argv[1] },
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+    child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+    const reqs = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "verify-famlr", version: "1.0.0" } } },
+      { jsonrpc: "2.0", id: 2, method: "notifications/initialized", params: {} },
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "famlr_goal", arguments: { action: "create", slug: "verify-goal", title: "Verify Goal" } } },
+    ];
+    for (const r of reqs) {
+      child.stdin.write(JSON.stringify(r) + "\n");
+    }
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (stdout.includes("\"id\":3")) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    child.stdin.end();
+    child.kill("SIGTERM");
+    if (!stdout.includes("verify-goal")) {
+      throw new Error("famlr_goal create failed: stdout=" + stdout + " stderr=" + stderr);
+    }
+    fs.writeFileSync(process.argv[2], stdout, "utf8");
+  ' "$FAMLR_HOME" "$out_dir/mcp-goal-create.jsonl"
+
+  test -f "$FAMLR_HOME/wiki/wiki/goals/verify-goal.md"
+  famlr --home "$FAMLR_HOME" goals show verify-goal >"$out_dir/goal-show-active.json"
+
+  # 2. Seed silent & hit probeCommand heartbeat jobs linked to goalId and run source-cron
+  local goal_id
+  goal_id="$(node -e 'const g = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(g.id ?? g.goal?.id ?? "");' "$out_dir/goal-show-active.json")"
+  if [[ -z "$goal_id" ]]; then
+    echo "ERROR: failed to read goal_id from goal-show-active.json" >&2
+    exit 1
+  fi
+
+  node --input-type=module -e '
+    import { DatabaseSync } from "node:sqlite";
+    const db = new DatabaseSync(process.argv[1]);
+    const goalId = process.argv[2];
+    const row = db.prepare("SELECT payload FROM sources WHERE id = ?").get("cron");
+    const src = JSON.parse(String(row.payload));
+    const jobs = Array.isArray(src.config?.jobs) ? src.config.jobs : [];
+    jobs.push(
+      { id: "verify-probe-silent", kind: "heartbeat", enabled: true, intervalMs: 1000, prompt: "silent probe", respectQuietHours: false, probeCommand: "printf SILENT", meta: { goalId } },
+      { id: "verify-probe-hit", kind: "heartbeat", enabled: true, intervalMs: 1000, prompt: "hit probe", respectQuietHours: false, probeCommand: "printf '\''probe hit ok'\''", meta: { goalId } }
+    );
+    src.config = { ...(src.config ?? {}), jobs };
+    src.cursor = {
+      ...(src.cursor ?? {}),
+      jobs: {
+        ...(src.cursor?.jobs ?? {}),
+        "verify-probe-silent": { lastTriggeredAt: "2020-01-01T00:00:00.000Z" },
+        "verify-probe-hit": { lastTriggeredAt: "2020-01-01T00:00:00.000Z" },
+      },
+    };
+    db.prepare("UPDATE sources SET payload = ? WHERE id = ?").run(JSON.stringify(src), "cron");
+    db.close();
+  ' "$FAMLR_HOME/state.db" "$goal_id"
+
+  FAMLR_HOME="$FAMLR_HOME" famlr internal source-cron >/dev/null || true
+
+  node --input-type=module -e '
+    import { DatabaseSync } from "node:sqlite";
+    import fs from "node:fs";
+    const db = new DatabaseSync(process.argv[1], { readOnly: true });
+    const rows = db.prepare("SELECT id, source, payload FROM triggers WHERE source = ?").all("cron");
+    db.close();
+    const parsed = rows.map(r => JSON.parse(String(r.payload)));
+    const hasSilent = parsed.some(p => p.meta?.jobId === "verify-probe-silent");
+    const hit = parsed.find(p => p.meta?.jobId === "verify-probe-hit");
+    if (hasSilent) throw new Error("SILENT probeCommand unexpectedly emitted a trigger");
+    if (!hit || !String(hit.text ?? "").includes("[Probe output]") || !String(hit.text ?? "").includes("probe hit ok")) {
+      throw new Error("Hit probeCommand trigger missing [Probe output]: " + JSON.stringify(parsed));
+    }
+    fs.writeFileSync(process.argv[2], JSON.stringify(parsed, null, 2), "utf8");
+  ' "$FAMLR_HOME/state.db" "$out_dir/probe-triggers.json"
+
+  # 3. Cascade closeout via famlr goals close
+  famlr --home "$FAMLR_HOME" goals close verify-goal --cancel >"$out_dir/goal-close.json"
+  node --input-type=module -e '
+    import { DatabaseSync } from "node:sqlite";
+    const db = new DatabaseSync(process.argv[1], { readOnly: true });
+    const goalRow = db.prepare("SELECT status FROM goals WHERE slug = ?").get("verify-goal");
+    const cronRow = db.prepare("SELECT payload FROM sources WHERE id = ?").get("cron");
+    db.close();
+    if (goalRow?.status !== "cancelled") throw new Error("Expected cancelled goal, got " + JSON.stringify(goalRow));
+    const jobs = JSON.parse(String(cronRow.payload)).config?.jobs ?? [];
+    for (const jobId of ["verify-probe-silent", "verify-probe-hit"]) {
+      const j = jobs.find(item => item.id === jobId);
+      if (!j || j.enabled !== false) throw new Error("Expected cascaded disabled job for " + jobId);
+    }
+  ' "$FAMLR_HOME/state.db"
+
+  echo "SMOKE_V05_GOALS_OK evidence=$out_dir"
+}
+
 cmd_capture_evidence() {
   assert_isolated
   local snap_dir="$EVIDENCE_DIR/snapshot"
@@ -371,6 +500,7 @@ cmd_capture_evidence() {
   famlr --home "$FAMLR_HOME" policy show >"$snap_dir/policy-show.json" 2>&1 || true
   famlr --home "$FAMLR_HOME" sources list >"$snap_dir/sources-list.json" 2>&1 || true
   famlr --home "$FAMLR_HOME" tickets list >"$snap_dir/tickets-list.json" 2>&1 || true
+  famlr --home "$FAMLR_HOME" goals list >"$snap_dir/goals-list.json" 2>&1 || true
   herdr --session "$FAMLR_HERDR_SESSION" agent list >"$snap_dir/herdr-agents.txt" 2>&1 || true
   git -C "$FAMLR_HOME/wiki" status -sb >"$snap_dir/wiki-status.txt" 2>&1 || true
   git -C "$FAMLR_HOME/wiki" diff >"$snap_dir/wiki-diff.txt" 2>&1 || true
@@ -379,7 +509,7 @@ cmd_capture_evidence() {
     import { DatabaseSync } from "node:sqlite";
     import fs from "node:fs";
     const db = new DatabaseSync(process.argv[1], { readOnly: true });
-    const tables = ["triggers", "decisions", "tickets", "outbox", "sources", "versions"];
+    const tables = ["triggers", "decisions", "tickets", "goals", "outbox", "sources", "versions"];
     const counts = {};
     for (const t of tables) {
       counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM ${t}`).get().c;
@@ -422,6 +552,7 @@ case "$subcommand" in
   configure-agy) cmd_configure_agy ;;
   smoke-l1) cmd_smoke_l1 ;;
   smoke-l3a-feishu) cmd_smoke_l3a_feishu ;;
+  smoke-v05-goals) cmd_smoke_v05_goals ;;
   capture-evidence) cmd_capture_evidence ;;
   cleanup) cmd_cleanup ;;
   -h|--help|help) usage ;;
