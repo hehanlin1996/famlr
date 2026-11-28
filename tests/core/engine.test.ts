@@ -16,6 +16,7 @@ import { Engine } from '../../src/core/engine.ts'
 import { DomainError } from '../../src/core/errors.ts'
 import { key, threadKey } from '../../src/core/ids.ts'
 import { MemoryRepositories } from '../../src/core/memory-repo.ts'
+import { buildPolicyView, PolicyConfigSchema } from '../../src/store/index.ts'
 
 function makePolicyMock(options?: {
   paused?: () => boolean
@@ -761,5 +762,99 @@ describe('engine core state machine', () => {
     h.engine.report(ticketId, { state: 'ready', summary: 'Done', at: h.now() })
     h.engine.receive(makeTrigger({ id: key('feishu', 'inh_2_f2'), text: 'One more thing', at: '2026-11-26T10:03:00.000Z' }))
     expect(h.repo.tickets.get(ticketId)!.assignments[3]).toMatchObject({ driver: 'agy', model: 'gemini-3' })
+  })
+
+  it('18. preserves auto mode when an unaddressed owner followup is handed back from a thread ticket under acceptMode observe', () => {
+    const policyConfig = PolicyConfigSchema.parse({
+      ownerOpenId: 'owner',
+      acceptMode: 'observe',
+      rules: [],
+    })
+    const sources = new Map([
+      ['feishu', {
+        id: 'feishu',
+        title: 'Feishu',
+        kind: 'daemon' as const,
+        command: '',
+        mode: 'auto' as const,
+        enabled: true,
+        config: {
+          chats: {
+            oc_group_1: { mode: 'all_messages' as const },
+          },
+        },
+      }],
+    ])
+    const policyView = buildPolicyView(policyConfig, sources)
+    const h = makeHarness({
+      sourceMode: policyView.sourceMode,
+      resolveScope: policyView.resolveScope,
+      gate: policyView.gate,
+      admitsInferred: policyView.admitsInferred,
+      revalidate: policyView.revalidate,
+      evalWindowMs: 50,
+    })
+
+    // 1. Owner @mentions bot in group chat -> creates Ticket 1
+    const first = makeTrigger({
+      id: key('feishu', 'hb_1'),
+      addressed: 'mention',
+      threads: [{ source: 'feishu', id: 'oc_group_1:om_root_1' }],
+      channel: { source: 'feishu', thread: { source: 'feishu', id: 'oc_group_1:om_root_1' } },
+      meta: { chatId: 'oc_group_1', chatType: 'group', direct: false },
+      text: '@bot Analyze alarms',
+    })
+    h.engine.receive(first)
+    h.advance(50)
+    h.engine.evaluateDue()
+    const dec1 = h.engine.decide(first.id, { kind: 'accept', title: 'Alarms', scope: 'Analyze' })
+    expect(dec1.kind).toBe('accept')
+    const ticket1Id = dec1.ticketId!
+    h.engine.assignmentStarted(ticket1Id, h.started[0].assignmentId)
+
+    // 2. Owner replies in the same thread WITHOUT @mention -> routed to Ticket 1, then handed back
+    const followup = makeTrigger({
+      id: key('feishu', 'hb_2'),
+      addressed: undefined,
+      threads: [{ source: 'feishu', id: 'oc_group_1:om_root_1' }],
+      channel: { source: 'feishu', thread: { source: 'feishu', id: 'oc_group_1:om_root_1' } },
+      meta: { chatId: 'oc_group_1', chatType: 'group', direct: false },
+      text: 'Also add Grafana patrol',
+      at: '2026-11-26T10:01:00.000Z',
+    })
+    h.engine.receive(followup)
+    expect(h.delivered.some(d => d.ticketId === ticket1Id)).toBe(true)
+
+    h.engine.handback(ticket1Id, followup.id, 'Unrelated new patrol task')
+    h.advance(50)
+    h.engine.evaluateDue()
+
+    const dec2 = h.engine.decide(followup.id, {
+      kind: 'accept',
+      title: 'Grafana patrol',
+      scope: 'Add patrol',
+      acknowledgement: '收到，已创建巡检任务',
+    })
+    expect(dec2.kind).toBe('accept')
+    expect(dec2.ticketId).toBeDefined()
+    expect(dec2.ticketId).not.toBe(ticket1Id)
+    expect(h.outboxMessages.some(m => m.ticketId === dec2.ticketId && m.kind === 'ack')).toBe(true)
+
+    // 3. Contrast: unaddressed owner message in a brand-new thread with no own tickets still stays observe/would_accept
+    const unrelated = makeTrigger({
+      id: key('feishu', 'hb_3'),
+      addressed: undefined,
+      threads: [{ source: 'feishu', id: 'oc_group_1:om_root_2' }],
+      channel: { source: 'feishu', thread: { source: 'feishu', id: 'oc_group_1:om_root_2' } },
+      meta: { chatId: 'oc_group_1', chatType: 'group', direct: false },
+      text: 'Random group chatter',
+      at: '2026-11-26T10:02:00.000Z',
+    })
+    h.engine.receive(unrelated)
+    h.advance(50)
+    h.engine.evaluateDue()
+    const dec3 = h.engine.decide(unrelated.id, { kind: 'accept', title: 'Should observe', scope: 'Observe' })
+    expect(dec3.kind).toBe('would_accept')
+    expect(dec3.ticketId).toBeUndefined()
   })
 })
