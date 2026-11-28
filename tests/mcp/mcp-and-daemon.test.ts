@@ -17,7 +17,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { validateExecutorRouteDriver } from '../../src/agent/driver.ts'
 import { BusClient, BusError } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
-import { goalsList, goalsShow, goalsUpdateStatus, runInternalCommand } from '../../src/cli/commands.ts'
+import { goalsList, goalsShow, goalsUpdateStatus, runInternalCommand } from '../../src/cli/commands/index.ts'
 import { buildPolicyView, Engine } from '../../src/core/index.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
 import { resolveMcpConnectionOptions } from '../../src/mcp/config.ts'
@@ -344,6 +344,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
       policy: {
         ownerOpenId: 'ou_123',
         maxWorkers: 4,
+        sourceCrudApproval: 'auto',
       },
     })
     expect(daemon.store.policyVersions.revision()).toBe(initialRevision + 1)
@@ -534,7 +535,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     const mcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
     await mcp.callTool('famlr_configure', {
       target: 'policy',
-      policy: { ownerOpenId: 'ou_owner' },
+      policy: { ownerOpenId: 'ou_owner', sourceCrudApproval: 'auto' },
     })
     await mcp.callTool('famlr_configure', {
       target: 'source',
@@ -690,6 +691,10 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
       mcp.notify('notifications/initialized')
 
       // Add a failing daemon source via famlr_configure so policy.reload + SourceSupervisor logs fire
+      await mcp.callTool('famlr_configure', {
+        target: 'policy',
+        policy: { sourceCrudApproval: 'auto' },
+      })
       const childScript = String.raw`process.stderr.write('child stderr line\n'); process.exit(2)`
       await mcp.callTool('famlr_configure', {
         target: 'source',
@@ -1294,7 +1299,7 @@ describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
     await daemon.start()
 
     const client = new BusClient(daemon.socketPath)
-    daemon.store.policyVersions.save(PolicyConfigSchema.parse({ ownerOpenId: 'ou_owner' }), 'test')
+    daemon.store.policyVersions.save(PolicyConfigSchema.parse({ ownerOpenId: 'ou_owner', sourceCrudApproval: 'auto' }), 'test')
     await client.rpc({
       method: 'configure',
       target: 'source',
@@ -1369,7 +1374,7 @@ describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
     await daemon.start()
 
     const client = new BusClient(daemon.socketPath)
-    daemon.store.policyVersions.save(PolicyConfigSchema.parse({ ownerOpenId: 'ou_owner' }), 'test')
+    daemon.store.policyVersions.save(PolicyConfigSchema.parse({ ownerOpenId: 'ou_owner', sourceCrudApproval: 'auto' }), 'test')
     await client.rpc({
       method: 'configure',
       target: 'source',

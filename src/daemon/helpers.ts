@@ -1,11 +1,16 @@
-import type { SessionManager } from '../agent/session-manager.ts'
+import type { SessionManager } from '../agent/session/index.ts'
+import type { TerminalHost } from '../agent/terminal-host.ts'
+import type { FamlrConfig } from '../config/index.ts'
 import type { ChannelReference, DomainEvent, Engine, Goal } from '../core/index.ts'
+import type { PluginRegistry } from '../plugins/index.ts'
 import type { PolicyConfig, SourceRecord, SqliteStore } from '../store/index.ts'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { asDriverKind, resolveExecutorModel } from '../agent/driver.ts'
+import { HerdrHost, TmuxHost } from '../agent/terminal-host.ts'
 import { buildPolicyView, logStderr } from '../core/index.ts'
+import { TerminalHostKind } from '../shared/constants.ts'
 import { isProcessAlive } from '../shared/runtime.ts'
 import { EffectsQueue, PolicyConfigSchema } from '../store/index.ts'
 
@@ -133,17 +138,22 @@ export function findEarliestEvalDeadlineMs(store: SqliteStore): number {
   return earliestMs
 }
 
+const EVENT_EVAL_STARTED = 'eval.started'
+const EVENT_EVAL_DECIDED = 'eval.decided'
+const EVENT_GOAL_AUTO_PAUSED = 'goal.auto_paused'
+const EFFECT_MAIN_NOTICE = 'main.notice'
+
 export function logDomainEvent(event: DomainEvent, getPolicy: () => PolicyConfig): void {
-  if (event.type === 'eval.started') {
-    logStderr('daemon', 'eval.started', {
+  if (event.type === EVENT_EVAL_STARTED) {
+    logStderr('daemon', EVENT_EVAL_STARTED, {
       evalId: event.evalId,
       threadKey: event.threadKey,
       triggers: event.triggerIds.length,
     })
     return
   }
-  if (event.type === 'eval.decided') {
-    logStderr('daemon', 'eval.decided', {
+  if (event.type === EVENT_EVAL_DECIDED) {
+    logStderr('daemon', EVENT_EVAL_DECIDED, {
       evalId: event.evalId,
       decisionId: event.decisionId,
       kind: event.kind,
@@ -170,8 +180,8 @@ export function logDomainEvent(event: DomainEvent, getPolicy: () => PolicyConfig
     })
     return
   }
-  if (event.type === 'goal.auto_paused') {
-    logStderr('daemon', 'goal.auto_paused', {
+  if (event.type === EVENT_GOAL_AUTO_PAUSED) {
+    logStderr('daemon', EVENT_GOAL_AUTO_PAUSED, {
       goalId: event.goalId,
       slug: event.slug,
       consecutiveFailures: event.consecutiveFailures,
@@ -219,41 +229,80 @@ export function createEngineProxy(getEngine: () => Engine): ConstructorParameter
 export function resolveDefaultBlockedAlertChannel(
   store: SqliteStore,
   getPolicy: () => PolicyConfig,
+  famlrConfig?: FamlrConfig,
 ): ChannelReference | undefined {
-  const feishuSource = store.sources.get('feishu')
-  if (!feishuSource || !feishuSource.enabled) {
+  if (famlrConfig?.alertChannel) {
+    const { source, threadId, meta } = famlrConfig.alertChannel
+    return {
+      source,
+      thread: { source, id: threadId },
+      ...(meta && { meta }),
+    }
+  }
+  const enabledWithOwner = store.sources.list().find(source =>
+    source.enabled && typeof source.config?.ownerOpenId === 'string' && source.config.ownerOpenId !== '',
+  )
+  const fallbackSource = enabledWithOwner ?? store.sources.list().find(source => source.enabled && source.id === 'feishu')
+  if (!fallbackSource) {
     return undefined
   }
-  const configOwner = typeof feishuSource.config?.ownerOpenId === 'string' ? feishuSource.config.ownerOpenId : ''
+  const configOwner = typeof fallbackSource.config?.ownerOpenId === 'string' ? fallbackSource.config.ownerOpenId : ''
   const ownerOpenId = configOwner === '' ? getPolicy().ownerOpenId : configOwner
   if (ownerOpenId === '') {
     return undefined
   }
   return {
-    source: 'feishu',
-    thread: { source: 'feishu', id: ownerOpenId },
+    source: fallbackSource.id,
+    thread: { source: fallbackSource.id, id: ownerOpenId },
     meta: { ownerOpenId },
   }
 }
 
 export function runCrashRecoverySweep(store: SqliteStore): void {
-  const nowMs = Date.now()
-  const nowIso = new Date(nowMs).toISOString()
-  store.atomic(() => {
-    store.db
-      .prepare('UPDATE effects SET state = \'waiting\', updated_at = ? WHERE state = \'running\'')
-      .run(nowMs)
-    store.db
-      .prepare('UPDATE outbox SET status = \'pending\', updated_at = ? WHERE status = \'sending\'')
-      .run(nowIso)
-  })
+  store.recoverInflight()
+}
+
+export function createTerminalHostForConfig(options: {
+  famlrHome: string
+  config?: FamlrConfig
+  registry?: PluginRegistry
+  herdrSession?: string
+  defaultCwd: string
+}): TerminalHost {
+  const hostId = options.config?.terminalHost ?? TerminalHostKind.Herdr
+  const factory = options.registry?.getTerminalHostFactory(hostId)
+  if (factory && options.config) {
+    return factory({ famlrHome: options.famlrHome, config: options.config, pluginConfig: {} })
+  }
+  if (hostId === TerminalHostKind.Tmux) {
+    return new TmuxHost({ sessionName: options.herdrSession, defaultCwd: options.defaultCwd })
+  }
+  return new HerdrHost({ sessionName: options.herdrSession, defaultCwd: options.defaultCwd })
+}
+
+export function buildDaemonStatusPayload(options: {
+  famlrHome: string
+  socketPath: string
+  store: SqliteStore
+  slots: unknown
+}): Record<string, unknown> {
+  return {
+    status: 'ok',
+    pid: process.pid,
+    famlrHome: options.famlrHome,
+    socketPath: options.socketPath,
+    policyRevision: options.store.policyVersions.revision(),
+    sources: options.store.sources.list().length,
+    activeTickets: options.store.query.tickets({ ended: false }).total,
+    slots: options.slots,
+  }
 }
 
 export function createEffectsQueue(store: SqliteStore): EffectsQueue {
   const effects = new EffectsQueue(store, {
     onDead: (event) => {
-      if (event.kind !== 'main.notice') {
-        effects.enqueue('main.notice', `dead-effect:${event.id}`, {
+      if (event.kind !== EFFECT_MAIN_NOTICE) {
+        effects.enqueue(EFFECT_MAIN_NOTICE, `dead-effect:${event.id}`, {
           text: `Effect ${event.kind} (${event.key}) permanently failed after ${event.attempts} attempts: ${event.error}`,
         })
       }

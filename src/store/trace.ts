@@ -3,7 +3,10 @@ import type { OutboxStatus } from './outbox.ts'
 import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { DecisionKindValue } from '../shared/constants.ts'
 import { key } from '../shared/ids.ts'
+
+const QUERY_TICKET_PAYLOAD_SQL = 'SELECT payload FROM tickets WHERE id = ?'
 
 export interface TraceOutboxItem {
   id: string
@@ -167,7 +170,7 @@ function queryTriggersById(database: DatabaseSync, id: string): RawTriggerRow[] 
   }
 
   const ticketRow = database
-    .prepare('SELECT payload FROM tickets WHERE id = ?')
+    .prepare(QUERY_TICKET_PAYLOAD_SQL)
     .get(id) as { payload: string } | undefined
   if (ticketRow) {
     return queryTriggersForTicket(database, JSON.parse(ticketRow.payload) as Ticket)
@@ -262,7 +265,7 @@ function summarizeTicket(ticket: Ticket): TraceTicketSummary {
 
 function loadTickets(database: DatabaseSync, ticketIds: string[]): TraceTicketSummary[] {
   const summaries: TraceTicketSummary[] = []
-  const statement = database.prepare('SELECT payload FROM tickets WHERE id = ?')
+  const statement = database.prepare(QUERY_TICKET_PAYLOAD_SQL)
   for (const ticketId of ticketIds) {
     const row = statement.get(ticketId) as { payload: string } | undefined
     if (row) {
@@ -403,8 +406,8 @@ function computeLatency(
   decision: Decision | undefined,
   outbox: TraceOutboxItem[],
 ): TraceLatency {
-  const primaryOutbox = outbox.find(item => item.kind === 'direct_reply' || item.kind === 'result') ?? outbox[0]
-  const sentOutbox = outbox.find(item => item.status === 'sent' && (item.kind === 'direct_reply' || item.kind === 'result'))
+  const primaryOutbox = outbox.find(item => item.kind === DecisionKindValue.DirectReply || item.kind === 'result') ?? outbox[0]
+  const sentOutbox = outbox.find(item => item.status === 'sent' && (item.kind === DecisionKindValue.DirectReply || item.kind === 'result'))
     ?? outbox.find(item => item.status === 'sent')
 
   return {
@@ -458,6 +461,19 @@ function buildTraceEntry(database: DatabaseSync, row: RawTriggerRow): TraceEntry
 }
 
 /**
+ * Queries an open SQLite database connection for trace entries matching an optional id.
+ */
+export function queryTraceOnDatabase(database: DatabaseSync, options: { id?: string, limit?: number } = {}): TraceEntry[] {
+  const limit = Math.max(1, Math.floor(options.limit ?? 10))
+  const rows = options.id !== undefined && options.id !== ''
+    ? queryTriggersById(database, options.id)
+    : (database
+        .prepare('SELECT id, source, external_id, at, payload, disposition FROM triggers ORDER BY at DESC LIMIT ?')
+        .all(limit) as unknown as RawTriggerRow[])
+  return rows.map(row => buildTraceEntry(database, row))
+}
+
+/**
  * Queries `state.db` in read-only mode to correlate triggers, decisions, tickets, outbox, effects, and notices.
  * Returns `exists: false` without creating a database file if `state.db` is missing.
  */
@@ -467,18 +483,12 @@ export function queryTrace(options: { famlrHome: string, id?: string, limit?: nu
     return { exists: false, dbPath: databasePath, traces: [] }
   }
 
-  const limit = Math.max(1, Math.floor(options.limit ?? 10))
   const database = new DatabaseSync(databasePath, { readOnly: true })
   try {
-    const rows = options.id !== undefined && options.id !== ''
-      ? queryTriggersById(database, options.id)
-      : (database
-          .prepare('SELECT id, source, external_id, at, payload, disposition FROM triggers ORDER BY at DESC LIMIT ?')
-          .all(limit) as unknown as RawTriggerRow[])
     return {
       exists: true,
       dbPath: databasePath,
-      traces: rows.map(row => buildTraceEntry(database, row)),
+      traces: queryTraceOnDatabase(database, options),
     }
   }
   finally {

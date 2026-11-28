@@ -70,12 +70,14 @@ export async function policyRollback(famlrHome: string, revision: number): Promi
   return withStore(famlrHome, store => store.policyVersions.rollback(revision, `cli:rollback:${revision}`))
 }
 
+const FAMLR_LOCK_FILENAME = 'famlr.lock'
+
 export async function daemonStatus(famlrHome: string): Promise<Record<string, unknown>> {
   const rpcResponse = await tryBusRpc<Record<string, unknown>>(famlrHome, { method: 'daemonStatus' })
   if (rpcResponse)
     return { running: true, ...rpcResponse }
 
-  const lockPath = path.join(famlrHome, 'famlr.lock')
+  const lockPath = path.join(famlrHome, FAMLR_LOCK_FILENAME)
   let pid: number | undefined
   if (fs.existsSync(lockPath)) {
     const raw = Number(fs.readFileSync(lockPath, 'utf8').trim())
@@ -142,7 +144,7 @@ export async function daemonStartBackground(famlrHome: string, cliEntryPath: str
 }
 
 export async function daemonStop(famlrHome: string): Promise<{ stopped: boolean, pid?: number }> {
-  const lockPath = path.join(famlrHome, 'famlr.lock')
+  const lockPath = path.join(famlrHome, FAMLR_LOCK_FILENAME)
   if (!fs.existsSync(lockPath)) {
     return { stopped: false }
   }

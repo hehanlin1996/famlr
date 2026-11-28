@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { formatDoctorReport, runDoctor, runDoctorCommand } from '../../src/cli/commands.ts'
+import { formatDoctorReport, runDoctor, runDoctorCommand } from '../../src/cli/commands/index.ts'
 
 const temporaryDirectories: string[] = []
 

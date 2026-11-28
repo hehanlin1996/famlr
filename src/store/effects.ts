@@ -1,16 +1,10 @@
 import type { SqliteStore } from './store.ts'
+import { Later as LaterToken } from '../shared/later.ts'
 import { logStderr } from '../shared/log.ts'
 
-/**
- * Deferral token returned or thrown by an effect handler to reschedule without counting a failure.
- */
-export class Later {
-  readonly delayMs?: number
+export { Later } from '../shared/later.ts'
 
-  constructor(delayMs?: number) {
-    this.delayMs = delayMs
-  }
-}
+const REQUEUE_WAITING_EFFECT_SQL = 'UPDATE effects SET state = \'waiting\', available_at = ?, updated_at = ? WHERE id = ?'
 
 export interface EffectContext {
   id: number
@@ -75,11 +69,11 @@ export class EffectsQueue {
   }
 
   private recordEffectFailure(row: EffectRow, handler: RegisteredHandler, error: unknown): void {
-    if (error instanceof Later) {
+    if (error instanceof LaterToken) {
       const delayMs = error.delayMs ?? handler.baseDelayMs
       const ts = this.now()
       this.store.db
-        .prepare('UPDATE effects SET state = \'waiting\', available_at = ?, updated_at = ? WHERE id = ?')
+        .prepare(REQUEUE_WAITING_EFFECT_SQL)
         .run(ts + delayMs, ts, row.id)
       return
     }
@@ -126,11 +120,11 @@ export class EffectsQueue {
         attempts: row.attempts,
       })
 
-      if (result === Later || result instanceof Later) {
-        const delayMs = result instanceof Later ? (result.delayMs ?? handler.baseDelayMs) : handler.baseDelayMs
+      if (result === LaterToken || result instanceof LaterToken) {
+        const delayMs = result instanceof LaterToken ? (result.delayMs ?? handler.baseDelayMs) : handler.baseDelayMs
         const ts = this.now()
         this.store.db
-          .prepare('UPDATE effects SET state = \'waiting\', available_at = ?, updated_at = ? WHERE id = ?')
+          .prepare(REQUEUE_WAITING_EFFECT_SQL)
           .run(ts + delayMs, ts, row.id)
         return
       }

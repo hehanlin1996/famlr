@@ -3,7 +3,8 @@ import type { Reason, ReasonCode } from '../domain/reasons.ts'
 import type { PartDependencies } from './part.ts'
 import type { Replies } from './replies.ts'
 import type { Tickets } from './tickets.ts'
-import { key } from '../domain/ids.ts'
+import { DecisionKindValue } from '../../shared/constants.ts'
+import { key } from '../../shared/ids.ts'
 import { effectiveModeForTrigger, updateDisposition } from './part.ts'
 
 export type DecisionOutcome
@@ -181,7 +182,7 @@ function guardInferredOutcome(options: {
   if (strength !== 'inferred') {
     return undefined
   }
-  if (outcome.kind === 'direct_reply') {
+  if (outcome.kind === DecisionKindValue.DirectReply) {
     return {
       id: key('dec', event_.id),
       evalId: event_.id,
@@ -221,7 +222,7 @@ export function buildEvalDecision(options: {
   if (blocked) {
     return blocked
   }
-  if (outcome.kind === 'direct_reply') {
+  if (outcome.kind === DecisionKindValue.DirectReply) {
     if (trigger.channel !== undefined) {
       replies.send({
         channel: trigger.channel,

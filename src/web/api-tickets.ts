@@ -4,9 +4,9 @@ import type { PageResult, PolicyConfig, SourceRecord, TraceEntry, VersionEntry }
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import { resolveHerdrSessionName } from '../agent/terminal-host.ts'
 import { isWaitingForPerson, latestAssignment } from '../core/index.ts'
-import { queryTrace } from '../store/index.ts'
+import { GoalStatusValue } from '../shared/constants.ts'
+import { resolveHerdrSessionName } from '../shared/runtime.ts'
 import { ApiError, execCommand } from './http-utilities.ts'
 
 export interface OverviewSnapshot {
@@ -56,7 +56,7 @@ export async function buildOverview(client: BusClient): Promise<OverviewSnapshot
   ])
 
   const inboxTickets = ticketsPage.items.filter(ticket => isInboxTicket(ticket)).length
-  const pausedGoals = goalsPage.items.filter(goal => goal.status === 'paused').length
+  const pausedGoals = goalsPage.items.filter(goal => goal.status === GoalStatusValue.Paused).length
 
   return {
     daemonStatus,
@@ -120,9 +120,14 @@ async function readWorktreeDiff(famlrHome: string, ticket: Ticket): Promise<{ di
   return { diff: null, worktreePath }
 }
 
-function readTicketTraces(famlrHome: string, ticketId: string): TraceEntry[] {
+async function readTicketTraces(client: BusClient, ticketId: string): Promise<TraceEntry[]> {
   try {
-    const report = queryTrace({ famlrHome, id: ticketId, limit: 20 })
+    const report = await client.rpc<{ traces: TraceEntry[] }>({
+      method: 'query',
+      target: 'trace',
+      id: ticketId,
+      limit: 20,
+    })
     return report.traces
   }
   catch {
@@ -136,11 +141,11 @@ export async function getTicketDetail(
 ): Promise<TicketDetailResponse> {
   const { client, famlrHome, herdrSession } = context
   const ticket = await client.rpc<Ticket>({ method: 'query', target: 'ticket', id: ticketId })
-  const [terminal, worktree] = await Promise.all([
+  const [terminal, worktree, traces] = await Promise.all([
     readHerdrTerminalSnapshot(ticketId, herdrSession),
     readWorktreeDiff(famlrHome, ticket),
+    readTicketTraces(client, ticketId),
   ])
-  const traces = readTicketTraces(famlrHome, ticketId)
   return {
     ticket,
     traces,

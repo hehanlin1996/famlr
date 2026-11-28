@@ -19,7 +19,7 @@ import {
   policyRollback,
   policyShow,
   runSendCommand,
-} from '../../src/cli/commands.ts'
+} from '../../src/cli/commands/index.ts'
 import { initFamlrHome } from '../../src/cli/init.ts'
 import { queryTrace } from '../../src/cli/trace.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
@@ -380,6 +380,7 @@ describe('famlr E2E acceptance loops', () => {
       target: 'policy',
       policy: {
         acceptMode: 'auto',
+        sourceCrudApproval: 'auto',
         sourcePolicies: {
           'release-watch': {
             allowedActors: [],

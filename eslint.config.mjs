@@ -1,6 +1,27 @@
 import antfu from '@antfu/eslint-config'
 import sonarjs from 'eslint-plugin-sonarjs'
 
+const DOMAIN_ENUM_LITERAL_SELECTOR = [
+  'BinaryExpression[operator=/^(===|!==)$/]:has(> Literal[value=/^(',
+  [
+    'in_progress',
+    'waiting_approval',
+    'heartbeat',
+    'sending',
+    'achieved',
+    'cancelled',
+    'direct_reply',
+    'require_approval',
+    'on_demand',
+    'dropped',
+    'blocked',
+    'missing',
+    'paused',
+    'dead',
+  ].join('|'),
+  ')$/])',
+].join('')
+
 export default antfu(
   {
     ignores: [
@@ -49,8 +70,17 @@ export default antfu(
   },
   {
     files: ['src/**/*.ts', 'web/src/**/*.{ts,tsx}'],
+    ignores: ['src/shared/constants.ts'],
     rules: {
       'max-lines': ['error', { max: 500, skipBlankLines: true, skipComments: true }],
+      'sonarjs/no-duplicate-string': ['error', { threshold: 2 }],
+      'no-restricted-syntax': [
+        'error',
+        {
+          selector: DOMAIN_ENUM_LITERAL_SELECTOR,
+          message: 'Use domain constant objects from src/shared/constants.ts instead of raw string literals in comparisons.',
+        },
+      ],
     },
   },
   {
@@ -116,9 +146,37 @@ export default antfu(
     },
   },
   {
+    files: ['src/web/**/*.ts'],
+    rules: {
+      'ts/no-restricted-imports': ['error', {
+        patterns: [
+          {
+            group: ['../cli/*', '../../cli/*'],
+            message: 'Web layer must not import cli.',
+          },
+          {
+            group: ['../sources/*', '../../sources/*'],
+            message: 'Web layer must not import sources.',
+          },
+          {
+            group: ['../store/*', '../../store/*'],
+            allowTypeImports: true,
+            message: 'Web layer must not runtime-import store (use BusClient RPCs).',
+          },
+          {
+            group: ['../agent/*', '../../agent/*'],
+            allowTypeImports: true,
+            message: 'Web layer must not runtime-import agent.',
+          },
+        ],
+      }],
+    },
+  },
+  {
     files: ['**/*.{test,spec}.{ts,tsx,js,jsx}'],
     rules: {
       'max-lines-per-function': 'off',
+      'no-restricted-syntax': 'off',
       'sonarjs/no-duplicate-string': 'off',
       'ts/no-explicit-any': 'warn',
     },

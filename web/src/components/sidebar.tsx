@@ -4,6 +4,7 @@ import type { DaemonStatus, Lang, OverviewData, PolicyVersion, ViewId } from '..
 
 interface SidebarProperties {
   activeView: ViewId
+  isOpen?: boolean
   lang: Lang
   overview: OverviewData
   t: TranslateFunction
@@ -86,11 +87,11 @@ function DaemonFooter(properties: Readonly<{
 }
 
 export function Sidebar(properties: Readonly<SidebarProperties>): ReactElement {
-  const { activeView, lang, overview, t, onSelectView, onToggleLang, onTogglePause } = properties
+  const { activeView, isOpen = false, lang, overview, t, onSelectView, onToggleLang, onTogglePause } = properties
   const { tickets, goals, policy, daemonStatus, inboxCount } = overview
 
   return (
-    <aside className="sidebar">
+    <aside className={isOpen ? 'sidebar open' : 'sidebar'}>
       <div className="brand">
         <div className="mark">f</div>
         <span className="brand-name">famlr</span>
@@ -105,6 +106,7 @@ export function Sidebar(properties: Readonly<SidebarProperties>): ReactElement {
 
       <div className="nav-sep">{t('nav.workspace')}</div>
       <NavButton view="chat" activeView={activeView} label={t('nav.chat')} onSelect={onSelectView} />
+      <NavButton view="terminals" activeView={activeView} label={t('nav.terminals')} onSelect={onSelectView} />
       <NavButton view="wiki" activeView={activeView} label={t('nav.wiki')} onSelect={onSelectView} />
 
       <div className="nav-sep">{t('nav.system')}</div>

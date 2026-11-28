@@ -294,6 +294,22 @@ def verify_control(page: Page, out_dir: Path) -> None:
     page.screenshot(path=str(out_dir / "control.png"), full_page=True)
 
 
+def verify_terminals(page: Page, out_dir: Path) -> None:
+    page.locator('.nav-btn[data-view="terminals"]').click()
+    terminals = page.locator("#view-terminals")
+    terminals.wait_for(state="visible", timeout=8000)
+
+    lock_btn = page.locator("#terminal-lock-toggle")
+    lock_btn.wait_for(state="visible", timeout=5000)
+    if page.locator("#terminal-input-box").count() != 0:
+        raise AssertionError("Expected terminal input box to be hidden while read-only locked")
+
+    lock_btn.click()
+    page.wait_for_timeout(200)
+    lock_btn.click()
+    page.screenshot(path=str(out_dir / "terminals.png"), full_page=True)
+
+
 def verify_logs(page: Page, out_dir: Path) -> None:
     page.locator('.nav-btn[data-view="logs"]').click()
     logs = page.locator("#view-logs")
@@ -313,6 +329,43 @@ def verify_logs(page: Page, out_dir: Path) -> None:
     if not pre.inner_text().strip():
         raise AssertionError("Expected non-empty daemon log content after refresh")
     page.screenshot(path=str(out_dir / "logs.png"), full_page=True)
+
+
+def verify_mobile(browser, url: str, out_dir: Path, page_errors: list[str], console_errors: list[str]) -> None:
+    context = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True)
+    page = context.new_page()
+    page.route("**/favicon.ico", lambda route: route.fulfill(status=204, body=""))
+    page.on("pageerror", lambda err: page_errors.append(str(err)))
+    page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+    try:
+        page.goto(url, wait_until="domcontentloaded")
+        menu_btn = page.locator("#mobile-menu-btn")
+        menu_btn.wait_for(state="visible", timeout=8000)
+        if page.locator(".sidebar.open").count() != 0:
+            raise AssertionError("Expected mobile sidebar drawer to be initially closed")
+
+        menu_btn.click()
+        page.locator(".sidebar.open").wait_for(state="visible", timeout=5000)
+        page.locator("#sidebar-backdrop.open").wait_for(state="visible", timeout=5000)
+        page.screenshot(path=str(out_dir / "mobile-drawer.png"), full_page=True)
+
+        views = ["board", "inbox", "goals", "chat", "terminals", "wiki", "control", "logs"]
+        for index, view_id in enumerate(views):
+            if index > 0:
+                menu_btn.click()
+                page.locator(".sidebar.open").wait_for(state="visible", timeout=5000)
+            page.locator(f'.nav-btn[data-view="{view_id}"]').click()
+            page.locator(f"#view-{view_id}").wait_for(state="visible", timeout=8000)
+            if page.locator(".sidebar.open").count() != 0:
+                raise AssertionError(f"Expected mobile drawer to close after selecting {view_id}")
+            overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+            if overflow > 1:
+                raise AssertionError(f"Horizontal overflow {overflow}px detected on mobile view {view_id}")
+            if view_id in ("board", "terminals"):
+                page.screenshot(path=str(out_dir / f"mobile-{view_id}.png"), full_page=True)
+    finally:
+        context.close()
 
 
 def main() -> int:
@@ -349,10 +402,13 @@ def main() -> int:
             verify_chat(page, out_dir)
             verify_wiki(page, out_dir)
             verify_control(page, out_dir)
+            verify_terminals(page, out_dir)
             verify_logs(page, out_dir)
         finally:
             context.close()
-            browser.close()
+
+        verify_mobile(browser, args.url, out_dir, page_errors, console_errors)
+        browser.close()
 
     if page_errors or console_errors:
         print(f"BROWSER_ERRORS page_errors={page_errors!r} console_errors={console_errors!r}", file=sys.stderr)

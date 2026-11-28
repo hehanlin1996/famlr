@@ -82,7 +82,7 @@ Read [`features/README.md`](./features/README.md) first, then follow the matchin
   ```bash
   .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web-browser --env /tmp/famlr-verify-<runId>/verify.env
   ```
-  Seeds realistic `active` / `attention` tickets and a `paused` goal into `$FAMLR_HOME/state.db`, starts `famlr --home "$FAMLR_HOME" web start --host 127.0.0.1 --port <port>`, and drives headless `/usr/bin/google-chrome` via Playwright (`scripts/verify-web-browser.py`) across `zh-CN`/`en` i18n persistence, all 7 views (`Board`, `Inbox`, `Goals`, `Chat`, `Wiki`, `Control`, `Logs`), and the 3-layer Ticket Modal, failing on any `pageerror` or `console.error` (`SMOKE_WEB_BROWSER_OK`) and saving screenshots to `$EVIDENCE_DIR/web-browser/`.
+  Seeds realistic `active` / `attention` tickets and a `paused` goal into `$FAMLR_HOME/state.db`, starts `famlr --home "$FAMLR_HOME" web start --host 127.0.0.1 --port <port>`, and drives headless `/usr/bin/google-chrome` via Playwright (`scripts/verify-web-browser.py`) across `zh-CN`/`en` i18n persistence, all 8 views (`Board`, `Inbox`, `Goals`, `Chat`, `Terminals` with default Read-Only Lock, `Wiki`, `Control` with plugin panels, `Logs`), and the 3-layer Ticket Modal, failing on any `pageerror` or `console.error` (`SMOKE_WEB_BROWSER_OK`) and saving screenshots to `$EVIDENCE_DIR/web-browser/`.
 
 - **L3a — Automated Feishu Source (`mock lark-cli` driving real `famlr internal source-feishu`):**
   ```bash
@@ -95,6 +95,12 @@ Read [`features/README.md`](./features/README.md) first, then follow the matchin
   .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-v05-goals --env /tmp/famlr-verify-<runId>/verify.env
   ```
   Creates a `Goal` via `famlr-mcp` (`famlr_goal`), seeds `SILENT` and hitting `probeCommand` cron jobs, runs `famlr internal source-cron`, verifies 0-token suppression vs `[Probe output]` trigger, and tests `famlr goals close --cancel` cascade.
+
+- **v0.6 Platform & Autonomy Smoke (0 tokens):**
+  ```bash
+  .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-v06 --env /tmp/famlr-verify-<runId>/verify.env
+  ```
+  Verifies `famlr.config.json`, seeded `telemetry` and `cron` (`proactive-heartbeat`) sources, `famlr internal source-telemetry`, tiered `sourceCrudApproval` enforcement via `famlr-mcp`, and Web endpoints `/api/plugins/panels` and `/api/herdr/panes` (`SMOKE_V06_OK`).
 
 - **Docker Full-Isolation Install Smoke (bare `ubuntu:24.04`):**
   ```bash

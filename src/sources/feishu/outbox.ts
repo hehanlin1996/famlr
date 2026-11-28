@@ -3,8 +3,18 @@ import type { Ticket, Trigger } from '../../core/index.ts'
 import type { OutboxRow } from '../../store/index.ts'
 import type { FeishuNotice, LarkCommandResult, LarkRunner, ParsedLarkError } from './types.ts'
 import { key, logStderr } from '../../core/index.ts'
+import { DecisionKindValue } from '../../shared/constants.ts'
 import { asString } from '../../shared/json.ts'
 import { checkWithdrawnReplyError, parseLarkErrorEnvelope } from './lark-cli.ts'
+
+const LARK_MESSAGES_REPLY_CMD = '+messages-reply'
+const LARK_MESSAGE_ID_FLAG = '--message-id'
+const LARK_REPLY_IN_THREAD_FLAG = '--reply-in-thread'
+const LARK_IDEMPOTENCY_KEY_FLAG = '--idempotency-key'
+const FEISHU_LOG_SOURCE = 'feishu'
+const REACTION_FAILED_EVENT = 'reaction.failed'
+const OUTBOX_GONE_EVENT = 'outbox.gone'
+const OUTBOX_RETRY_EVENT = 'outbox.retry'
 
 export interface FeishuOutboxDependencies {
   client: BusClient
@@ -38,31 +48,31 @@ function buildReplyCommandArguments(row: OutboxRow, messageId: string): string[]
   if (cardJson === undefined) {
     return [
       'im',
-      '+messages-reply',
+      LARK_MESSAGES_REPLY_CMD,
       '--as',
       'bot',
-      '--message-id',
+      LARK_MESSAGE_ID_FLAG,
       messageId,
       '--markdown',
       row.message.text,
-      '--reply-in-thread',
-      '--idempotency-key',
+      LARK_REPLY_IN_THREAD_FLAG,
+      LARK_IDEMPOTENCY_KEY_FLAG,
       idempotencyKey,
     ]
   }
   return [
     'im',
-    '+messages-reply',
+    LARK_MESSAGES_REPLY_CMD,
     '--as',
     'bot',
-    '--message-id',
+    LARK_MESSAGE_ID_FLAG,
     messageId,
     '--msg-type',
     'interactive',
     '--content',
     cardJson,
-    '--reply-in-thread',
-    '--idempotency-key',
+    LARK_REPLY_IN_THREAD_FLAG,
+    LARK_IDEMPOTENCY_KEY_FLAG,
     idempotencyKey,
   ]
 }
@@ -110,7 +120,7 @@ export class FeishuOutbox {
         return
       }
       const errorInfo = parseLarkErrorEnvelope(result)
-      logStderr('feishu', 'reaction.failed', {
+      logStderr(FEISHU_LOG_SOURCE, REACTION_FAILED_EVENT, {
         messageId,
         emojiType,
         exitCode: result.exitCode,
@@ -123,7 +133,7 @@ export class FeishuOutbox {
       }
     }
     catch (error) {
-      logStderr('feishu', 'reaction.failed', {
+      logStderr(FEISHU_LOG_SOURCE, REACTION_FAILED_EVENT, {
         messageId,
         emojiType,
         error: error instanceof Error ? error.message : String(error),
@@ -162,7 +172,7 @@ export class FeishuOutbox {
   }
 
   private async maybeReactCompletion(row: OutboxRow): Promise<void> {
-    if (this.reactionsDisabled || (row.kind !== 'direct_reply' && row.kind !== 'result')) {
+    if (this.reactionsDisabled || (row.kind !== DecisionKindValue.DirectReply && row.kind !== 'result')) {
       return
     }
     const messageId = await this.resolveReactTargetMessageId(row)
@@ -179,7 +189,7 @@ export class FeishuOutbox {
   private async deliverOutboxRow(row: OutboxRow): Promise<void> {
     const messageId = extractReplyTarget(row)
     if (messageId === undefined) {
-      logStderr('feishu', 'outbox.gone', { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, reason: 'missing_reply_to' })
+      logStderr(FEISHU_LOG_SOURCE, OUTBOX_GONE_EVENT, { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, reason: 'missing_reply_to' })
       await this.dependencies.client.settleOutbox(row.id, { status: 'gone', reason: 'Missing Feishu replyTo message_id' })
       return
     }
@@ -187,7 +197,7 @@ export class FeishuOutbox {
     try {
       const result = await this.dependencies.runner.exec(buildReplyCommandArguments(row, messageId))
       if (result.exitCode === 0) {
-        logStderr('feishu', 'outbox.sent', { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId })
+        logStderr(FEISHU_LOG_SOURCE, 'outbox.sent', { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId })
         await this.dependencies.client.settleOutbox(row.id, { status: 'sent' })
         await this.maybeReactCompletion(row)
         return
@@ -195,17 +205,17 @@ export class FeishuOutbox {
 
       const { withdrawn, message } = checkWithdrawnReplyError(result)
       if (withdrawn) {
-        logStderr('feishu', 'outbox.gone', { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId, reason: message })
+        logStderr(FEISHU_LOG_SOURCE, OUTBOX_GONE_EVENT, { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId, reason: message })
         await this.dependencies.client.settleOutbox(row.id, { status: 'gone', reason: message })
         return
       }
 
-      logStderr('feishu', 'outbox.retry', { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId, error: message })
+      logStderr(FEISHU_LOG_SOURCE, OUTBOX_RETRY_EVENT, { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId, error: message })
       await this.dependencies.client.settleOutbox(row.id, { status: 'retry', error: message })
     }
     catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      logStderr('feishu', 'outbox.retry', { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId, error: message })
+      logStderr(FEISHU_LOG_SOURCE, OUTBOX_RETRY_EVENT, { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId, error: message })
       await this.dependencies.client.settleOutbox(row.id, { status: 'retry', error: message })
     }
   }

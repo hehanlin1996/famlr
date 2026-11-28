@@ -1,6 +1,7 @@
 import type { Repositories } from './ports.ts'
 import type { Reason } from './reasons.ts'
-import { threadKey } from './ids.ts'
+import { TicketWorkerState } from '../../shared/constants.ts'
+import { threadKey } from '../../shared/ids.ts'
 
 export interface ActorReference {
   source: string
@@ -292,10 +293,10 @@ function hasOpenAttention(ticket: Ticket): boolean {
 
 function isActionableReportState(ticket: Ticket): boolean {
   const reportState = latestAssignment(ticket)?.report?.state
-  if (reportState === 'blocked' || reportState === 'failed') {
+  if (reportState === TicketWorkerState.Blocked || reportState === TicketWorkerState.Failed) {
     return true
   }
-  return reportState === 'ready' && (ticket.follows?.some(f => f.closed !== true) ?? false)
+  return reportState === TicketWorkerState.Ready && (ticket.follows?.some(f => f.closed !== true) ?? false)
 }
 
 /**

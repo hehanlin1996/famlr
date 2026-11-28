@@ -1,5 +1,6 @@
 import type { PolicyConfig, SourceRecord } from '../../store/index.ts'
 import { z } from 'zod'
+import { CronJobKind } from '../../shared/constants.ts'
 import { DEFAULT_MEMORY_UPKEEP_PROMPT } from '../../store/index.ts'
 
 export const CronJobSpecSchema = z
@@ -27,7 +28,7 @@ export const CronJobSpecSchema = z
     if (value.kind === 'at' && (value.at === undefined || value.at === '')) {
       context.addIssue({ code: 'custom', message: 'at job requires at timestamp', path: ['at'] })
     }
-    if (value.kind === 'heartbeat' && (value.intervalMs === undefined || value.intervalMs <= 0)) {
+    if (value.kind === CronJobKind.Heartbeat && (value.intervalMs === undefined || value.intervalMs <= 0)) {
       context.addIssue({
         code: 'custom',
         message: 'heartbeat job requires intervalMs',
@@ -57,6 +58,13 @@ export const CronCursorSchema = z.object({
 export type CronJobCursor = z.infer<typeof CronJobCursorSchema>
 export type CronCursor = z.infer<typeof CronCursorSchema>
 
+export const DEFAULT_PROACTIVE_HEARTBEAT_PROMPT = [
+  'Proactive Heartbeat Check:',
+  '1. Review active Goals (`famlr_goal({ action: "list" })`) for stalled progress and open Tickets (`famlr_query({ target: "tickets" })`) for long-blocked or waiting items.',
+  '2. Check whether any scheduled reminders or Wiki/Memory upkeep items need attention.',
+  '3. If nothing requires action or owner attention, stay silent and finish with `famlr_report({ state: \'ready\', silent: true, summary: \'heartbeat: all clear\' })`.',
+].join(' ')
+
 export const DEFAULT_MEMORY_UPKEEP_JOB: CronJobSpec = CronJobSpecSchema.parse({
   id: 'memory-upkeep',
   name: 'Memory Upkeep',
@@ -70,11 +78,35 @@ export const DEFAULT_MEMORY_UPKEEP_JOB: CronJobSpec = CronJobSpecSchema.parse({
   meta: { upkeep: true },
 })
 
+export function createDefaultProactiveHeartbeatJob(
+  options: { enabled?: boolean, intervalMs?: number } = {},
+): CronJobSpec {
+  return CronJobSpecSchema.parse({
+    id: 'proactive-heartbeat',
+    name: 'Proactive Heartbeat',
+    kind: CronJobKind.Heartbeat,
+    enabled: options.enabled ?? true,
+    intervalMs: options.intervalMs ?? 1_800_000,
+    prompt: DEFAULT_PROACTIVE_HEARTBEAT_PROMPT,
+    catchUpWindowMs: 3_600_000,
+    respectQuietHours: true,
+    silentUpkeep: true,
+    meta: { heartbeat: true },
+  })
+}
+
+export const DEFAULT_PROACTIVE_HEARTBEAT_JOB: CronJobSpec = createDefaultProactiveHeartbeatJob()
+
 /**
  * Returns a default `SourceRecord` for the built-in `cron` source with the
- * `0 2 * * *` nightly Git-committed Memory Upkeep job seeded.
+ * `0 2 * * *` nightly Memory Upkeep job and 30-minute Proactive Heartbeat seeded.
  */
-export function createDefaultCronSourceRecord(): SourceRecord {
+export function createDefaultCronSourceRecord(
+  heartbeatOptions?: { enabled?: boolean, intervalMs?: number },
+): SourceRecord {
+  const heartbeatJob = heartbeatOptions
+    ? createDefaultProactiveHeartbeatJob(heartbeatOptions)
+    : DEFAULT_PROACTIVE_HEARTBEAT_JOB
   return {
     id: 'cron',
     title: 'Built-in Cron & Heartbeat',
@@ -82,7 +114,7 @@ export function createDefaultCronSourceRecord(): SourceRecord {
     command: 'famlr internal source-cron',
     schedule: '60000',
     mode: 'auto',
-    config: { jobs: [DEFAULT_MEMORY_UPKEEP_JOB] },
+    config: { jobs: [DEFAULT_MEMORY_UPKEEP_JOB, heartbeatJob] },
     enabled: true,
   }
 }

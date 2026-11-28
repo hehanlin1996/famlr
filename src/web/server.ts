@@ -7,6 +7,7 @@ import { BusClient } from '../bus/client.ts'
 import { resolveSocketPath } from '../shared/runtime.ts'
 import {
   createGoal,
+  getPluginPanels,
   getPolicy,
   listGoals,
   listSources,
@@ -16,6 +17,11 @@ import {
   updateGoalStatus,
   updatePolicy,
 } from './api-control.ts'
+import {
+  listHerdrPanes,
+  sendHerdrPaneInput,
+  subscribeHerdrPaneStream,
+} from './api-herdr.ts'
 import {
   buildOverview,
   followupTicket,
@@ -49,10 +55,19 @@ interface RouteContext {
   herdrSession?: string
 }
 
+const INDEX_HTML_FILE = 'index.html'
+const API_TICKETS_PATH = '/api/tickets'
+const API_TICKETS_PREFIX = `${API_TICKETS_PATH}/`
+const API_GOALS_PATH = '/api/goals'
+const API_POLICY_PATH = '/api/policy'
+const API_SOURCES_PATH = '/api/sources'
+
+const UTF8_CHARSET_SUFFIX = '; charset=utf-8'
+
 const STATIC_MIME_TYPES: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
+  '.html': `text/html${UTF8_CHARSET_SUFFIX}`,
+  '.css': `text/css${UTF8_CHARSET_SUFFIX}`,
+  '.js': `application/javascript${UTF8_CHARSET_SUFFIX}`,
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
@@ -62,7 +77,7 @@ export function findWebAssetDirectory(): string | undefined {
   let directory = import.meta.dirname
   for (let index = 0; index < 5; index += 1) {
     const candidate = path.join(directory, 'dist', 'web')
-    if (fs.existsSync(path.join(candidate, 'index.html'))) {
+    if (fs.existsSync(path.join(candidate, INDEX_HTML_FILE))) {
       return candidate
     }
     const parent = path.dirname(directory)
@@ -72,7 +87,7 @@ export function findWebAssetDirectory(): string | undefined {
     directory = parent
   }
   const cwdCandidate = path.resolve(process.cwd(), 'dist', 'web')
-  return fs.existsSync(path.join(cwdCandidate, 'index.html')) ? cwdCandidate : undefined
+  return fs.existsSync(path.join(cwdCandidate, INDEX_HTML_FILE)) ? cwdCandidate : undefined
 }
 
 function isStaticAssetServed(
@@ -80,7 +95,7 @@ function isStaticAssetServed(
   pathname: string,
   response: http.ServerResponse,
 ): boolean {
-  const relativePath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '')
+  const relativePath = pathname === '/' ? INDEX_HTML_FILE : pathname.replace(/^\/+/, '')
   if (relativePath === '') {
     return false
   }
@@ -174,10 +189,10 @@ async function handleTicketRoute(
   request: http.IncomingMessage,
 ): Promise<unknown> {
   const method = request.method ?? 'GET'
-  if (method === 'GET' && pathname === '/api/tickets') {
+  if (method === 'GET' && pathname === API_TICKETS_PATH) {
     return listTickets(context.client)
   }
-  const segments = pathname.slice('/api/tickets/'.length).split('/').filter(Boolean)
+  const segments = pathname.slice(API_TICKETS_PREFIX.length).split('/').filter(Boolean)
   if (method === 'GET' && segments.length === 1) {
     return getTicketDetail(context, decodeURIComponent(segments[0]))
   }
@@ -193,10 +208,10 @@ async function handleGoalRoute(
   request: http.IncomingMessage,
 ): Promise<unknown> {
   const method = request.method ?? 'GET'
-  if (pathname === '/api/goals' && method === 'GET') {
+  if (pathname === API_GOALS_PATH && method === 'GET') {
     return listGoals(client)
   }
-  if (pathname === '/api/goals' && method === 'POST') {
+  if (pathname === API_GOALS_PATH && method === 'POST') {
     return createGoal(client, await readJsonBody(request))
   }
   const match = /^\/api\/goals\/([^/]+)\/status$/.exec(pathname)
@@ -212,10 +227,10 @@ async function handlePolicyRoute(
   request: http.IncomingMessage,
 ): Promise<unknown> {
   const method = request.method ?? 'GET'
-  if (pathname === '/api/policy' && method === 'GET') {
+  if (pathname === API_POLICY_PATH && method === 'GET') {
     return getPolicy(client)
   }
-  if (pathname === '/api/policy' && method === 'POST') {
+  if (pathname === API_POLICY_PATH && method === 'POST') {
     return updatePolicy(client, await readJsonBody(request))
   }
   if (pathname === '/api/policy/rollback' && method === 'POST') {
@@ -230,7 +245,7 @@ async function handleSourceRoute(
   request: http.IncomingMessage,
 ): Promise<unknown> {
   const method = request.method ?? 'GET'
-  if (pathname === '/api/sources' && method === 'GET') {
+  if (pathname === API_SOURCES_PATH && method === 'GET') {
     return listSources(client)
   }
   const match = /^\/api\/sources\/([^/]+)\/toggle$/.exec(pathname)
@@ -264,6 +279,44 @@ async function handleWikiOrLogsOrChat(
   throw new ApiError(404, 'notFound', `Unknown endpoint: ${method} ${pathname}`)
 }
 
+async function handleOverviewOrPluginGet(
+  context: RouteContext,
+  pathname: string,
+  method: string,
+): Promise<unknown> {
+  if (method !== 'GET') {
+    return undefined
+  }
+  if (pathname === '/api/overview') {
+    return buildOverview(context.client)
+  }
+  if (pathname === '/api/plugins/panels') {
+    return getPluginPanels(context.client)
+  }
+  return undefined
+}
+
+async function handleHerdrRoute(
+  context: RouteContext,
+  pathname: string,
+  request: http.IncomingMessage,
+): Promise<unknown> {
+  const method = request.method ?? 'GET'
+  if (method === 'GET' && pathname === '/api/herdr/panes') {
+    return listHerdrPanes(context.famlrHome, context.herdrSession)
+  }
+  const inputMatch = /^\/api\/herdr\/panes\/([^/]+)\/input$/.exec(pathname)
+  if (inputMatch && method === 'POST') {
+    return sendHerdrPaneInput({
+      famlrHome: context.famlrHome,
+      herdrSession: context.herdrSession,
+      paneId: decodeURIComponent(inputMatch[1]),
+      body: await readJsonBody(request),
+    })
+  }
+  throw new ApiError(404, 'notFound', `Unknown herdr endpoint: ${method} ${pathname}`)
+}
+
 async function handleApiRequest(
   context: RouteContext,
   request: http.IncomingMessage,
@@ -272,22 +325,82 @@ async function handleApiRequest(
   const method = request.method ?? 'GET'
   const { pathname } = url
 
-  if (method === 'GET' && pathname === '/api/overview') {
-    return buildOverview(context.client)
+  const direct = await handleOverviewOrPluginGet(context, pathname, method)
+  if (direct !== undefined) {
+    return direct
   }
-  if (pathname === '/api/tickets' || pathname.startsWith('/api/tickets/')) {
+  if (pathname.startsWith('/api/herdr/')) {
+    return handleHerdrRoute(context, pathname, request)
+  }
+  if (pathname === API_TICKETS_PATH || pathname.startsWith(API_TICKETS_PREFIX)) {
     return handleTicketRoute(context, pathname, request)
   }
-  if (pathname.startsWith('/api/goals')) {
+  if (pathname.startsWith(API_GOALS_PATH)) {
     return handleGoalRoute(context.client, pathname, request)
   }
-  if (pathname.startsWith('/api/policy')) {
+  if (pathname.startsWith(API_POLICY_PATH)) {
     return handlePolicyRoute(context.client, pathname, request)
   }
-  if (pathname.startsWith('/api/sources')) {
+  if (pathname.startsWith(API_SOURCES_PATH)) {
     return handleSourceRoute(context.client, pathname, request)
   }
   return handleWikiOrLogsOrChat(context, request, url)
+}
+
+function isSseRouteHandled(options: {
+  context: RouteContext
+  sseClients: Set<http.ServerResponse>
+  herdrSession?: string
+  pathname: string
+  method: string
+  request: http.IncomingMessage
+  response: http.ServerResponse
+}): boolean {
+  const { context, sseClients, herdrSession, pathname, method, request, response } = options
+  if (method !== 'GET') {
+    return false
+  }
+  if (pathname === '/api/events') {
+    subscribeSseEvents({ client: context.client, sseClients }, request, response)
+    return true
+  }
+  const streamMatch = /^\/api\/herdr\/panes\/([^/]+)\/stream$/.exec(pathname)
+  if (streamMatch) {
+    subscribeHerdrPaneStream({
+      paneId: decodeURIComponent(streamMatch[1]),
+      herdrSession,
+      request,
+      response,
+    })
+    return true
+  }
+  return false
+}
+
+function handleHttpRequest(options: {
+  context: RouteContext
+  webDirectory: string
+  sseClients: Set<http.ServerResponse>
+  herdrSession?: string
+  request: http.IncomingMessage
+  response: http.ServerResponse
+}): void {
+  const { context, webDirectory, sseClients, herdrSession, request, response } = options
+  const method = request.method ?? 'GET'
+  const requestUrl = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
+  if (method === 'GET' && isStaticAssetServed(webDirectory, requestUrl.pathname, response)) {
+    return
+  }
+  if (isSseRouteHandled({ context, sseClients, herdrSession, pathname: requestUrl.pathname, method, request, response })) {
+    return
+  }
+  if (!requestUrl.pathname.startsWith('/api/')) {
+    sendJson(response, 404, { error: { code: 'notFound', message: 'Not found' } })
+    return
+  }
+  void handleApiRequest(context, request, requestUrl)
+    .then(payload => sendJson(response, 200, payload))
+    .catch((error: unknown) => sendError(response, error))
 }
 
 export async function startWebServer(options: WebServerOptions): Promise<WebServerHandle> {
@@ -307,21 +420,14 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   }
 
   const server = http.createServer((request, response) => {
-    const requestUrl = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
-    if ((request.method ?? 'GET') === 'GET' && isStaticAssetServed(webDirectory, requestUrl.pathname, response)) {
-      return
-    }
-    if ((request.method ?? 'GET') === 'GET' && requestUrl.pathname === '/api/events') {
-      subscribeSseEvents({ client, sseClients }, request, response)
-      return
-    }
-    if (!requestUrl.pathname.startsWith('/api/')) {
-      sendJson(response, 404, { error: { code: 'notFound', message: 'Not found' } })
-      return
-    }
-    void handleApiRequest(context, request, requestUrl)
-      .then(payload => sendJson(response, 200, payload))
-      .catch((error: unknown) => sendError(response, error))
+    handleHttpRequest({
+      context,
+      webDirectory,
+      sseClients,
+      herdrSession: options.herdrSession,
+      request,
+      response,
+    })
   })
 
   await new Promise<void>((resolve, reject) => {

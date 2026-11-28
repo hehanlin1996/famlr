@@ -1,7 +1,7 @@
 import type { BusClient } from '../bus/client.ts'
 import type { Goal, GoalStatus } from '../core/index.ts'
 import type { GoalCascadeResult, PolicyConfig, SourceRecord, VersionEntry } from '../store/index.ts'
-import { sendLocalMessage } from '../sources/local.ts'
+import { sendLocalMessage } from '../bus/local-chat.ts'
 import { ApiError } from './http-utilities.ts'
 
 const VALID_GOAL_STATUSES = new Set<GoalStatus>(['active', 'paused', 'achieved', 'cancelled'])
@@ -93,6 +93,10 @@ export async function rollbackPolicy(
 
 export async function listSources(client: BusClient): Promise<{ items: SourceRecord[] }> {
   return client.rpc<{ items: SourceRecord[] }>({ method: 'query', target: 'sources' })
+}
+
+export async function getPluginPanels(client: BusClient): Promise<{ panels: unknown[] }> {
+  return client.rpc<{ panels: unknown[] }>({ method: 'query', target: 'pluginPanels' })
 }
 
 export async function toggleSource(

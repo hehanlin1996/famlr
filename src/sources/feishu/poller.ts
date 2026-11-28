@@ -6,6 +6,9 @@ import { asRecord, asString } from '../../shared/json.ts'
 import { enrichTriggersAttachments, parseLarkErrorEnvelope } from './lark-cli.ts'
 import { normalizeFeishuMessageEvent, parseNumericTimestamp } from './normalizer.ts'
 
+const LARK_CHAT_MESSAGES_LIST_CMD = '+chat-messages-list'
+const LARK_PAGE_ALL_FLAG = '--page-all'
+
 export interface FeishuPollerDependencies {
   client: BusClient
   runner: LarkRunner
@@ -136,7 +139,7 @@ export class FeishuPoller {
     try {
       const result = await this.dependencies.runner.exec([
         'im',
-        '+chat-messages-list',
+        LARK_CHAT_MESSAGES_LIST_CMD,
         '--as',
         'bot',
         '--chat-id',
@@ -147,7 +150,7 @@ export class FeishuPoller {
         endIso,
         '--order',
         'asc',
-        '--page-all',
+        LARK_PAGE_ALL_FLAG,
         '--format',
         'json',
       ])
@@ -295,7 +298,7 @@ export class FeishuPoller {
     const startIso = this.resolveTopicPollStartIso(thread, watermarks, pollNowMs)
     const result = await this.dependencies.runner.exec([
       'im',
-      '+chat-messages-list',
+      LARK_CHAT_MESSAGES_LIST_CMD,
       '--as',
       'bot',
       '--chat-id',
@@ -304,7 +307,7 @@ export class FeishuPoller {
       startIso,
       '--order',
       'asc',
-      '--page-all',
+      LARK_PAGE_ALL_FLAG,
       '--format',
       'json',
     ])

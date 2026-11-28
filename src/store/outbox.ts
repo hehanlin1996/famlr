@@ -2,6 +2,8 @@ import type { OutboundMessage, OutboxPort } from '../core/index.ts'
 import type { SqliteStore } from './store.ts'
 import { logStderr, threadKey } from '../shared/index.ts'
 
+const SELECT_OUTBOX_BY_ID_SQL = 'SELECT * FROM outbox WHERE id = ?'
+
 export type OutboxStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'gone' | 'withdrawn'
 
 export type OutboxOutcome
@@ -124,7 +126,7 @@ export class DurableOutbox implements OutboxPort {
    */
   status(id: string): OutboxRow | undefined {
     const row = this.store.db
-      .prepare('SELECT * FROM outbox WHERE id = ?')
+      .prepare(SELECT_OUTBOX_BY_ID_SQL)
       .get(id) as RawOutboxRow | undefined
     return row ? this.mapRow(row) : undefined
   }
@@ -184,7 +186,7 @@ export class DurableOutbox implements OutboxPort {
 
     this.store.atomic(() => {
       const row = this.store.db
-        .prepare('SELECT * FROM outbox WHERE id = ?')
+        .prepare(SELECT_OUTBOX_BY_ID_SQL)
         .get(id) as RawOutboxRow | undefined
       if (!row) {
         throw new Error(`Unknown outbox message: ${id}`)
