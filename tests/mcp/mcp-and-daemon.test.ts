@@ -1096,4 +1096,132 @@ describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
       }
     }
   })
+
+  it('enforces executor MCP least-privilege tool list, blocks unsubscribe, and enforces ticketId pinning', async () => {
+    const dummyClient = new BusClient(path.join(temporaryDirectory, 'unused.sock'))
+
+    const executorTools = createMcpTools({
+      client: dummyClient,
+      role: 'executor',
+      ticketId: 'tkt_pinned',
+    })
+    expect(executorTools.map(tool => tool.name).toSorted((a, b) => a.localeCompare(b))).toEqual([
+      'famlr_ack',
+      'famlr_report',
+      'famlr_subscription',
+    ])
+
+    for (const role of ['main', 'cli', undefined] as const) {
+      const fullTools = createMcpTools({ client: dummyClient, role })
+      expect(fullTools).toHaveLength(8)
+    }
+
+    const byName = new Map(executorTools.map(tool => [tool.name, tool]))
+    await expect(
+      byName.get('famlr_subscription')!.handler({
+        action: 'unsubscribe',
+        threadKey: 'th_1',
+      }),
+    ).rejects.toThrow(/unsubscribe/)
+
+    await expect(
+      byName.get('famlr_ack')!.handler({
+        ticketId: 'tkt_other',
+        triggerId: 'trig_1',
+        text: 'hi',
+      }),
+    ).rejects.toThrow(/pinned ticket/)
+
+    await expect(
+      byName.get('famlr_report')!.handler({
+        ticketId: 'tkt_other',
+        state: 'progress',
+        summary: 'working',
+      }),
+    ).rejects.toThrow(/pinned ticket/)
+
+    await expect(
+      byName.get('famlr_subscription')!.handler({
+        action: 'followForContext',
+        ticketId: 'tkt_other',
+        thread: { source: 'local', id: 'ctx-1' },
+      }),
+    ).rejects.toThrow(/pinned ticket/)
+  })
+
+  it('writes 0o600 runtime/bus.token on daemon start, removes on stop, and scopes main vs executor tokens', async () => {
+    const host = new FakeTerminalHost()
+    daemon = new FamlrDaemon({
+      famlrHome: temporaryDirectory,
+      host,
+      evalWindowMs: 10,
+      passIntervalMs: 5000,
+    })
+    await daemon.start()
+
+    const tokenPath = path.join(temporaryDirectory, 'runtime', 'bus.token')
+    expect(fs.existsSync(tokenPath)).toBe(true)
+    const tokenStat = fs.statSync(tokenPath)
+    expect(tokenStat.mode & 0o777).toBe(0o600)
+    const adminToken = fs.readFileSync(tokenPath, 'utf8').trim()
+    expect(adminToken.length).toBeGreaterThan(16)
+
+    const sockStat = fs.statSync(daemon.socketPath)
+    expect(sockStat.mode & 0o777).toBe(0o600)
+
+    // Trigger main and executor pane launches
+    await daemon.sessionManager.deliverMainNotice('ping')
+    const mainSpec = host.specs.get('famlr-main')
+    expect(mainSpec?.env?.FAMLR_BUS_TOKEN).toBe(adminToken)
+
+    // Default BusClient reads runtime/bus.token automatically
+    const autoClient = new BusClient(daemon.socketPath)
+    const status = await autoClient.rpc<{ status: string }>({ method: 'daemonStatus' })
+    expect(status.status).toBe('ok')
+
+    // Spawn an executor worker and verify it receives a distinct executor token (not adminToken)
+    await autoClient.rpc({
+      method: 'configure',
+      target: 'source',
+      source: {
+        id: 'local',
+        title: 'Local',
+        kind: 'interval',
+        command: '',
+        mode: 'auto',
+        config: {},
+        enabled: true,
+      },
+    })
+    const submitted = await autoClient.submitTrigger({
+      source: 'local',
+      threads: [{ source: 'local', id: 'token-scope-test' }],
+      actor: { source: 'local', id: 'owner-1' },
+      isOwner: true,
+      strength: 'explicit',
+      text: 'Run worker',
+    })
+    await new Promise(resolve => setTimeout(resolve, 30))
+    daemon.engine.evaluateDue()
+    const decided = await autoClient.rpc<{ ticketId?: string }>({
+      method: 'route',
+      triggerId: submitted.id,
+      outcome: { kind: 'accept', title: 'Worker token test', scope: 'local', slug: 'worker-token' },
+    })
+    await daemon.runPass()
+    const workerSpec = host.specs.get(`worker-${decided.ticketId!}`)
+    const executorToken = workerSpec?.env?.FAMLR_BUS_TOKEN
+    expect(executorToken).toBeDefined()
+    expect(executorToken).not.toBe('')
+    expect(executorToken).not.toBe(adminToken)
+
+    // Unauthenticated/invalid client fails
+    const badClient = new BusClient(daemon.socketPath, { token: 'wrong-token' })
+    await expect(badClient.rpc({ method: 'daemonStatus' })).rejects.toThrow(/Invalid bearer token/)
+
+    const activeDaemon = daemon
+    daemon = undefined
+    await activeDaemon.stop()
+    expect(fs.existsSync(tokenPath)).toBe(false)
+  })
 })

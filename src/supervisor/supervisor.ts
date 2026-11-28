@@ -12,6 +12,7 @@ export interface SourceSupervisorOptions {
   store: SqliteStore
   famlrHome: string
   socketPath: string
+  busToken?: string
   defaultTimeoutMs?: number
   baseBackoffMs?: number
   maxBackoffMs?: number
@@ -107,6 +108,7 @@ export class SourceSupervisor {
   private readonly store: SqliteStore
   private readonly famlrHome: string
   private readonly socketPath: string
+  private readonly busToken?: string
   private readonly defaultTimeoutMs: number
   private readonly baseBackoffMs: number
   private readonly maxBackoffMs: number
@@ -120,6 +122,7 @@ export class SourceSupervisor {
     this.store = options.store
     this.famlrHome = options.famlrHome
     this.socketPath = options.socketPath
+    this.busToken = options.busToken
     this.defaultTimeoutMs = options.defaultTimeoutMs ?? 30_000
     this.baseBackoffMs = options.baseBackoffMs ?? 1000
     this.maxBackoffMs = options.maxBackoffMs ?? 60_000
@@ -273,6 +276,7 @@ export class SourceSupervisor {
         FAMLR_HOME: this.famlrHome,
         FAMLR_SOCKET: this.socketPath,
         FAMLR_SOURCE_ID: entry.record.id,
+        ...(this.busToken !== undefined && this.busToken !== '' && { FAMLR_BUS_TOKEN: this.busToken }),
       },
       stdio: ['ignore', 'pipe', 'pipe'],
     })

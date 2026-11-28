@@ -94,6 +94,7 @@ export interface DriverLaunchContext {
   famlrHome?: string
   runtimeDir: string
   socketPath: string
+  busToken?: string
   mcpCommand?: string
   mcpArgs?: string[]
   famlrBin?: string
@@ -129,6 +130,9 @@ function buildAgentEnvironment(context: DriverLaunchContext): Record<string, str
   }
   if (context.ticketId !== undefined && context.ticketId !== '') {
     environment.FAMLR_TICKET_ID = context.ticketId
+  }
+  if (context.busToken !== undefined && context.busToken !== '') {
+    environment.FAMLR_BUS_TOKEN = context.busToken
   }
   return environment
 }
