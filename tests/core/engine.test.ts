@@ -857,4 +857,134 @@ describe('engine core state machine', () => {
     expect(dec3.kind).toBe('would_accept')
     expect(dec3.ticketId).toBeUndefined()
   })
+
+  it('19. enforces per-goal cooldownUntil for non-urgent proactive triggers while allowing urgent or post-cooldown triggers', () => {
+    const h = makeHarness({ evalWindowMs: 50 })
+    h.repo.goals.create({
+      id: 'goal_cool_1',
+      slug: 'cool-goal',
+      title: 'Cooldown Goal',
+      status: 'active',
+      wikiPath: 'wiki/goals/cool-goal.md',
+      channel: { source: 'feishu', thread: { source: 'feishu', id: 'chat:1' } },
+      cooldownUntil: '2026-11-26T10:10:00.000Z',
+      consecutiveFailures: 0,
+      createdAt: h.now(),
+      updatedAt: h.now(),
+    })
+
+    const suppressed = makeTrigger({
+      id: key('cron', 'cool_1'),
+      source: 'cron',
+      threads: [{ source: 'cron', id: 'job-cool' }],
+      actor: { source: 'cron', id: 'cron' },
+      isOwner: true,
+      text: 'Proactive check during cooldown',
+      at: h.now(),
+      meta: { goalId: 'goal_cool_1' },
+    })
+    expect(h.engine.receive(suppressed)).toBe('filtered')
+    expect(h.repo.triggers.getDisposition(suppressed.id)?.filtered?.[0]?.code).toBe('filtered_policy')
+    expect(h.candidates).toHaveLength(0)
+
+    const urgent = makeTrigger({
+      id: key('cron', 'cool_urgent'),
+      source: 'cron',
+      threads: [{ source: 'cron', id: 'job-cool-urgent' }],
+      actor: { source: 'cron', id: 'cron' },
+      isOwner: true,
+      text: 'Urgent check during cooldown',
+      at: h.now(),
+      meta: { goalId: 'goal_cool_1', urgent: true },
+    })
+    expect(h.engine.receive(urgent)).toBe('stored')
+
+    h.advance(11 * 60 * 1000)
+    const afterCooldown = makeTrigger({
+      id: key('cron', 'cool_2'),
+      source: 'cron',
+      threads: [{ source: 'cron', id: 'job-cool-after' }],
+      actor: { source: 'cron', id: 'cron' },
+      isOwner: true,
+      text: 'Proactive check after cooldown',
+      at: h.now(),
+      meta: { goalId: 'goal_cool_1' },
+    })
+    expect(h.engine.receive(afterCooldown)).toBe('stored')
+  })
+
+  it('19. increments consecutiveFailures on goal-linked failure, auto-pauses at 3 with a single notice, and resets on ready', () => {
+    const h = makeHarness({ evalWindowMs: 50 })
+    h.repo.goals.create({
+      id: 'goal_fail_1',
+      slug: 'fail-goal',
+      title: 'Failure Goal',
+      status: 'active',
+      wikiPath: 'wiki/goals/fail-goal.md',
+      channel: { source: 'feishu', thread: { source: 'feishu', id: 'chat:1' } },
+      consecutiveFailures: 0,
+      createdAt: h.now(),
+      updatedAt: h.now(),
+    })
+
+    const runGoalTicket = (suffix: string, state: 'failed' | 'ready') => {
+      const trigger = makeTrigger({
+        id: key('cron', `gf_${suffix}`),
+        source: 'cron',
+        threads: [{ source: 'cron', id: `job-gf-${suffix}` }],
+        actor: { source: 'cron', id: 'cron' },
+        isOwner: true,
+        text: `Run ${suffix}`,
+        at: h.now(),
+        meta: { goalId: 'goal_fail_1' },
+      })
+      expect(h.engine.receive(trigger)).toBe('stored')
+      h.advance(50)
+      h.engine.evaluateDue()
+      const decision = h.engine.decide(trigger.id, {
+        kind: 'accept',
+        title: `Task ${suffix}`,
+        scope: 'Scope',
+      })
+      const ticketId = decision.ticketId!
+      expect(h.repo.tickets.get(ticketId)?.goalId).toBe('goal_fail_1')
+      const assignmentId = h.repo.tickets.get(ticketId)!.assignments[0].id
+      h.engine.assignmentStarted(ticketId, assignmentId)
+      h.engine.report(ticketId, { state, summary: `Outcome ${state}`, at: h.now() })
+    }
+
+    runGoalTicket('1', 'failed')
+    expect(h.repo.goals.get('goal_fail_1')?.consecutiveFailures).toBe(1)
+    expect(h.repo.goals.get('goal_fail_1')?.status).toBe('active')
+
+    // Ready resets consecutiveFailures back to 0
+    runGoalTicket('2', 'ready')
+    expect(h.repo.goals.get('goal_fail_1')?.consecutiveFailures).toBe(0)
+
+    // 3 consecutive failures auto-pause and emit a single goal.auto_paused event
+    runGoalTicket('3', 'failed')
+    runGoalTicket('4', 'failed')
+    expect(h.repo.goals.get('goal_fail_1')?.status).toBe('active')
+    runGoalTicket('5', 'failed')
+
+    const pausedGoal = h.repo.goals.get('goal_fail_1')!
+    expect(pausedGoal.consecutiveFailures).toBe(3)
+    expect(pausedGoal.status).toBe('paused')
+
+    const autoPauseEvents = h.events.filter(event => event.type === 'goal.auto_paused')
+    expect(autoPauseEvents).toHaveLength(1)
+
+    // Subsequent proactive trigger for paused goal is suppressed
+    const afterPause = makeTrigger({
+      id: key('cron', 'gf_after_pause'),
+      source: 'cron',
+      threads: [{ source: 'cron', id: 'job-gf-after' }],
+      actor: { source: 'cron', id: 'cron' },
+      isOwner: true,
+      text: 'Should be suppressed',
+      at: h.now(),
+      meta: { goalId: 'goal_fail_1' },
+    })
+    expect(h.engine.receive(afterPause)).toBe('filtered')
+  })
 })

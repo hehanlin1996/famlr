@@ -2,7 +2,7 @@ import type {
   Decision,
   DecisionRepo,
   Goal,
-  GoalStatus,
+  GoalRepo,
   Repositories,
   Thread,
   ThreadRepo,
@@ -34,13 +34,7 @@ export interface SourceRepo {
   updateHealth: (id: string, health: SourceHealth) => void
 }
 
-export interface GoalRepo {
-  create: (goal: Goal) => Goal
-  get: (id: string) => Goal | undefined
-  getBySlug: (slug: string) => Goal | undefined
-  list: (options?: { status?: GoalStatus }) => Goal[]
-  update: (goal: Goal) => Goal
-}
+export type { GoalRepo } from '../core/index.ts'
 
 export interface StoreQueries {
   tickets: (options?: { limit?: number, offset?: number, ended?: boolean }) => PageResult<Ticket>

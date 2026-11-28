@@ -1,4 +1,4 @@
-import type { AssessorPort, ExecutorPort } from '../../src/core/index.ts'
+import type { AssessorPort, DomainEvent, ExecutorPort } from '../../src/core/index.ts'
 import type { SourceRecord } from '../../src/store/index.ts'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
@@ -9,10 +9,13 @@ import { BusClient } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
 import { Engine } from '../../src/core/index.ts'
 import { pruneExpiredAttachments } from '../../src/daemon/daemon.ts'
+import { noticeFromDomainEvent } from '../../src/daemon/notices.ts'
+import { createMcpTools } from '../../src/mcp/tools.ts'
 import {
   CronSourceConfigSchema,
   DEFAULT_MEMORY_UPKEEP_JOB,
   runCronTick,
+  scheduleWaitingWakeup,
 } from '../../src/sources/cron.ts'
 import { runLocalOutboxDrainer, sendLocalMessage } from '../../src/sources/local.ts'
 import {
@@ -26,7 +29,7 @@ import {
 
 } from '../../src/store/index.ts'
 
-function makeTestEnvironment() {
+function makeTestEnvironment(onEvent?: (event: DomainEvent, store: ReturnType<typeof openSqliteStore>) => void) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-sources-test-'))
   const databasePath = path.join(directory, 'famlr.db')
   const socketPath = path.join(os.tmpdir(), `famlr-src-${randomUUID().slice(0, 8)}.sock`)
@@ -70,6 +73,7 @@ function makeTestEnvironment() {
     assessor,
     executor,
     outbox,
+    events: event => onEvent?.(event, store),
   })
 
   return { directory, socketPath, store, outbox, engine, getPolicyView }
@@ -544,7 +548,9 @@ describe('local & cron sources', () => {
       command: '',
       schedule: '60000',
       mode: 'auto',
-      config: {},
+      config: {
+        jobs: [DEFAULT_MEMORY_UPKEEP_JOB],
+      },
       enabled: true,
     })
 
@@ -573,5 +579,205 @@ describe('local & cron sources', () => {
     expect(emitted).toBe(1)
     expect(fs.existsSync(path.join(directory, 'attachments', '2026-11-10'))).toBe(false)
     expect(fs.existsSync(todayAttachmentDirectory)).toBe(true)
+  })
+
+  it('probeCommand skips trigger on SILENT, empty, or non-zero exit and emits with probeOutput on change', async () => {
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
+    store.sources.save({
+      id: 'cron',
+      title: 'Built-in Cron & Heartbeat',
+      kind: 'interval',
+      command: 'famlr internal source-cron',
+      schedule: '60000',
+      mode: 'auto',
+      enabled: true,
+      config: {
+        jobs: [
+          {
+            id: 'probe-silent',
+            kind: 'cron',
+            enabled: true,
+            expr: '*/5 * * * *',
+            prompt: 'Check PR status',
+            respectQuietHours: false,
+            probeCommand: 'echo SILENT',
+          },
+          {
+            id: 'probe-fail',
+            kind: 'cron',
+            enabled: true,
+            expr: '*/5 * * * *',
+            prompt: 'Check CI status',
+            respectQuietHours: false,
+            probeCommand: 'exit 1',
+          },
+          {
+            id: 'probe-wake',
+            kind: 'cron',
+            enabled: true,
+            expr: '*/5 * * * *',
+            prompt: 'Check release',
+            respectQuietHours: false,
+            probeCommand: 'echo "PR #42 merged"',
+          },
+        ],
+      },
+    })
+
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    const client = new BusClient(socketPath)
+    const emitted = await runCronTick(client, new Date('2026-11-26T10:05:10.000Z'))
+    expect(emitted).toBe(1)
+
+    const triggers = store.query.triggers({ source: 'cron' })
+    expect(triggers.total).toBe(1)
+    expect(triggers.items[0].meta).toMatchObject({
+      jobId: 'probe-wake',
+      probeOutput: 'PR #42 merged',
+    })
+    expect(triggers.items[0].text).toContain('PR #42 merged')
+  })
+
+  it('scheduleWaitingWakeup pairs a waiting ticket with an at wakeup cron job carrying ticketId and goalId', async () => {
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
+    store.sources.save({
+      id: 'cron',
+      title: 'Built-in Cron & Heartbeat',
+      kind: 'interval',
+      command: 'famlr internal source-cron',
+      schedule: '60000',
+      mode: 'auto',
+      enabled: true,
+      config: { jobs: [] },
+    })
+
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    const client = new BusClient(socketPath)
+    const job = await scheduleWaitingWakeup(client, {
+      ticketId: 'ticket_wait_1',
+      goalId: 'goal_1',
+      at: '2026-11-26T10:05:00.000Z',
+      respectQuietHours: false,
+    })
+    expect(job.kind).toBe('at')
+    expect(job.meta).toMatchObject({
+      ticketId: 'ticket_wait_1',
+      goalId: 'goal_1',
+      wakeupReason: 'waiting_timeout',
+    })
+
+    const emittedEarly = await runCronTick(client, new Date('2026-11-26T10:04:00.000Z'))
+    expect(emittedEarly).toBe(0)
+
+    const emittedDue = await runCronTick(client, new Date('2026-11-26T10:05:30.000Z'))
+    expect(emittedDue).toBe(1)
+
+    const triggers = store.query.triggers({ source: 'cron' })
+    expect(triggers.total).toBe(1)
+    expect(triggers.items[0].meta).toMatchObject({
+      ticketId: 'ticket_wait_1',
+      goalId: 'goal_1',
+      wakeupReason: 'waiting_timeout',
+    })
+  })
+
+  it('famlr_report with silent: true records report without generating a Main notice or Outbox delivery', async () => {
+    const observedNotices: Array<{ key: string, text: string }> = []
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment((event, databaseStore) => {
+      const notice = noticeFromDomainEvent(event, databaseStore)
+      if (notice) {
+        observedNotices.push(notice)
+      }
+    })
+
+    store.sources.save({
+      id: 'local',
+      title: 'Local CLI',
+      kind: 'daemon',
+      command: '',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    engine.receive({
+      id: 'trig_silent_1',
+      source: 'local',
+      threads: [{ source: 'local', id: 'cli-silent' }],
+      actor: { source: 'local', id: 'owner-1' },
+      isOwner: true,
+      strength: 'explicit',
+      at: '2026-11-26T10:00:00.000Z',
+      text: 'Run silent check',
+      meta: {},
+    })
+    await new Promise(resolve => setTimeout(resolve, 60))
+    engine.evaluateDue()
+    const decision = engine.decide('trig_silent_1', {
+      kind: 'accept',
+      title: 'Silent Check',
+      scope: 'Check',
+    })
+    const ticketId = decision.ticketId!
+    const assignmentId = store.tickets.get(ticketId)!.assignments[0].id
+    engine.assignmentStarted(ticketId, assignmentId)
+
+    const client = new BusClient(socketPath)
+    const tools = createMcpTools({ client, role: 'executor', ticketId })
+    const reportTool = tools.find(tool => tool.name === 'famlr_report')!
+    await reportTool.handler({
+      state: 'ready',
+      summary: 'No changes detected',
+      silent: true,
+    })
+
+    const updatedTicket = store.tickets.get(ticketId)!
+    expect(updatedTicket.ended?.reason).toBe('ready')
+    expect(updatedTicket.assignments[0].report?.silent).toBe(true)
+    expect(observedNotices).toHaveLength(0)
+    expect(outbox.list().total).toBe(0)
   })
 })
