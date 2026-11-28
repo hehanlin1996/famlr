@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Real Chrome + Playwright browser E2E verification for famlr Web Dashboard."""
+
+import argparse
+from pathlib import Path
+import sys
+from playwright.sync_api import Page, sync_playwright
+
+
+def assert_text(locator, expected: str, timeout_ms: int = 8000) -> None:
+    locator.wait_for(state="visible", timeout=timeout_ms)
+    deadline_text = ""
+    # Wait via Playwright's built-in assertion-like polling
+    page = locator.page
+    page.wait_for_function(
+        """([el, exp]) => el && el.textContent && el.textContent.includes(exp)""",
+        arg=[locator.element_handle(timeout=timeout_ms), expected],
+        timeout=timeout_ms,
+    )
+    deadline_text = locator.inner_text()
+    if expected not in deadline_text:
+        raise AssertionError(f"Expected {expected!r} in {deadline_text!r}")
+
+
+def wait_toast(page: Page, timeout_ms: int = 8000) -> str:
+    toast = page.locator("#toast.show")
+    toast.wait_for(state="visible", timeout=timeout_ms)
+    return toast.inner_text()
+
+
+def verify_i18n(page: Page) -> None:
+    title = page.locator("#page-title")
+    lang_btn = page.locator("#lang-toggle")
+    title.wait_for(state="visible", timeout=8000)
+
+    # Default is zh-CN -> toggle to en
+    if lang_btn.inner_text().strip() == "EN":
+        lang_btn.click()
+    assert_text(title, "Board")
+    assert_text(lang_btn, "中文")
+    stored = page.evaluate("() => localStorage.getItem('famlr.lang')")
+    if stored != "en":
+        raise AssertionError(f"Expected localStorage famlr.lang='en', got {stored!r}")
+
+    # Reload and verify persistence
+    page.reload(wait_until="domcontentloaded")
+    title.wait_for(state="visible", timeout=8000)
+    assert_text(title, "Board")
+    stored_after = page.evaluate("() => localStorage.getItem('famlr.lang')")
+    if stored_after != "en":
+        raise AssertionError(f"Expected persisted famlr.lang='en', got {stored_after!r}")
+
+    # Toggle back to zh-CN
+    lang_btn.click()
+    assert_text(title, "看板")
+    stored_zh = page.evaluate("() => localStorage.getItem('famlr.lang')")
+    if stored_zh != "zh-CN":
+        raise AssertionError(f"Expected localStorage famlr.lang='zh-CN', got {stored_zh!r}")
+
+
+def verify_board_and_modal(page: Page, out_dir: Path) -> None:
+    page.locator('.nav-btn[data-view="board"]').click()
+    board = page.locator("#view-board")
+    board.wait_for(state="visible", timeout=8000)
+    board.locator(".card").first.wait_for(state="visible", timeout=8000)
+
+    # Toggle Kanban <-> List
+    layout_pills = board.locator(".board-bar .pills").nth(1).locator("button")
+    layout_pills.nth(1).click()
+    board.locator(".list-box .list-row").first.wait_for(state="visible", timeout=5000)
+    layout_pills.nth(0).click()
+    board.locator(".kanban .card").first.wait_for(state="visible", timeout=5000)
+
+    # Source filter pills: Feishu / Cron / All
+    src_pills = board.locator(".board-bar .pills").nth(0).locator("button")
+    src_pills.filter(has_text="Feishu").click()
+    if board.locator(".card").count() < 1:
+        raise AssertionError("Expected at least 1 Feishu ticket on board")
+    src_pills.filter(has_text="Cron").click()
+    if board.locator(".card").count() < 1:
+        raise AssertionError("Expected at least 1 Cron ticket on board")
+    src_pills.nth(0).click()  # All sources
+
+    # Goal filter
+    goal_select = board.locator("#goal-filter")
+    goal_select.select_option("none")
+    if board.locator(".card").count() < 1:
+        raise AssertionError("Expected at least 1 ticket with no goal")
+    goal_select.select_option("all")
+
+    # Open 3-layer Ticket Modal on active ticket
+    board.locator(".card:not(.is-attn)").first.click()
+    modal = page.locator("#ticket-modal.open")
+    modal.wait_for(state="visible", timeout=8000)
+    page.locator("#modal-title").wait_for(state="visible", timeout=5000)
+    if modal.locator("#modal-body .layer").count() != 3:
+        raise AssertionError(f"Expected 3 layers in ticket modal, got {modal.locator('#modal-body .layer').count()}")
+
+    # Submit follow-up
+    modal.locator('#modal-body input[name="text"]').fill("Browser E2E followup")
+    modal.locator('#modal-body button[type="submit"]').click()
+    wait_toast(page)
+
+    # Expand Layer 3 (<details> Terminal/Diff)
+    details = modal.locator("#modal-body details.layer")
+    details.locator("summary").click()
+    page.wait_for_function(
+        "() => document.querySelector('#modal-body details.layer')?.hasAttribute('open') === true",
+        timeout=5000,
+    )
+    details.locator("pre").first.wait_for(state="visible", timeout=5000)
+    page.screenshot(path=str(out_dir / "ticket-modal.png"), full_page=True)
+
+    # Close modal and capture board
+    page.locator("#modal-close-btn").click()
+    page.locator("#ticket-modal.open").wait_for(state="hidden", timeout=5000)
+    page.screenshot(path=str(out_dir / "board.png"), full_page=True)
+
+
+def verify_inbox(page: Page, out_dir: Path) -> None:
+    inbox_nav = page.locator('.nav-btn[data-view="inbox"]')
+    inbox_nav.click()
+    inbox = page.locator("#view-inbox")
+    inbox.wait_for(state="visible", timeout=8000)
+
+    badge = inbox_nav.locator(".badge")
+    initial_count = int(badge.inner_text().strip())
+    if initial_count < 2:
+        raise AssertionError(f"Expected Inbox badge >= 2 (attention ticket + paused goal), got {initial_count}")
+
+    items = inbox.locator(".split-list .split-item")
+    if items.count() < 2:
+        raise AssertionError(f"Expected >= 2 Inbox items, got {items.count()}")
+
+    page.screenshot(path=str(out_dir / "inbox.png"), full_page=True)
+
+    # Submit inline reply on the attention ticket (first item)
+    inbox.locator('.split-detail input[name="text"]').fill("Inline reply from browser")
+    inbox.locator('.split-detail button[type="submit"]').click()
+    wait_toast(page)
+
+    # Select paused goal and click Resume
+    items.filter(has_text="Browser Paused Goal").first.click()
+    resume_btn = inbox.locator(".split-detail button.btn-terra")
+    resume_btn.wait_for(state="visible", timeout=5000)
+    resume_btn.click()
+    wait_toast(page)
+
+    page.wait_for_function(
+        """(prev) => {
+            const el = document.querySelector('.nav-btn[data-view="inbox"] .badge');
+            return el && Number(el.textContent.trim()) < prev;
+        }""",
+        arg=initial_count,
+        timeout=8000,
+    )
+
+
+def verify_goals(page: Page, out_dir: Path) -> None:
+    page.locator('.nav-btn[data-view="goals"]').click()
+    goals = page.locator("#view-goals")
+    goals.wait_for(state="visible", timeout=8000)
+
+    # Create new goal via + New form
+    page.locator("#create-goal-btn").click()
+    form = page.locator("#new-goal-form")
+    form.wait_for(state="visible", timeout=5000)
+    form.locator('input[name="title"]').fill("Browser E2E Goal")
+    form.locator('button[type="submit"]').click()
+    wait_toast(page)
+    goals.locator(".split-list .split-item").filter(has_text="Browser E2E Goal").first.wait_for(state="visible", timeout=8000)
+
+    # Edit & save inline Goal Wiki
+    wiki_ta = page.locator("#goal-wiki-ta")
+    wiki_ta.wait_for(state="visible", timeout=5000)
+    current_wiki = wiki_ta.input_value()
+    wiki_ta.fill(current_wiki.rstrip() + "\n- Verified in Playwright\n")
+    goals.locator(".split-detail .layer .panel-hdr button.btn-terra").click()
+    wait_toast(page)
+
+    # Pause -> Resume -> Capture -> Cancel
+    detail = goals.locator(".split-detail")
+    detail.locator("button", has_text="Pause").click()
+    wait_toast(page)
+    assert_text(goals.locator(".split-list .split-item.selected"), "paused")
+
+    detail.locator("button", has_text="Resume").click()
+    wait_toast(page)
+    assert_text(goals.locator(".split-list .split-item.selected"), "active")
+
+    page.screenshot(path=str(out_dir / "goals.png"), full_page=True)
+
+    detail.locator("button", has_text="Cancel").click()
+    wait_toast(page)
+    assert_text(goals.locator(".split-list .split-item.selected"), "cancelled")
+
+
+def verify_chat(page: Page, out_dir: Path) -> None:
+    # Pause policy first so no live agent is spawned
+    pause_btn = page.locator("#pause-btn")
+    if page.locator(".sidebar-foot .dot.paused").count() == 0:
+        pause_btn.click()
+        page.locator(".sidebar-foot .dot.paused").wait_for(state="visible", timeout=5000)
+
+    page.locator('.nav-btn[data-view="chat"]').click()
+    chat = page.locator("#view-chat")
+    chat.wait_for(state="visible", timeout=8000)
+
+    page.locator("#chat-input").fill("Hello from Playwright E2E")
+    page.locator("#chat-send-btn").click()
+
+    chat.locator(".msg-u", has_text="Hello from Playwright E2E").wait_for(state="visible", timeout=5000)
+    # POST /api/chat waits 30s when no live famlr-main replies; wait cleanly for completion
+    page.wait_for_function(
+        "() => document.querySelector('#chat-send-btn')?.disabled === false",
+        timeout=40000,
+    )
+    chat.locator(".msg-a").last.wait_for(state="visible", timeout=5000)
+    page.screenshot(path=str(out_dir / "chat.png"), full_page=True)
+
+    # Resume policy
+    if page.locator(".sidebar-foot .dot.paused").count() > 0:
+        pause_btn.click()
+        page.locator(".sidebar-foot .dot:not(.paused)").wait_for(state="visible", timeout=5000)
+
+
+def verify_wiki(page: Page, out_dir: Path) -> None:
+    page.locator('.nav-btn[data-view="wiki"]').click()
+    wiki = page.locator("#view-wiki")
+    wiki.wait_for(state="visible", timeout=8000)
+
+    user_md_item = page.locator("#wiki-list .wiki-item", has_text="USER.md").first
+    user_md_item.wait_for(state="visible", timeout=8000)
+    user_md_item.click()
+    assert_text(page.locator("#wiki-name"), "USER.md")
+
+    editor = page.locator("#wiki-editor")
+    original = editor.input_value()
+    editor.fill(original.rstrip() + "\n<!-- verify-web-browser -->\n")
+    page.locator("#wiki-save-btn").click()
+    wait_toast(page)
+    page.screenshot(path=str(out_dir / "wiki.png"), full_page=True)
+
+
+def verify_control(page: Page, out_dir: Path) -> None:
+    page.locator('.nav-btn[data-view="control"]').click()
+    control = page.locator("#view-control")
+    control.wait_for(state="visible", timeout=8000)
+
+    # Update maxWorkers
+    max_workers = page.locator("#ctrl-max-workers")
+    max_workers.select_option("6")
+    page.wait_for_function(
+        "() => document.querySelector('#ctrl-max-workers')?.value === '6'",
+        timeout=5000,
+    )
+
+    # Toggle cron source off & back on
+    cron_row = control.locator(".setting-row", has_text="cron").first
+    cron_btn = cron_row.locator("button")
+    initial_cron_label = cron_btn.inner_text().strip()
+    cron_btn.click()
+    page.wait_for_function(
+        """(prev) => {
+            const rows = [...document.querySelectorAll('#view-control .setting-row')];
+            const row = rows.find(r => r.textContent && r.textContent.includes('cron'));
+            const btn = row?.querySelector('button');
+            return btn && btn.textContent.trim() !== prev;
+        }""",
+        arg=initial_cron_label,
+        timeout=5000,
+    )
+    cron_btn.click()
+    page.wait_for_function(
+        """(expected) => {
+            const rows = [...document.querySelectorAll('#view-control .setting-row')];
+            const row = rows.find(r => r.textContent && r.textContent.includes('cron'));
+            const btn = row?.querySelector('button');
+            return btn && btn.textContent.trim() === expected;
+        }""",
+        arg=initial_cron_label,
+        timeout=5000,
+    )
+
+    # Policy Rollback
+    rollback_btn = page.locator("#ctrl-rollback-btn")
+    rollback_btn.wait_for(state="visible", timeout=5000)
+    rollback_btn.click()
+    wait_toast(page)
+    page.wait_for_function(
+        "() => document.querySelector('#ctrl-max-workers')?.value !== '6'",
+        timeout=5000,
+    )
+    page.screenshot(path=str(out_dir / "control.png"), full_page=True)
+
+
+def verify_logs(page: Page, out_dir: Path) -> None:
+    page.locator('.nav-btn[data-view="logs"]').click()
+    logs = page.locator("#view-logs")
+    logs.wait_for(state="visible", timeout=8000)
+
+    pre = page.locator("#logs-pre")
+    pre.wait_for(state="visible", timeout=5000)
+    if not pre.inner_text().strip():
+        raise AssertionError("Expected non-empty daemon log content")
+
+    pills = page.locator("#log-target-pills button")
+    pills.filter(has_text="cron").click()
+    page.wait_for_timeout(300)
+    pills.filter(has_text="daemon").click()
+    page.locator("#logs-refresh-btn").click()
+    page.wait_for_timeout(300)
+    if not pre.inner_text().strip():
+        raise AssertionError("Expected non-empty daemon log content after refresh")
+    page.screenshot(path=str(out_dir / "logs.png"), full_page=True)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Playwright E2E check for famlr Web Dashboard")
+    parser.add_argument("--url", required=True, help="Base URL of running famlr web server")
+    parser.add_argument("--out-dir", required=True, help="Directory to write screenshots")
+    args = parser.parse_args()
+
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(
+            executable_path="/usr/bin/google-chrome",
+            headless=True,
+            args=["--no-sandbox"],
+        )
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        page = context.new_page()
+        # web/index.html has no <link rel="icon">, so Chrome auto-requests /favicon.ico (404)
+        page.route("**/favicon.ico", lambda route: route.fulfill(status=204, body=""))
+        page.on("pageerror", lambda err: page_errors.append(str(err)))
+        page.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+
+        try:
+            page.goto(args.url, wait_until="domcontentloaded")
+            verify_i18n(page)
+            verify_board_and_modal(page, out_dir)
+            verify_inbox(page, out_dir)
+            verify_goals(page, out_dir)
+            verify_chat(page, out_dir)
+            verify_wiki(page, out_dir)
+            verify_control(page, out_dir)
+            verify_logs(page, out_dir)
+        finally:
+            context.close()
+            browser.close()
+
+    if page_errors or console_errors:
+        print(f"BROWSER_ERRORS page_errors={page_errors!r} console_errors={console_errors!r}", file=sys.stderr)
+        return 1
+
+    screenshots = sorted(p.name for p in out_dir.glob("*.png"))
+    print(f"SMOKE_WEB_BROWSER_OK screenshots={','.join(screenshots)}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
