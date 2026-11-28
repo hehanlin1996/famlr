@@ -1,0 +1,28 @@
+# Restart Recovery and Policy Gates
+
+Restart recovery and policy gates lets a user pause/resume/rollback policy revisions to gate inbound triggers and restart the daemon while preserving open tickets, outbox items, and live Herdr panes without duplicate creation.
+
+## Sub-features
+
+- `policy-pause-resume` gates inbound triggers while paused and resumes processing afterward.
+- `policy-rollback` restores an earlier policy revision while preserving immutable revision history.
+- `daemon-restart-reconcile` preserves `state.db` tickets/outbox and reconciles active assignments across restarts.
+
+## How to get to it (user POV)
+
+- Run `famlr --home "$FAMLR_HOME" policy <show | pause | resume | history | rollback <rev>>`.
+- Run `famlr --home "$FAMLR_HOME" daemon restart`.
+
+## Driving it with verify-famlr.sh
+
+Preconditions:
+
+- `verify-famlr.sh launch` and `doctor` have succeeded.
+
+- **Pause and gate check.** Run `famlr --home "$FAMLR_HOME" policy pause` and confirm `"paused": true`. Send a non-blocking trigger `famlr --home "$FAMLR_HOME" send "paused check" --thread verify-pause-1 --no-wait`. Run `famlr --home "$FAMLR_HOME" trace --json >"$EVIDENCE_DIR/paused-trace.json"` and confirm no new evaluation was dispatched while paused.
+- **Resume and rollback.** Run `famlr --home "$FAMLR_HOME" policy resume` and `famlr --home "$FAMLR_HOME" policy rollback 1`. Run `famlr --home "$FAMLR_HOME" policy history >"$EVIDENCE_DIR/policy-history.json"` and confirm immutable revision increments.
+- **Daemon restart recovery.** Run `famlr --home "$FAMLR_HOME" daemon restart` and `famlr --home "$FAMLR_HOME" daemon status`. Daemon returns `"running": true` and `capture-evidence` confirms `state.db` retains prior triggers/tickets.
+
+## Gotchas
+
+- `policy rollback 1` creates a new revision whose config matches revision 1; if you already ran `configure-agy`, re-run `configure-agy` afterward before running L2 agent journeys.

@@ -1,0 +1,406 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+
+usage() {
+  cat <<'EOF'
+Usage: verify-famlr.sh <subcommand> [--env <verify.env>]
+
+Subcommands:
+  launch             Create isolated FAMLR_HOME/VERIFY_BIN/EVIDENCE_DIR, init & start daemon
+  doctor             Read-only isolation and health check
+  configure-agy      Add a policy revision setting VERIFY_DRIVER (default: agy) and VERIFY_MODEL (default: gemini-4-hydrogen-medium)
+  smoke-l1           Run 0-token L1 compiled CLI + Bus + famlr-mcp stdio JSON-RPC smoke
+  smoke-l3a-feishu   Run automated Feishu source smoke with a temporary mock lark-cli shim
+  capture-evidence   Snapshot daemon.log, trace, CLI views, and state.db into EVIDENCE_DIR
+  cleanup            Stop isolated daemon & Herdr session, delete temp dirs, preserve EVIDENCE_DIR
+EOF
+}
+
+load_env_file() {
+  local env_file=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --env)
+        env_file="${2:-}"
+        shift 2
+        ;;
+      *)
+        shift
+        ;;
+    esac
+  done
+  if [[ -z "$env_file" && -n "${VERIFY_ENV_FILE:-}" ]]; then
+    env_file="$VERIFY_ENV_FILE"
+  fi
+  if [[ -n "$env_file" ]]; then
+    if [[ ! -f "$env_file" ]]; then
+      echo "ERROR: env file not found: $env_file" >&2
+      exit 1
+    fi
+    # shellcheck disable=SC1090
+    source "$env_file"
+  fi
+}
+
+assert_isolated() {
+  local prod_home
+  prod_home="$(cd "$HOME" && pwd)/.famlr"
+  if [[ -z "${FAMLR_HOME:-}" ]]; then
+    echo "ERROR: FAMLR_HOME is not set" >&2
+    exit 1
+  fi
+  local resolved_home
+  resolved_home="$(realpath -m "$FAMLR_HOME")"
+  if [[ "$resolved_home" == "$prod_home" ]]; then
+    echo "ERROR: refusing to run against production FAMLR_HOME ($prod_home)" >&2
+    exit 1
+  fi
+  if [[ -z "${FAMLR_HERDR_SESSION:-}" || "$FAMLR_HERDR_SESSION" == "famlr" ]]; then
+    echo "ERROR: FAMLR_HERDR_SESSION must be set to a non-'famlr' isolated session name" >&2
+    exit 1
+  fi
+  if [[ -z "${VERIFY_BIN:-}" || ! -d "${VERIFY_BIN:-}" ]]; then
+    echo "ERROR: VERIFY_BIN is missing or not a directory" >&2
+    exit 1
+  fi
+  if [[ -z "${EVIDENCE_DIR:-}" ]]; then
+    echo "ERROR: EVIDENCE_DIR is not set" >&2
+    exit 1
+  fi
+  export PATH="$VERIFY_BIN:$PATH"
+}
+
+cmd_launch() {
+  local cli_entry="$REPO_ROOT/dist/cli/main.js"
+  local mcp_entry="$REPO_ROOT/dist/mcp/bin.js"
+  if [[ ! -f "$cli_entry" || ! -f "$mcp_entry" ]]; then
+    echo "ERROR: compiled artifacts missing in $REPO_ROOT/dist/. Run 'pnpm build' first." >&2
+    exit 1
+  fi
+  chmod +x "$cli_entry" "$mcp_entry"
+
+  local run_id
+  run_id="$(date +%Y%m%d-%H%M%S)-$$"
+  export FAMLR_HOME="/tmp/famlr-verify-${run_id}"
+  export FAMLR_HERDR_SESSION="famlr-verify-${run_id}"
+  export VERIFY_BIN="/tmp/famlr-verify-${run_id}-bin"
+  export EVIDENCE_DIR="/tmp/famlr-verify-evidence-${run_id}"
+
+  mkdir -p "$FAMLR_HOME" "$VERIFY_BIN" "$EVIDENCE_DIR"
+  ln -sf "$cli_entry" "$VERIFY_BIN/famlr"
+  ln -sf "$mcp_entry" "$VERIFY_BIN/famlr-mcp"
+  export PATH="$VERIFY_BIN:$PATH"
+
+  local env_file="$FAMLR_HOME/verify.env"
+  cat >"$env_file" <<EOF
+export REPO_ROOT="$REPO_ROOT"
+export FAMLR_HOME="$FAMLR_HOME"
+export FAMLR_HERDR_SESSION="$FAMLR_HERDR_SESSION"
+export VERIFY_BIN="$VERIFY_BIN"
+export EVIDENCE_DIR="$EVIDENCE_DIR"
+EOF
+
+  famlr --home "$FAMLR_HOME" init --owner-open-id ou_verify_owner >"$EVIDENCE_DIR/init.json"
+  famlr --home "$FAMLR_HOME" daemon start >"$EVIDENCE_DIR/daemon-start.json"
+
+  echo "VERIFY_ENV_FILE=$env_file"
+  echo "FAMLR_HOME=$FAMLR_HOME"
+  echo "FAMLR_HERDR_SESSION=$FAMLR_HERDR_SESSION"
+  echo "VERIFY_BIN=$VERIFY_BIN"
+  echo "EVIDENCE_DIR=$EVIDENCE_DIR"
+}
+
+cmd_doctor() {
+  assert_isolated
+  [[ -f "$REPO_ROOT/dist/cli/main.js" ]] || { echo "ERROR: dist/cli/main.js missing" >&2; exit 1; }
+  [[ -f "$REPO_ROOT/dist/mcp/bin.js" ]] || { echo "ERROR: dist/mcp/bin.js missing" >&2; exit 1; }
+
+  local resolved_famlr resolved_mcp
+  resolved_famlr="$(command -v famlr)"
+  resolved_mcp="$(command -v famlr-mcp)"
+  if [[ "$resolved_famlr" != "$VERIFY_BIN/famlr" || "$resolved_mcp" != "$VERIFY_BIN/famlr-mcp" ]]; then
+    echo "ERROR: famlr/famlr-mcp not resolving to $VERIFY_BIN (got $resolved_famlr, $resolved_mcp)" >&2
+    exit 1
+  fi
+
+  local status_json
+  status_json="$(famlr --home "$FAMLR_HOME" daemon status)"
+  node -e '
+    const fs = require("node:fs");
+    const status = JSON.parse(process.argv[1]);
+    if (status.running !== true) throw new Error("daemon not running: " + JSON.stringify(status));
+    const lockPid = Number(fs.readFileSync(process.argv[2], "utf8").trim());
+    if (!Number.isFinite(lockPid) || lockPid <= 0) throw new Error("invalid lock pid");
+    process.kill(lockPid, 0);
+  ' "$status_json" "$FAMLR_HOME/famlr.lock"
+
+  [[ -f "$FAMLR_HOME/state.db" ]] || { echo "ERROR: state.db missing" >&2; exit 1; }
+  git -C "$FAMLR_HOME/wiki" log --oneline -n 1 >/dev/null
+
+  echo "DOCTOR_OK famlr=$resolved_famlr session=$FAMLR_HERDR_SESSION home=$FAMLR_HOME"
+}
+
+cmd_configure_agy() {
+  assert_isolated
+  local driver="${VERIFY_DRIVER:-agy}"
+  local model="${VERIFY_MODEL:-gemini-4-hydrogen-medium}"
+
+  node --input-type=module -e '
+    import { DatabaseSync } from "node:sqlite";
+    const db = new DatabaseSync(process.argv[1]);
+    const driver = process.argv[2];
+    const model = process.argv[3];
+    const row = db.prepare("SELECT revision, payload FROM versions WHERE scope = ? ORDER BY revision DESC LIMIT 1").get("policy");
+    if (!row) throw new Error("No policy revision found");
+    const nextRev = Number(row.revision) + 1;
+    const config = JSON.parse(String(row.payload));
+    config.defaultMainDriver = driver;
+    config.defaultMainModel = model;
+    config.defaultExecutorDriver = driver;
+    config.defaultExecutorModel = model;
+    config.executorDrivers = {
+      ...(config.executorDrivers ?? {}),
+      [driver]: { enabled: true, defaultModel: model, description: "Verification driver" },
+    };
+    const now = new Date().toISOString();
+    db.prepare(
+      "INSERT INTO versions (scope, revision, origin, created_at, payload) VALUES (?, ?, ?, ?, ?)"
+    ).run("policy", nextRev, "verify-famlr", now, JSON.stringify(config));
+    db.close();
+    console.log(JSON.stringify({ revision: nextRev, driver, model }));
+  ' "$FAMLR_HOME/state.db" "$driver" "$model"
+
+  famlr --home "$FAMLR_HOME" daemon restart >/dev/null
+  famlr --home "$FAMLR_HOME" policy show
+}
+
+cmd_smoke_l1() {
+  assert_isolated
+  local out_dir="$EVIDENCE_DIR/l1"
+  mkdir -p "$out_dir"
+
+  famlr --home "$FAMLR_HOME" policy show >"$out_dir/policy-show-initial.json"
+  famlr --home "$FAMLR_HOME" policy pause >"$out_dir/policy-pause.json"
+  famlr --home "$FAMLR_HOME" daemon restart >"$out_dir/daemon-restart.json"
+  famlr --home "$FAMLR_HOME" daemon status >"$out_dir/daemon-status-after-restart.json"
+  famlr --home "$FAMLR_HOME" policy resume >"$out_dir/policy-resume.json"
+  famlr --home "$FAMLR_HOME" policy history >"$out_dir/policy-history.json"
+  famlr --home "$FAMLR_HOME" policy rollback 1 >"$out_dir/policy-rollback.json"
+
+  famlr --home "$FAMLR_HOME" sources list >"$out_dir/sources-list.json"
+  famlr --home "$FAMLR_HOME" sources show local >"$out_dir/sources-show-local.json"
+  famlr --home "$FAMLR_HOME" sources disable cron >"$out_dir/sources-disable-cron.json"
+  famlr --home "$FAMLR_HOME" sources enable cron >"$out_dir/sources-enable-cron.json"
+  famlr --home "$FAMLR_HOME" sources logs cron --lines 20 >"$out_dir/sources-logs-cron.txt" 2>&1 || true
+
+  famlr --home "$FAMLR_HOME" trace --json >"$out_dir/trace.json"
+  famlr --home "$FAMLR_HOME" logs --lines 50 >"$out_dir/logs-tail.txt" 2>&1 || true
+
+  node --input-type=module -e '
+    import { spawn } from "node:child_process";
+    import fs from "node:fs";
+    const child = spawn("famlr-mcp", ["--home", process.argv[1]], {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: process.env,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => { stdout += d.toString("utf8"); });
+    child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+    const reqs = [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "verify-famlr", version: "1.0.0" } } },
+      { jsonrpc: "2.0", id: 2, method: "notifications/initialized", params: {} },
+      { jsonrpc: "2.0", id: 3, method: "tools/list", params: {} },
+    ];
+    for (const r of reqs) {
+      child.stdin.write(JSON.stringify(r) + "\n");
+    }
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      if (stdout.includes("\"id\":3")) break;
+      await new Promise(r => setTimeout(r, 50));
+    }
+    child.stdin.end();
+    child.kill("SIGTERM");
+    if (!stdout.includes("\"id\":1") || !stdout.includes("\"id\":3") || !stdout.includes("famlr_route")) {
+      throw new Error("Unexpected famlr-mcp output: stdout=" + stdout + " stderr=" + stderr);
+    }
+    fs.writeFileSync(process.argv[2], stdout, "utf8");
+  ' "$FAMLR_HOME" "$out_dir/mcp-tools.jsonl"
+
+  echo "SMOKE_L1_OK evidence=$out_dir"
+}
+
+cmd_smoke_l3a_feishu() {
+  assert_isolated
+  local out_dir="$EVIDENCE_DIR/l3a"
+  mkdir -p "$out_dir"
+
+  local mock_lark="$VERIFY_BIN/lark-cli"
+  local cleanup_mock=1
+  trap 'if [[ "$cleanup_mock" -eq 1 ]]; then rm -f "$mock_lark"; fi' RETURN
+
+  cat >"$mock_lark" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" == "--profile" ]]; then
+  shift 2
+fi
+cmd="${1:-}"
+sub="${2:-}"
+if [[ "$cmd" == "event" && "$sub" == "consume" ]]; then
+  event_key="${3:-}"
+  echo "[event] ready event_key=${event_key}" >&2
+  if [[ "$event_key" == "im.message.receive_v1" ]]; then
+    sleep 0.5
+    now_ms="$(( $(date +%s) * 1000 ))"
+    printf '%s\n' "{\"schema\":\"2.0\",\"header\":{\"event_id\":\"evt_l3a_owner_1\",\"event_type\":\"im.message.receive_v1\",\"create_time\":\"${now_ms}\"},\"event\":{\"sender\":{\"sender_id\":{\"open_id\":\"ou_verify_owner\"},\"sender_type\":\"user\"},\"message\":{\"message_id\":\"om_l3a_owner_1\",\"chat_id\":\"oc_l3a_1\",\"chat_type\":\"p2p\",\"message_type\":\"text\",\"content\":\"{\\\"text\\\":\\\"l3a feishu smoke\\\"}\"}}}"
+    printf '%s\n' "{\"schema\":\"2.0\",\"header\":{\"event_id\":\"evt_l3a_echo_1\",\"event_type\":\"im.message.receive_v1\",\"create_time\":\"${now_ms}\"},\"event\":{\"sender\":{\"sender_id\":{\"open_id\":\"ou_verify_bot\"},\"sender_type\":\"app\"},\"message\":{\"message_id\":\"om_l3a_echo_1\",\"chat_id\":\"oc_l3a_1\",\"chat_type\":\"p2p\",\"message_type\":\"text\",\"content\":\"{\\\"text\\\":\\\"bot self echo\\\"}\"}}}"
+  fi
+  while IFS= read -r _line; do
+    :
+  done
+  exit 0
+fi
+if [[ "$cmd" == "im" && "$sub" == "+messages-search" ]]; then
+  printf '{"code":0,"data":{"items":[]}}\n'
+  exit 0
+fi
+printf '{"code":0,"data":{}}\n'
+EOF
+  chmod +x "$mock_lark"
+
+  node --input-type=module -e '
+    import { DatabaseSync } from "node:sqlite";
+    const db = new DatabaseSync(process.argv[1]);
+    const row = db.prepare("SELECT payload FROM sources WHERE id = ?").get("feishu");
+    const sourceRecord = row ? JSON.parse(String(row.payload)) : {};
+    sourceRecord.config = {
+      ...(sourceRecord.config ?? {}),
+      botOpenId: "ou_verify_bot",
+      topicPollIntervalMs: 0,
+    };
+    sourceRecord.enabled = true;
+    db.prepare("UPDATE sources SET payload = ?, enabled = 1 WHERE id = ?").run(JSON.stringify(sourceRecord), "feishu");
+    db.close();
+  ' "$FAMLR_HOME/state.db"
+
+  famlr --home "$FAMLR_HOME" daemon restart >"$out_dir/daemon-restart.json"
+
+  local ok=0
+  for _ in $(seq 1 40); do
+    if node --input-type=module -e '
+      import { DatabaseSync } from "node:sqlite";
+      const db = new DatabaseSync(process.argv[1], { readOnly: true });
+      const rows = db.prepare("SELECT id, source, payload FROM triggers WHERE source = ?").all("feishu");
+      db.close();
+      const texts = rows.map(r => {
+        try { return String(JSON.parse(String(r.payload)).text ?? ""); } catch { return String(r.payload ?? ""); }
+      });
+      const hasOwner = texts.some(t => t.includes("l3a feishu smoke"));
+      const hasEcho = texts.some(t => t.includes("bot self echo"));
+      if (hasEcho) process.exit(2);
+      if (hasOwner) process.exit(0);
+      process.exit(1);
+    ' "$FAMLR_HOME/state.db"; then
+      ok=1
+      break
+    fi
+    sleep 0.25
+  done
+
+  famlr --home "$FAMLR_HOME" sources logs feishu --lines 100 >"$out_dir/feishu-source.log" 2>&1 || true
+  node --input-type=module -e '
+    import { DatabaseSync } from "node:sqlite";
+    import fs from "node:fs";
+    const db = new DatabaseSync(process.argv[1], { readOnly: true });
+    const rows = db.prepare("SELECT id, source, external_id, at, disposition, payload FROM triggers WHERE source = ?").all("feishu");
+    db.close();
+    fs.writeFileSync(process.argv[2], JSON.stringify(rows, null, 2), "utf8");
+  ' "$FAMLR_HOME/state.db" "$out_dir/feishu-triggers.json"
+
+  famlr --home "$FAMLR_HOME" sources disable feishu >"$out_dir/sources-disable-feishu.json"
+  rm -f "$mock_lark"
+  cleanup_mock=0
+
+  if [[ "$ok" -ne 1 ]]; then
+    echo "ERROR: L3a feishu smoke did not ingest owner trigger within timeout. See $out_dir/feishu-source.log" >&2
+    exit 1
+  fi
+
+  echo "SMOKE_L3A_FEISHU_OK evidence=$out_dir"
+}
+
+cmd_capture_evidence() {
+  assert_isolated
+  local snap_dir="$EVIDENCE_DIR/snapshot"
+  mkdir -p "$snap_dir"
+
+  cp -f "$FAMLR_HOME/logs/daemon.log" "$snap_dir/daemon.log" 2>/dev/null || true
+  famlr --home "$FAMLR_HOME" trace --json >"$snap_dir/trace.json" 2>&1 || true
+  famlr --home "$FAMLR_HOME" policy show >"$snap_dir/policy-show.json" 2>&1 || true
+  famlr --home "$FAMLR_HOME" sources list >"$snap_dir/sources-list.json" 2>&1 || true
+  famlr --home "$FAMLR_HOME" tickets list >"$snap_dir/tickets-list.json" 2>&1 || true
+  herdr --session "$FAMLR_HERDR_SESSION" agent list >"$snap_dir/herdr-agents.txt" 2>&1 || true
+  git -C "$FAMLR_HOME/wiki" status -sb >"$snap_dir/wiki-status.txt" 2>&1 || true
+  git -C "$FAMLR_HOME/wiki" diff >"$snap_dir/wiki-diff.txt" 2>&1 || true
+
+  node --input-type=module -e '
+    import { DatabaseSync } from "node:sqlite";
+    import fs from "node:fs";
+    const db = new DatabaseSync(process.argv[1], { readOnly: true });
+    const tables = ["triggers", "decisions", "tickets", "outbox", "sources", "versions"];
+    const counts = {};
+    for (const t of tables) {
+      counts[t] = db.prepare(`SELECT COUNT(*) AS c FROM ${t}`).get().c;
+    }
+    const latestPolicy = db.prepare("SELECT revision, origin, created_at FROM versions WHERE scope = ? ORDER BY revision DESC LIMIT 1").get("policy");
+    db.close();
+    fs.writeFileSync(process.argv[2], JSON.stringify({ counts, latestPolicy }, null, 2), "utf8");
+  ' "$FAMLR_HOME/state.db" "$snap_dir/state-summary.json"
+
+  echo "EVIDENCE_CAPTURED dir=$snap_dir"
+}
+
+cmd_cleanup() {
+  assert_isolated
+  if [[ -x "$VERIFY_BIN/famlr" && -d "$FAMLR_HOME" ]]; then
+    famlr --home "$FAMLR_HOME" daemon stop >/dev/null 2>&1 || true
+  fi
+  if command -v herdr >/dev/null 2>&1; then
+    if herdr session list 2>/dev/null | grep -Fwq "$FAMLR_HERDR_SESSION"; then
+      herdr session stop "$FAMLR_HERDR_SESSION" >/dev/null 2>&1 || true
+      herdr session delete "$FAMLR_HERDR_SESSION" >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -rf "$FAMLR_HOME" "$VERIFY_BIN"
+  echo "CLEANUP_OK evidence_preserved=$EVIDENCE_DIR"
+  ls -la "$EVIDENCE_DIR"
+}
+
+subcommand="${1:-}"
+if [[ -z "$subcommand" ]]; then
+  usage
+  exit 1
+fi
+shift
+load_env_file "$@"
+
+case "$subcommand" in
+  launch) cmd_launch ;;
+  doctor) cmd_doctor ;;
+  configure-agy) cmd_configure_agy ;;
+  smoke-l1) cmd_smoke_l1 ;;
+  smoke-l3a-feishu) cmd_smoke_l3a_feishu ;;
+  capture-evidence) cmd_capture_evidence ;;
+  cleanup) cmd_cleanup ;;
+  -h|--help|help) usage ;;
+  *)
+    echo "Unknown subcommand: $subcommand" >&2
+    usage
+    exit 1
+    ;;
+esac

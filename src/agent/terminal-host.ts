@@ -129,6 +129,21 @@ async function defaultExec(
 }
 
 /**
+ * Resolves the Herdr session name from an explicit override, `FAMLR_HERDR_SESSION`, or `'famlr'`.
+ */
+export function resolveHerdrSessionName(explicit?: string): string {
+  const fromExplicit = explicit?.trim()
+  if (fromExplicit !== undefined && fromExplicit !== '') {
+    return fromExplicit
+  }
+  const fromEnvironment = process.env.FAMLR_HERDR_SESSION?.trim()
+  if (fromEnvironment !== undefined && fromEnvironment !== '') {
+    return fromEnvironment
+  }
+  return 'famlr'
+}
+
+/**
  * TerminalHost backed by `herdr --session <sessionName>` (default `'famlr'`).
  * Never inspects or mutates the user's default Herdr session.
  */
@@ -143,7 +158,7 @@ export class HerdrHost implements TerminalHost {
   readonly sessionName: string
 
   constructor(options: HerdrHostOptions = {}) {
-    this.sessionName = options.sessionName ?? 'famlr'
+    this.sessionName = resolveHerdrSessionName(options.sessionName)
     this.workspaceLabel = options.workspaceLabel ?? 'famlr'
     this.defaultCwd = options.defaultCwd ?? process.cwd()
     this.herdrBin = options.herdrBin ?? 'herdr'

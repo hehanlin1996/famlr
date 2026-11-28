@@ -1,0 +1,115 @@
+---
+name: verify-famlr
+description: "End-to-end verification skill for famlr (CLI, daemon, Unix socket bus, famlr-mcp, Herdr + real Agent drivers, and Feishu source). Use after code changes to prove real compiled-artifact behavior in an isolated FAMLR_HOME and FAMLR_HERDR_SESSION without touching ~/.famlr."
+---
+
+# Verify famlr
+
+Scripted end-to-end verification for `famlr`. It compiles the real `dist/cli/main.js` and `dist/mcp/bin.js` artifacts, launches an isolated `famlr` daemon inside a disposable `FAMLR_HOME` and `FAMLR_HERDR_SESSION`, exercises the CLI, Unix socket bus, `famlr-mcp` stdio protocol, Herdr + real Agent drivers, and Feishu source daemon, and preserves proof artifacts outside `FAMLR_HOME` after teardown.
+
+## Isolation & Safety Guard
+
+A live production `~/.famlr` daemon and `herdr --session famlr` session may be running on this host.
+
+- **ALWAYS** use a disposable `FAMLR_HOME=/tmp/famlr-verify-<runId>` and `FAMLR_HERDR_SESSION=famlr-verify-<runId>`.
+- **NEVER** inspect, mutate, or stop `~/.famlr` or `herdr --session famlr`.
+- **NEVER** kill processes by name (`pkill`, `killall`); `cleanup` stops only the daemon in `$FAMLR_HOME` and the `$FAMLR_HERDR_SESSION` Herdr session.
+- `scripts/verify-famlr.sh` enforces `assert_isolated()` before every subcommand and aborts if `FAMLR_HOME` resolves to `$HOME/.famlr` or `FAMLR_HERDR_SESSION` is `famlr` or empty.
+
+## Launch
+
+Build the compiled artifacts first, then launch an isolated verification instance:
+
+```bash
+pnpm build
+.agents/skills/verify-famlr/scripts/verify-famlr.sh launch
+```
+
+`launch` performs:
+1. Creates disposable directories `/tmp/famlr-verify-<runId>` (`FAMLR_HOME`), `/tmp/famlr-verify-<runId>-bin` (`VERIFY_BIN` with executable symlinks `famlr` -> `dist/cli/main.js` and `famlr-mcp` -> `dist/mcp/bin.js`), and `/tmp/famlr-verify-evidence-<runId>` (`EVIDENCE_DIR`).
+2. Writes `$FAMLR_HOME/verify.env` containing `FAMLR_HOME`, `FAMLR_HERDR_SESSION`, `VERIFY_BIN`, `EVIDENCE_DIR`, and `REPO_ROOT`.
+3. Runs `famlr --home "$FAMLR_HOME" init --owner-open-id ou_verify_owner`.
+4. Starts the background daemon with `FAMLR_HOME` and `FAMLR_HERDR_SESSION` exported and waits until `famlr daemon status` reports `"running": true`.
+
+Pass `--env <path-to-verify.env>` (or export `VERIFY_ENV_FILE=<path-to-verify.env>`) to subsequent subcommands.
+
+## Doctor
+
+Run the read-only health check before driving any feature or whenever an instance looks unhealthy:
+
+```bash
+.agents/skills/verify-famlr/scripts/verify-famlr.sh doctor --env /tmp/famlr-verify-<runId>/verify.env
+```
+
+`doctor` verifies:
+- `dist/cli/main.js` and `dist/mcp/bin.js` exist.
+- `FAMLR_HOME` is not `~/.famlr` and `FAMLR_HERDR_SESSION` is not `famlr`.
+- `which famlr` and `which famlr-mcp` resolve inside `$VERIFY_BIN`.
+- `famlr daemon status` returns `"running": true` and the PID in `famlr.lock` is alive.
+- `state.db` is readable and `wiki/` has its initial Git commit.
+
+## Drive (3-Tier Verification Loop)
+
+Read [`features/README.md`](./features/README.md) first, then follow the matching feature recipe.
+
+- **L1 — Real compiled CLI + Bus + MCP + Lifecycle smoke (0 tokens, ~10s, mandatory every iteration):**
+  ```bash
+  .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l1 --env /tmp/famlr-verify-<runId>/verify.env
+  ```
+  Exercises `policy show/pause/resume/history/rollback 1`, `sources list/show/enable/disable/logs`, `trace --json`, `daemon restart`, and real `famlr-mcp` stdio JSON-RPC (`initialize` + `tools/list`).
+
+- **L2 — Real Herdr + Real Agent E2E (default `agy` + `gemini-4-hydrogen-medium`):**
+  Configure the isolated policy to use `agy` (or override with `VERIFY_DRIVER` / `VERIFY_MODEL` for `codex`/`claude` spot checks):
+  ```bash
+  .agents/skills/verify-famlr/scripts/verify-famlr.sh configure-agy --env /tmp/famlr-verify-<runId>/verify.env
+  ```
+  Then drive the mapped journeys in [`features/`](./features/README.md):
+  - [`init-daemon-mcp.md`](./features/init-daemon-mcp.md)
+  - [`direct-chat-and-wiki.md`](./features/direct-chat-and-wiki.md)
+  - [`ticket-worker-and-drivers.md`](./features/ticket-worker-and-drivers.md)
+  - [`restart-recovery-and-policy-gates.md`](./features/restart-recovery-and-policy-gates.md)
+  - [`sources-cron-and-feishu.md`](./features/sources-cron-and-feishu.md)
+
+- **L3a — Automated Feishu Source (`mock lark-cli` driving real `famlr internal source-feishu`):**
+  ```bash
+  .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l3a-feishu --env /tmp/famlr-verify-<runId>/verify.env
+  ```
+  Installs a temporary mock `lark-cli` shim in `$VERIFY_BIN`, enables `feishu` in the isolated `FAMLR_HOME`, confirms real `source-feishu` reaches `[feishu] ws.ready`, ingests an owner `im.message.receive_v1` event into `state.db`, filters bot self-echo, and restores `feishu` to disabled.
+
+- **L3b — Manual Real Feishu Bot (on-demand only):**
+  Used only when changing real Feishu OpenAPI / `lark-cli` integration; see [`features/sources-cron-and-feishu.md`](./features/sources-cron-and-feishu.md).
+
+## Evidence
+
+Proof artifacts are written to `$EVIDENCE_DIR` (outside `$FAMLR_HOME` so `cleanup` never deletes them). Run `capture-evidence` before `cleanup`:
+
+```bash
+.agents/skills/verify-famlr/scripts/verify-famlr.sh capture-evidence --env /tmp/famlr-verify-<runId>/verify.env
+```
+
+Proof standards:
+- Exercise the real compiled `famlr` / `famlr-mcp` entrypoints, never internal test-only setters.
+- Capture both the command/action and resulting state (`stdout`, `stderr`, exit code, `state.db` snapshot via `node:sqlite`, `logs/daemon.log`, `famlr trace --json`, and for L2 `herdr --session "$FAMLR_HERDR_SESSION" agent list` + `git -C "$FAMLR_HOME/wiki" diff`).
+- Mocks are permitted only at the external `lark-cli` boundary in L3a.
+
+## Cleanup
+
+Always run `cleanup` after verification (including after any failed attempt):
+
+```bash
+.agents/skills/verify-famlr/scripts/verify-famlr.sh cleanup --env /tmp/famlr-verify-<runId>/verify.env
+```
+
+`cleanup` stops the isolated daemon via `famlr --home "$FAMLR_HOME" daemon stop`, stops and deletes only `$FAMLR_HERDR_SESSION` if present in `herdr session list`, removes `$FAMLR_HOME` and `$VERIFY_BIN`, and prints `$EVIDENCE_DIR` confirming all proof files survived.
+
+## Helpers
+
+| Subcommand | Purpose |
+| --- | --- |
+| `launch` | Create isolated `FAMLR_HOME`, `VERIFY_BIN`, `EVIDENCE_DIR`, init & start daemon |
+| `doctor --env <file>` | Read-only health & isolation check |
+| `configure-agy --env <file>` | Insert new policy revision for `VERIFY_DRIVER` (default `agy`) + `VERIFY_MODEL` (default `gemini-4-hydrogen-medium`) |
+| `smoke-l1 --env <file>` | Run 0-token L1 CLI, policy, sources, daemon restart, and `famlr-mcp` stdio JSON-RPC suite |
+| `smoke-l3a-feishu --env <file>` | Run automated `source-feishu` ingestion & self-echo filter smoke with mock `lark-cli` |
+| `capture-evidence --env <file>` | Snapshot logs, trace, CLI views, and `state.db` summary to `$EVIDENCE_DIR/snapshot/` |
+| `cleanup --env <file>` | Stop isolated daemon & Herdr session, delete scratch dirs, preserve `$EVIDENCE_DIR` |
