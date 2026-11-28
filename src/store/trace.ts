@@ -1,9 +1,9 @@
-import type { Decision, Ticket, Trigger, TriggerDisposition } from '../core/index.ts'
+import type { Assignment, Decision, Ticket, Trigger, TriggerDisposition } from '../core/index.ts'
 import type { OutboxStatus } from './outbox.ts'
 import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { key, latestAssignment } from '../core/index.ts'
+import { key } from '../shared/ids.ts'
 
 export interface TraceOutboxItem {
   id: string
@@ -236,7 +236,7 @@ function collectTicketIds(disposition: TriggerDisposition | undefined, decision:
   return [...ids]
 }
 
-function resolveTicketStatus(ticket: Ticket, latest: ReturnType<typeof latestAssignment>): string {
+function resolveTicketStatus(ticket: Ticket, latest: Assignment | undefined): string {
   if (ticket.ended !== undefined) {
     return ticket.ended.reason
   }
@@ -244,7 +244,7 @@ function resolveTicketStatus(ticket: Ticket, latest: ReturnType<typeof latestAss
 }
 
 function summarizeTicket(ticket: Ticket): TraceTicketSummary {
-  const latest = latestAssignment(ticket)
+  const latest = ticket.assignments.at(-1)
   const summary = latest?.report?.summary ?? ticket.title
   return {
     id: ticket.id,

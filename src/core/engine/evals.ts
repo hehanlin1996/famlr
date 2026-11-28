@@ -1,48 +1,16 @@
-import type { Assignment, Decision, Mandate, Thread, Ticket, Trigger } from './model.ts'
+import type { Assignment, Decision, Thread, Ticket, Trigger } from '../domain/model.ts'
+import type { Candidate } from '../domain/ports.ts'
+import type { DecisionOutcome } from './evals-decision.ts'
 import type { PartDependencies } from './part.ts'
-import type { Candidate } from './ports.ts'
-import type { Reason, ReasonCode } from './reasons.ts'
 import type { Replies } from './replies.ts'
 import type { Tickets } from './tickets.ts'
-import { DomainError } from './errors.ts'
-import { isoTime, key } from './ids.ts'
-import {
-  inheritAssignmentConfig,
-  latestAssignment,
-  runningAssignment,
-} from './model.ts'
+import { DomainError } from '../domain/errors.ts'
+import { isoTime, key } from '../domain/ids.ts'
+import { inheritAssignmentConfig, latestAssignment, runningAssignment } from '../domain/model.ts'
+import { buildEvalDecision } from './evals-decision.ts'
 import { effectiveModeForTrigger, enqueueForEval, hasOwnThreadTickets, updateDisposition } from './part.ts'
 
-export type DecisionOutcome
-  = | {
-    kind: 'direct_reply'
-    text: string
-    matchedRules?: string[]
-    reasons?: Reason[]
-  }
-  | {
-    kind: 'accept'
-    title: string
-    scope: string
-    slug?: string
-    driver?: string
-    model?: string
-    acknowledgement?: string
-    matchedRules?: string[]
-    reasons?: Reason[]
-  }
-  | {
-    kind: 'stop' | 'ignore' | 'unavailable'
-    matchedRules?: string[]
-    reasons?: Reason[]
-  }
-
-function simpleReasonCode(kind: 'stop' | 'ignore' | 'unavailable'): ReasonCode {
-  if (kind === 'stop') {
-    return 'stopped'
-  }
-  return kind === 'ignore' ? 'ignored' : 'unavailable'
-}
+export type { DecisionOutcome } from './evals-decision.ts'
 
 /**
  * Owns Evaluation deadlines, Candidate delivery, Main decisions, attach, and reevaluate.
@@ -155,216 +123,6 @@ export class Evals {
       triggerIds,
       at: now,
     })
-  }
-
-  private buildMandateForAccept(options: {
-    event_: NonNullable<Thread['evaluating']>
-    trigger: Trigger
-    strength: NonNullable<Trigger['strength']>
-    matchedRules: string[]
-    now: string
-  }): Mandate {
-    const { event_, trigger, strength, matchedRules, now } = options
-    return {
-      policyRevision: event_.policyRevision ?? this.deps.policy.policyRevision(),
-      source: trigger.source,
-      scope: event_.scope ?? trigger.scope ?? 'default',
-      ...(Object.keys(trigger.meta).length > 0 && { scopeMeta: { ...trigger.meta } }),
-      ...(event_.cell !== undefined && { cell: event_.cell }),
-      strength,
-      basis: event_.basis ?? (trigger.isOwner ? 'owner' : 'listed'),
-      actorId: trigger.actor.id,
-      matchedRules,
-      at: now,
-    }
-  }
-
-  private guardInferredAccept(options: {
-    event_: NonNullable<Thread['evaluating']>
-    trigger: Trigger
-    strength: NonNullable<Trigger['strength']>
-    matchedRules: string[]
-    outcome: Extract<DecisionOutcome, { kind: 'accept' }>
-    now: string
-  }): Decision | undefined {
-    const { event_, trigger, strength, matchedRules, outcome, now } = options
-    if (effectiveModeForTrigger(this.deps, trigger) === 'observe') {
-      return {
-        id: key('dec', event_.id),
-        evalId: event_.id,
-        threadKey: event_.threadKey,
-        kind: 'would_accept',
-        matchedRules,
-        reasons: outcome.reasons ?? [{ code: 'would_accept' }],
-        at: now,
-      }
-    }
-    if (strength === 'inferred' && !this.deps.policy.admitsInferred(matchedRules)) {
-      return {
-        id: key('dec', event_.id),
-        evalId: event_.id,
-        threadKey: event_.threadKey,
-        kind: 'ignore',
-        matchedRules,
-        reasons: [{ code: 'no_rule_matched', detail: 'Inferred accept requires enabled matching rules' }],
-        at: now,
-      }
-    }
-    return undefined
-  }
-
-  private enqueueAcceptAssignment(options: {
-    ticket: Ticket
-    trigger: Trigger
-    outcome: Extract<DecisionOutcome, { kind: 'accept' }>
-    now: string
-  }): void {
-    const { ticket, trigger, outcome, now } = options
-    const assignment: Assignment = {
-      id: key('asg', ticket.id, '1', now),
-      state: 'queued',
-      ...(outcome.driver !== undefined && { driver: outcome.driver }),
-      ...(outcome.model !== undefined && { model: outcome.model }),
-      createdAt: now,
-    }
-    ticket.assignments.push(assignment)
-    ticket.updatedAt = now
-    this.deps.repo.tickets.save(ticket)
-
-    if (outcome.acknowledgement !== undefined && outcome.acknowledgement !== '' && trigger.channel !== undefined) {
-      this.replies.send({
-        ticketId: ticket.id,
-        channel: trigger.channel,
-        purpose: 'ack',
-        text: outcome.acknowledgement,
-        idempotencyKey: key('ack', ticket.id, trigger.id),
-      })
-      updateDisposition(this.deps, { triggerId: trigger.id, patch: { acked: true }, at: now })
-    }
-
-    this.deps.executor.startTicket(ticket.id, assignment.id)
-  }
-
-  private buildAcceptDecision(options: {
-    thread: Thread
-    event_: NonNullable<Thread['evaluating']>
-    trigger: Trigger
-    outcome: Extract<DecisionOutcome, { kind: 'accept' }>
-    now: string
-  }): Decision {
-    const { thread, event_, trigger, outcome, now } = options
-    const strength = event_.strength ?? trigger.strength
-    const matchedRules = outcome.matchedRules ?? []
-    const blocked = this.guardInferredAccept({ event_, trigger, strength, matchedRules, outcome, now })
-    if (blocked) {
-      return blocked
-    }
-
-    const mandate = this.buildMandateForAccept({ event_, trigger, strength, matchedRules, now })
-    const ticket = this.tickets.createFromTrigger(trigger, event_.triggerIds, {
-      title: outcome.title,
-      scope: outcome.scope,
-      slug: outcome.slug,
-      mandate,
-      driver: outcome.driver,
-      model: outcome.model,
-    })
-    this.enqueueAcceptAssignment({ ticket, trigger, outcome, now })
-
-    return {
-      id: key('dec', event_.id),
-      evalId: event_.id,
-      threadKey: thread.key,
-      kind: 'accept',
-      matchedRules,
-      reasons: outcome.reasons ?? [{ code: 'accepted' }],
-      ticketId: ticket.id,
-      at: now,
-    }
-  }
-
-  private guardInferredOutcome(options: {
-    event_: NonNullable<Thread['evaluating']>
-    trigger: Trigger
-    outcome: DecisionOutcome
-    now: string
-  }): Decision | undefined {
-    const { event_, trigger, outcome, now } = options
-    const strength = event_.strength ?? trigger.strength
-    if (strength !== 'inferred') {
-      return undefined
-    }
-    if (outcome.kind === 'direct_reply') {
-      return {
-        id: key('dec', event_.id),
-        evalId: event_.id,
-        threadKey: event_.threadKey,
-        kind: 'ignore',
-        matchedRules: outcome.matchedRules ?? [],
-        reasons: [{ code: 'inferred_cannot_reply', detail: 'Inferred candidates cannot send direct replies' }],
-        at: now,
-      }
-    }
-    if (outcome.kind === 'stop') {
-      return {
-        id: key('dec', event_.id),
-        evalId: event_.id,
-        threadKey: event_.threadKey,
-        kind: 'ignore',
-        matchedRules: outcome.matchedRules ?? [],
-        reasons: [{ code: 'stop_not_explicit', detail: 'Inferred candidates cannot stop tickets' }],
-        at: now,
-      }
-    }
-    return undefined
-  }
-
-  private buildDecision(options: {
-    thread: Thread
-    event_: NonNullable<Thread['evaluating']>
-    trigger: Trigger
-    outcome: DecisionOutcome
-    now: string
-  }): Decision {
-    const { thread, event_, trigger, outcome, now } = options
-    const blocked = this.guardInferredOutcome({ event_, trigger, outcome, now })
-    if (blocked) {
-      return blocked
-    }
-    if (outcome.kind === 'direct_reply') {
-      if (trigger.channel !== undefined) {
-        this.replies.send({
-          channel: trigger.channel,
-          purpose: 'direct_reply',
-          text: outcome.text,
-          idempotencyKey: key('direct_reply', event_.id),
-        })
-      }
-      return {
-        id: key('dec', event_.id),
-        evalId: event_.id,
-        threadKey: thread.key,
-        kind: 'direct_reply',
-        matchedRules: outcome.matchedRules ?? [],
-        reasons: outcome.reasons ?? [{ code: 'direct_reply' }],
-        replyText: outcome.text,
-        at: now,
-      }
-    }
-
-    if (outcome.kind === 'accept') {
-      return this.buildAcceptDecision({ thread, event_, trigger, outcome, now })
-    }
-
-    return {
-      id: key('dec', event_.id),
-      evalId: event_.id,
-      threadKey: thread.key,
-      kind: outcome.kind,
-      matchedRules: outcome.matchedRules ?? [],
-      reasons: outcome.reasons ?? [{ code: simpleReasonCode(outcome.kind) }],
-      at: now,
-    }
   }
 
   private cancelActiveEvalForAttach(triggerId: string): void {
@@ -578,7 +336,16 @@ export class Evals {
       return this.reassessForPolicyChange(thread, event_, now)
     }
 
-    const decision = this.buildDecision({ thread, event_, trigger, outcome, now })
+    const decision = buildEvalDecision({
+      deps: this.deps,
+      tickets: this.tickets,
+      replies: this.replies,
+      thread,
+      event_,
+      trigger,
+      outcome,
+      now,
+    })
 
     this.deps.repo.decisions.save(decision)
     this.settleEval(thread, decision, now)

@@ -1,45 +1,29 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type {
-  DecisionOutcome,
-  Engine,
-  Goal,
-  PolicyView,
-  Trigger,
-} from '../core/index.ts'
-import type {
-  DurableOutbox,
-  GoalCascadeResult,
-  PolicyConfig,
-  SourceRecord,
-  SqliteStore,
-} from '../store/index.ts'
-import type { RpcRequest } from './protocol.ts'
-import { Buffer } from 'node:buffer'
-import { randomUUID, timingSafeEqual } from 'node:crypto'
+import type { Engine, Goal, PolicyView, Trigger } from '../core/index.ts'
+import type { DurableOutbox, PolicyConfig, SourceRecord, SqliteStore } from '../store/index.ts'
+import type { BusAuthRole, BusRpcContext } from './rpc-handlers.ts'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 import { ZodError } from 'zod'
-import {
-  buildPolicyView,
-  DomainError,
-  key,
-  threadKey,
-} from '../core/index.ts'
-import {
-  buildUpdatedGoalStatus,
-  cascadeDisableGoalSources,
-  mergePolicyConfig,
-  PolicyConfigSchema,
-} from '../store/index.ts'
+import { buildPolicyView, DomainError, key, threadKey } from '../core/index.ts'
+import { PolicyConfigSchema } from '../store/index.ts'
 import {
   CursorPutRequestSchema,
   OutboxClaimRequestSchema,
   OutboxOutcomeSchema,
   PostTriggersRequestSchema,
-
   RpcRequestSchema,
 } from './protocol.ts'
+import {
+  dispatchBusRpc,
+  HttpError,
+  isExecutorAllowedRpc,
+  isTokenMatch,
+  readJsonBody,
+  sendJson,
+} from './rpc-handlers.ts'
 
 export interface BusAuthTokens {
   admin: string
@@ -60,84 +44,7 @@ export interface BusServerOptions {
   onDaemonStatus?: () => Promise<unknown> | unknown
 }
 
-type BusAuthRole = 'admin' | 'executor'
-
-function isTokenMatch(a: string, b: string): boolean {
-  const bufferA = Buffer.from(a, 'utf8')
-  const bufferB = Buffer.from(b, 'utf8')
-  if (bufferA.length !== bufferB.length) {
-    return false
-  }
-  return timingSafeEqual(bufferA, bufferB)
-}
-
-const EXECUTOR_ALLOWED_RPC_METHODS = new Set<RpcRequest['method']>([
-  'report',
-  'ack',
-  'hookEvent',
-])
-
-function isExecutorAllowedRpc(rpcRequest: RpcRequest): boolean {
-  if (EXECUTOR_ALLOWED_RPC_METHODS.has(rpcRequest.method)) {
-    return true
-  }
-  return rpcRequest.method === 'subscription' && rpcRequest.action !== 'unsubscribe'
-}
-
-class HttpError extends Error {
-  readonly statusCode: number
-  readonly code: string
-
-  constructor(statusCode: number, code: string, message: string) {
-    super(message)
-    this.statusCode = statusCode
-    this.code = code
-  }
-}
-
-async function readJsonBody(request: IncomingMessage): Promise<unknown> {
-  const chunks: Buffer[] = []
-  for await (const chunk of request) {
-    chunks.push(chunk instanceof Uint8Array ? Buffer.from(chunk) : Buffer.from(String(chunk)))
-  }
-  const raw = Buffer.concat(chunks).toString('utf8').trim()
-  if (raw === '') {
-    return {}
-  }
-  try {
-    return JSON.parse(raw) as unknown
-  }
-  catch {
-    throw new HttpError(400, 'invalidJson', 'Request body is not valid JSON')
-  }
-}
-
-function sendJson(response: ServerResponse, statusCode: number, payload: unknown): void {
-  const body = JSON.stringify(payload)
-  response.writeHead(statusCode, {
-    'content-type': 'application/json',
-    'content-length': Buffer.byteLength(body),
-  })
-  response.end(body)
-}
-
 function noop(): void {}
-
-function requireNonEmpty(value: string | undefined, label: string): string {
-  if (value === undefined || value === '') {
-    throw new HttpError(400, 'badRequest', `${label} is required`)
-  }
-  return value
-}
-
-function slugifyGoalInput(raw: string): string {
-  return raw
-    .toLowerCase()
-    .trim()
-    .split(/[^a-z0-9]+/)
-    .filter(Boolean)
-    .join('-')
-}
 
 /**
  * Local Unix-socket HTTP JSON bus server exposing trigger intake, source cursors,
@@ -305,319 +212,18 @@ export class BusServer {
     sendJson(response, 200, { ok: true })
   }
 
-  private validateRouteDriver(driver: string | undefined): void {
-    if (!this.options.validateRouteDriver) {
-      return
-    }
-    const policy = this.options.store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
-    const errorMessage = this.options.validateRouteDriver(driver, policy)
-    if (errorMessage !== undefined) {
-      throw new HttpError(400, 'invalidDriver', errorMessage)
-    }
-  }
-
-  private async handleRpcRoute(request: Extract<RpcRequest, { method: 'route' }>): Promise<unknown> {
-    const { engine } = this.options
-    if (request.attachTicketId !== undefined && request.attachTicketId !== '') {
-      return engine.attach(request.attachTicketId, request.triggerId, request.note)
-    }
-    if (!request.outcome) {
-      throw new HttpError(400, 'badRequest', 'route requires outcome or attachTicketId')
-    }
-    if (request.outcome.kind === 'accept') {
-      this.validateRouteDriver(request.outcome.driver)
-    }
-    const normalizedOutcome = {
-      ...request.outcome,
-      ...(request.outcome.reasons && {
-        reasons: request.outcome.reasons.map(({ message, detail, ...rest }) => {
-          const resolvedDetail = detail ?? message
-          return {
-            ...rest,
-            ...(resolvedDetail !== undefined && { detail: resolvedDetail }),
-          }
-        }),
-      }),
-    }
-    return engine.decide(request.triggerId, normalizedOutcome as DecisionOutcome)
-  }
-
-  private handleRpcSubscription(request: Extract<RpcRequest, { method: 'subscription' }>): unknown {
-    const { engine } = this.options
-    switch (request.action) {
-      case 'unsubscribe': {
-        const threadKey = requireNonEmpty(request.threadKey, 'threadKey')
-        return { unsubscribed: engine.unsubscribe(threadKey) }
-      }
-      case 'followForContext': {
-        const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
-        if (!request.thread) {
-          throw new HttpError(400, 'badRequest', 'ticketId and thread are required')
-        }
-        return { followed: engine.followForContext(ticketId, request.thread) }
-      }
-      case 'markUnrelated': {
-        const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
-        const threadKey = requireNonEmpty(request.threadKey, 'threadKey')
-        const reason = requireNonEmpty(request.reason, 'reason')
-        engine.markUnrelated(ticketId, threadKey, reason)
-        return { ok: true }
-      }
-      case 'handback': {
-        const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
-        const triggerId = requireNonEmpty(request.triggerId, 'triggerId')
-        const reason = requireNonEmpty(request.reason, 'reason')
-        return { handedBack: engine.handback(ticketId, triggerId, reason) }
-      }
-    }
-  }
-
-  private queryTicketById(rawId: string | undefined): unknown {
-    const id = requireNonEmpty(rawId, 'id')
-    const ticket = this.options.store.tickets.get(id)
-    if (!ticket) {
-      throw new HttpError(404, 'notFound', `Unknown ticket: ${id}`)
-    }
-    return ticket
-  }
-
-  private queryVersions(limit = 50): unknown {
+  private createRpcContext(): BusRpcContext {
     return {
-      policy: this.options.store.policyVersions.history(limit),
-      sources: this.options.store.sourceVersions.history(limit),
+      store: this.options.store,
+      outbox: this.options.outbox,
+      engine: this.options.engine,
+      resolvePolicyView: () => this.resolvePolicyView(),
+      validateRouteDriver: this.options.validateRouteDriver,
+      ensureGoalWikiFile: this.options.ensureGoalWikiFile,
+      onPolicyOrSourcesChanged: this.options.onPolicyOrSourcesChanged,
+      onHookEvent: this.options.onHookEvent,
+      onDaemonStatus: this.options.onDaemonStatus,
     }
-  }
-
-  private handleRpcQuery(request: Extract<RpcRequest, { method: 'query' }>): unknown {
-    const { store } = this.options
-    const handlers: Record<Extract<RpcRequest, { method: 'query' }>['target'], () => unknown> = {
-      tickets: () => store.query.tickets({ limit: request.limit, offset: request.offset, ended: request.ended }),
-      triggers: () => store.query.triggers({ limit: request.limit, offset: request.offset, source: request.source }),
-      decisions: () => store.query.decisions({
-        limit: request.limit,
-        offset: request.offset,
-        threadKey: request.threadKey,
-      }),
-      threads: () => store.query.threads({ limit: request.limit, offset: request.offset }),
-      ticket: () => this.queryTicketById(request.id),
-      sources: () => ({ items: store.sources.list() }),
-      policy: () => store.policyVersions.current() ?? null,
-      outbox: () => this.options.outbox.list({
-        source: request.source,
-        limit: request.limit,
-        offset: request.offset,
-      }),
-      versions: () => this.queryVersions(request.limit),
-    }
-    return handlers[request.target]()
-  }
-
-  private configurePolicy(request: Extract<RpcRequest, { method: 'configure' }>): unknown {
-    if (!request.policy) {
-      throw new HttpError(400, 'badRequest', 'policy is required')
-    }
-    const { store } = this.options
-    const current = store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
-    const merged = mergePolicyConfig(current, request.policy)
-    const version = store.policyVersions.save(merged, request.actor ?? 'rpc')
-    this.options.onPolicyOrSourcesChanged?.()
-    return version
-  }
-
-  private configureSource(request: Extract<RpcRequest, { method: 'configure' }>): unknown {
-    if (!request.source) {
-      throw new HttpError(400, 'badRequest', 'source is required')
-    }
-    const { store } = this.options
-    store.sources.save(request.source)
-    store.sourceVersions.save(store.sources.list(), request.actor ?? 'rpc')
-    this.options.onPolicyOrSourcesChanged?.()
-    return { ok: true, source: request.source }
-  }
-
-  private deleteConfiguredSource(request: Extract<RpcRequest, { method: 'configure' }>): unknown {
-    const id = requireNonEmpty(request.id, 'id')
-    const { store } = this.options
-    const isDeleted = store.sources.delete(id)
-    if (isDeleted) {
-      store.sourceVersions.save(store.sources.list(), request.actor ?? 'rpc')
-    }
-    this.options.onPolicyOrSourcesChanged?.()
-    return { deleted: isDeleted }
-  }
-
-  private handleRpcConfigure(request: Extract<RpcRequest, { method: 'configure' }>): unknown {
-    switch (request.target) {
-      case 'policy': {
-        return this.configurePolicy(request)
-      }
-      case 'source': {
-        return this.configureSource(request)
-      }
-      case 'deleteSource': {
-        return this.deleteConfiguredSource(request)
-      }
-    }
-  }
-
-  private assertTicketControlAuthorized(
-    actor: Extract<RpcRequest, { method: 'policyAction' }>['actor'],
-    ticketId: string,
-  ): void {
-    if (!actor || actor.id.trim() === '' || actor.source.trim() === '') {
-      throw new HttpError(403, 'forbidden', 'actor is required to control this ticket')
-    }
-    const ticket = this.options.store.tickets.get(ticketId)
-    if (!this.resolvePolicyView().canControlTicket(actor, ticket)) {
-      throw new HttpError(403, 'forbidden', 'Actor is not authorized to control this ticket')
-    }
-  }
-
-  private handleRpcPolicyAction(request: Extract<RpcRequest, { method: 'policyAction' }>): unknown {
-    const { engine } = this.options
-    switch (request.action) {
-      case 'stopTicket': {
-        const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
-        this.assertTicketControlAuthorized(request.actor, ticketId)
-        return engine.stopTicket(ticketId, request.reason)
-      }
-      case 'retryTicket': {
-        const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
-        this.assertTicketControlAuthorized(request.actor, ticketId)
-        return engine.retryTicket(ticketId)
-      }
-      case 'reevaluate': {
-        const triggerId = requireNonEmpty(request.triggerId, 'triggerId')
-        return { reevaluated: engine.reevaluate(triggerId) }
-      }
-      case 'note': {
-        const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
-        if (request.text === undefined) {
-          throw new HttpError(400, 'badRequest', 'ticketId and text are required')
-        }
-        return engine.note(ticketId, request.text)
-      }
-      case 'requestStatus': {
-        const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
-        return { requested: engine.requestStatus(ticketId) }
-      }
-    }
-  }
-
-  private createGoalFromRpc(request: Extract<RpcRequest, { method: 'goals' }>): Goal {
-    const { store } = this.options
-    const rawSlug = request.slug ?? (request.title === undefined ? '' : slugifyGoalInput(request.title))
-    const slug = requireNonEmpty(rawSlug, 'slug or title')
-    if (store.goals.getBySlug(slug)) {
-      throw new HttpError(409, 'conflict', `Goal slug already exists: ${slug}`)
-    }
-    const nowIso = new Date().toISOString()
-    const goal: Goal = {
-      id: request.id ?? `goal-${randomUUID()}`,
-      slug,
-      title: request.title ?? slug,
-      status: 'active',
-      wikiPath: `wiki/goals/${slug}.md`,
-      channel: request.channel ?? { source: 'local', thread: { source: 'local', id: `goal:${slug}` } },
-      consecutiveFailures: 0,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    }
-    this.options.ensureGoalWikiFile?.(goal)
-    return store.goals.create(goal)
-  }
-
-  private updateGoalStatusFromRpc(request: Extract<RpcRequest, { method: 'goals' }>): GoalCascadeResult {
-    const idOrSlug = requireNonEmpty(request.id ?? request.slug, 'id')
-    if (!request.status) {
-      throw new HttpError(400, 'badRequest', 'status is required')
-    }
-    const { store, engine } = this.options
-    const status = request.status
-    const reason = request.reason ?? `Goal ${status}`
-    const nowIso = new Date().toISOString()
-
-    return store.atomic(() => {
-      const existing = store.goals.get(idOrSlug) ?? store.goals.getBySlug(idOrSlug)
-      if (!existing) {
-        throw new HttpError(404, 'notFound', `Unknown goal: ${idOrSlug}`)
-      }
-      const updated = store.goals.update(buildUpdatedGoalStatus(existing, status, nowIso))
-      if (status === 'active') {
-        return { goal: updated, disabledCronJobs: [], disabledSources: [], stoppedTicketIds: [] }
-      }
-      const { disabledCronJobs, disabledSources } = cascadeDisableGoalSources(store, updated.id, 'goal:cascade')
-      const stoppedTicketIds: string[] = []
-      for (const ticket of store.tickets.list()) {
-        if (ticket.goalId !== updated.id || ticket.ended !== undefined) {
-          continue
-        }
-        engine.stopTicket(ticket.id, reason)
-        stoppedTicketIds.push(ticket.id)
-      }
-      if (disabledCronJobs.length > 0 || disabledSources.length > 0) {
-        store.afterCommit(() => {
-          this.options.onPolicyOrSourcesChanged?.()
-        })
-      }
-      return { goal: updated, disabledCronJobs, disabledSources, stoppedTicketIds }
-    })
-  }
-
-  private handleRpcGoals(request: Extract<RpcRequest, { method: 'goals' }>): unknown {
-    const { store } = this.options
-    switch (request.action) {
-      case 'create': {
-        return this.createGoalFromRpc(request)
-      }
-      case 'list': {
-        return { items: store.goals.list(request.status === undefined ? undefined : { status: request.status }) }
-      }
-      case 'get': {
-        const idOrSlug = requireNonEmpty(request.id ?? request.slug, 'id')
-        const goal = store.goals.get(idOrSlug) ?? store.goals.getBySlug(idOrSlug)
-        if (!goal) {
-          throw new HttpError(404, 'notFound', `Unknown goal: ${idOrSlug}`)
-        }
-        return goal
-      }
-      case 'updateStatus': {
-        return this.updateGoalStatusFromRpc(request)
-      }
-    }
-  }
-
-  private async dispatchRpc(request: RpcRequest): Promise<unknown> {
-    const { engine, store } = this.options
-    const handlers: Record<RpcRequest['method'], () => Promise<unknown> | unknown> = {
-      route: async () => this.handleRpcRoute(request as Extract<RpcRequest, { method: 'route' }>),
-      reply: () => engine.reply((request as Extract<RpcRequest, { method: 'reply' }>).request),
-      ack: () => {
-        const ackRequest = request as Extract<RpcRequest, { method: 'ack' }>
-        return { acked: engine.ack(ackRequest.ticketId, ackRequest.triggerId, ackRequest.text) }
-      },
-      report: () => {
-        const reportRequest = request as Extract<RpcRequest, { method: 'report' }>
-        return engine.report(reportRequest.ticketId, reportRequest.report)
-      },
-      subscription: () => this.handleRpcSubscription(request as Extract<RpcRequest, { method: 'subscription' }>),
-      query: () => this.handleRpcQuery(request as Extract<RpcRequest, { method: 'query' }>),
-      configure: () => this.handleRpcConfigure(request as Extract<RpcRequest, { method: 'configure' }>),
-      policyAction: () => this.handleRpcPolicyAction(request as Extract<RpcRequest, { method: 'policyAction' }>),
-      goals: () => this.handleRpcGoals(request as Extract<RpcRequest, { method: 'goals' }>),
-      hookEvent: async () => {
-        const hookRequest = request as Extract<RpcRequest, { method: 'hookEvent' }>
-        return this.options.onHookEvent
-          ? await this.options.onHookEvent(hookRequest.event)
-          : { ok: true, handled: false }
-      },
-      daemonStatus: async () => {
-        return this.options.onDaemonStatus
-          ? await this.options.onDaemonStatus()
-          : { status: 'ok', sources: store.sources.list().length }
-      },
-    }
-    return await handlers[request.method]()
   }
 
   private sendError(response: ServerResponse, error: unknown): void {
@@ -692,7 +298,7 @@ export class BusServer {
       if (authRole === 'executor' && !isExecutorAllowedRpc(rpcRequest)) {
         throw new HttpError(403, 'forbidden', `Executor token is not authorized for RPC method "${rpcRequest.method}"`)
       }
-      sendJson(response, 200, await this.dispatchRpc(rpcRequest))
+      sendJson(response, 200, await dispatchBusRpc(this.createRpcContext(), rpcRequest))
       return true
     }
     const settleMatch = /^\/v1\/outbox\/([^/]+)\/settle$/.exec(pathname)

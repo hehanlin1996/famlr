@@ -15,7 +15,7 @@
     "test": "vitest run",
     "build": "tsdown",
     "check": "pnpm typecheck && pnpm test",
-    "lint": "eslint . --max-warnings=0",
+    "lint": "eslint . --max-warnings=0 && node scripts/check-structure.mjs",
     "lint:fix": "eslint . --fix --max-warnings=0",
     "prepare": "simple-git-hooks"
   },

@@ -1,14 +1,14 @@
-import type { Assignment, Thread, Ticket, Trigger, TriggerDisposition } from './model.ts'
+import type { Assignment, Thread, Ticket, Trigger, TriggerDisposition } from '../domain/model.ts'
+import type { PolicyView } from '../domain/ports.ts'
 import type { PartDependencies } from './part.ts'
-import type { PolicyView } from './ports.ts'
 import type { Replies } from './replies.ts'
 import type { Tickets } from './tickets.ts'
-import { isoTime, key, threadKey } from './ids.ts'
+import { isoTime, key, threadKey } from '../domain/ids.ts'
 import {
   inheritAssignmentConfig,
   latestAssignment,
   runningAssignment,
-} from './model.ts'
+} from '../domain/model.ts'
 import { enqueueForEval, hasOwnThreadTickets, isHandedBackFromTicket, updateDisposition } from './part.ts'
 
 interface ReachedTarget {
