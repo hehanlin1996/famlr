@@ -2,21 +2,24 @@ import type { DatabaseSync } from 'node:sqlite'
 import type { SourceRepo } from './store.ts'
 import { asRecord } from '../shared/json.ts'
 
+const UPKEEP_HEADER = 'Nightly Memory Upkeep (Cold Consolidation):'
+const UPKEEP_COMMIT_RULE = '3. Commit only the files you modified using explicit pathspecs (e.g. `git -C <wikiDir> add -- wiki/projects/<slug>.md wiki/topics/<slug>.md && git -C <wikiDir> commit -m "wiki: consolidate memory upkeep"`). Never use `git add -A` or `git add .`.'
+
 export const PREVIOUS_MEMORY_UPKEEP_PROMPTS: readonly string[] = [
   'Nightly Memory Upkeep: review recent conversations and wiki notes, consolidate durable facts into the wiki, and commit updates to Git.',
   [
-    'Nightly Memory Upkeep (Cold Consolidation):',
+    UPKEEP_HEADER,
     '1. Review recent conversations, memory logs, and notes under <wikiDir>/wiki/projects/ and <wikiDir>/wiki/topics/.',
     '2. Consolidate, deduplicate, and cross-link related project and topic pages; fold durable facts into MEMORY.md where appropriate.',
-    '3. Commit only the files you modified using explicit pathspecs (e.g. `git -C <wikiDir> add -- wiki/projects/<slug>.md wiki/topics/<slug>.md && git -C <wikiDir> commit -m "wiki: consolidate memory upkeep"`). Never use `git add -A` or `git add .`.',
+    UPKEEP_COMMIT_RULE,
   ].join(' '),
 ]
 
 export const DEFAULT_MEMORY_UPKEEP_PROMPT = [
-  'Nightly Memory Upkeep (Cold Consolidation):',
+  UPKEEP_HEADER,
   '1. Review recent conversations, daily logs under <wikiDir>/memory/, and notes under <wikiDir>/wiki/projects/, <wikiDir>/wiki/topics/, <wikiDir>/wiki/goals/, and <wikiDir>/wiki/people/.',
   '2. Consolidate, deduplicate, and cross-link related project, topic, goal, and people pages; fold durable facts into MEMORY.md where appropriate.',
-  '3. Commit only the files you modified using explicit pathspecs (e.g. `git -C <wikiDir> add -- wiki/projects/<slug>.md wiki/topics/<slug>.md && git -C <wikiDir> commit -m "wiki: consolidate memory upkeep"`). Never use `git add -A` or `git add .`.',
+  UPKEEP_COMMIT_RULE,
   '4. For routine or no-op upkeep runs (especially when `silentUpkeep: true` is present), finish with `famlr_report({ state: \'ready\', silent: true, summary: \'...\' })`.',
 ].join(' ')
 

@@ -2,6 +2,7 @@ import type { ReactElement, SyntheticEvent } from 'react'
 import type { TranslateFunction } from '../i18n.ts'
 import type { Goal, OverviewData, Ticket } from '../types.ts'
 import { useState } from 'react'
+import { GoalStatusValue } from '../../../src/shared/constants.ts'
 import { apiFetch } from '../api.ts'
 import { ticketColumn, ticketDriver, ticketOrigin, ticketSummary } from '../types.ts'
 
@@ -13,6 +14,15 @@ interface InboxViewProperties {
   onToast: (message: string) => void
 }
 
+const INK_2_VAR = 'var(--ink-2)'
+const SERIF_FONT_VAR = 'var(--serif)'
+const RED_COLOR_VAR = 'var(--red)'
+const INBOX_GOAL_TAG_KEY = 'inbox.goalTag'
+const FULL_PANEL_STYLE = { maxWidth: 'none', margin: 0 } as const
+const META_INK2_STYLE = { fontSize: 12, color: INK_2_VAR } as const
+const SUBTEXT_INK2_STYLE = { fontSize: '12.5px', color: INK_2_VAR } as const
+const HEADER_H2_STYLE = { margin: '4px 0 0', fontFamily: SERIF_FONT_VAR, fontSize: 20, fontWeight: 500 } as const
+
 type InboxEntry
   = | { key: string, kind: 'ticket', item: Ticket }
     | { key: string, kind: 'goal', item: Goal }
@@ -22,7 +32,7 @@ function collectInboxEntries(overview: OverviewData): InboxEntry[] {
     .filter(ticket => ticketColumn(ticket) === 'attention')
     .map(ticket => ({ key: `ticket:${ticket.id}`, kind: 'ticket', item: ticket }))
   const goalEntries: InboxEntry[] = overview.goals
-    .filter(goal => goal.status === 'paused')
+    .filter(goal => goal.status === GoalStatusValue.Paused)
     .map(goal => ({ key: `goal:${goal.id}`, kind: 'goal', item: goal }))
   return [...ticketEntries, ...goalEntries]
 }
@@ -34,13 +44,13 @@ function GoalInboxDetail(properties: Readonly<{
 }>): ReactElement {
   const { goal, t, onResumeGoal } = properties
   return (
-    <div className="panel" style={{ maxWidth: 'none', margin: 0 }}>
-      <div style={{ fontSize: 12, color: 'var(--red)', fontWeight: 600 }}>
-        {t('inbox.goalTag')}
+    <div className="panel" style={FULL_PANEL_STYLE}>
+      <div style={{ fontSize: 12, color: RED_COLOR_VAR, fontWeight: 600 }}>
+        {t(INBOX_GOAL_TAG_KEY)}
         {' · '}
         {t('goals.failures', { count: goal.consecutiveFailures })}
       </div>
-      <h2 style={{ margin: '4px 0 10px', fontFamily: 'var(--serif)', fontSize: 20, fontWeight: 500 }}>
+      <h2 style={{ margin: '4px 0 10px', fontFamily: SERIF_FONT_VAR, fontSize: 20, fontWeight: 500 }}>
         {goal.title}
       </h2>
       <div className="layer" style={{ marginBottom: 14 }}>
@@ -76,13 +86,13 @@ function TicketInboxDetail(properties: Readonly<{
   }
 
   return (
-    <div className="panel" style={{ maxWidth: 'none', margin: 0 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, marginBottom: 14 }}>
+    <div className="panel" style={FULL_PANEL_STYLE}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, marginBottom: 14, flexWrap: 'wrap' }}>
         <div>
-          <div style={{ fontSize: 12, color: 'var(--ink-2)' }}>
+          <div style={META_INK2_STYLE}>
             {`${ticket.id} · ${ticketOrigin(ticket)} · ${ticketDriver(ticket, overview)}`}
           </div>
-          <h2 style={{ margin: '4px 0 0', fontFamily: 'var(--serif)', fontSize: 20, fontWeight: 500 }}>{ticket.title}</h2>
+          <h2 style={HEADER_H2_STYLE}>{ticket.title}</h2>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button className="btn btn-sm" type="button" onClick={() => onOpenTicket(ticket.id)}>{t('chat.viewTicket')}</button>
@@ -92,7 +102,7 @@ function TicketInboxDetail(properties: Readonly<{
       <div className="layer" style={{ marginBottom: 14 }}>
         <div className="layer-title">{t('inbox.reasonTitle')}</div>
         <div style={{ marginBottom: 12, fontSize: 14 }}>{ticketSummary(ticket)}</div>
-        <form style={{ display: 'flex', gap: 8 }} onSubmit={handleSubmit}>
+        <form style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={handleSubmit}>
           <input className="input" name="text" placeholder={t('inbox.replyPlaceholder')} value={replyText} onChange={event => setReplyText(event.target.value)} />
           <button className="btn btn-terra btn-sm" type="submit">{t('inbox.replyBtn')}</button>
         </form>
@@ -126,17 +136,17 @@ function InboxListPane(properties: Readonly<{
                 {`${t('inbox.ticketTag')} · ${ticketOrigin(entry.item)}`}
               </div>
               <div style={{ fontWeight: 600, marginBottom: 4 }}>{entry.item.title}</div>
-              <div style={{ fontSize: '12.5px', color: 'var(--ink-2)' }}>{ticketSummary(entry.item)}</div>
+              <div style={SUBTEXT_INK2_STYLE}>{ticketSummary(entry.item)}</div>
             </div>
           )
         }
         return (
           <div key={entry.key} className={className} onClick={() => onSelect(entry.key)}>
-            <div style={{ fontSize: 12, color: 'var(--red)', fontWeight: 600, marginBottom: 4 }}>
-              {`${t('inbox.goalTag')} (${entry.item.consecutiveFailures})`}
+            <div style={{ fontSize: 12, color: RED_COLOR_VAR, fontWeight: 600, marginBottom: 4 }}>
+              {`${t(INBOX_GOAL_TAG_KEY)} (${entry.item.consecutiveFailures})`}
             </div>
             <div style={{ fontWeight: 600, marginBottom: 4 }}>{entry.item.title}</div>
-            <div style={{ fontSize: '12.5px', color: 'var(--ink-2)' }}>{entry.item.slug}</div>
+            <div style={SUBTEXT_INK2_STYLE}>{entry.item.slug}</div>
           </div>
         )
       })}

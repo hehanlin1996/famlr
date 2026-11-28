@@ -60,6 +60,7 @@ export {
 } from './store.ts'
 export {
   queryTrace,
+  queryTraceOnDatabase,
   type TraceEffectItem,
   type TraceEntry,
   type TraceLatency,

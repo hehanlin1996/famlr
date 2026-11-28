@@ -4,6 +4,7 @@ import { BusClient } from '../../bus/client.ts'
 import { resolveSocketPath } from '../../shared/runtime.ts'
 import { runCronSourceCli } from '../../sources/cron.ts'
 import { runFeishuSourceCli } from '../../sources/feishu.ts'
+import { runTelemetrySourceCli } from '../../sources/telemetry/index.ts'
 
 function extractSessionIdFromJson(raw: string): string | undefined {
   const trimmed = raw.trim()
@@ -156,6 +157,9 @@ export async function runInternalCommand(
     }
     case 'source-feishu': {
       return runFeishuSourceCli(buildInternalSourceArguments(famlrHome, arguments_))
+    }
+    case 'source-telemetry': {
+      return runTelemetrySourceCli(buildInternalSourceArguments(famlrHome, arguments_))
     }
     default: {
       throw new Error(`Unknown internal command: ${subcommand}`)

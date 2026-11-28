@@ -2,32 +2,34 @@ import type { DriverKind } from '../agent/driver.ts'
 import type { HookEvent, ReportReplyFallback } from '../agent/session/types.ts'
 import type { TerminalHost } from '../agent/terminal-host.ts'
 import type { BusAuthTokens } from '../bus/server.ts'
+import type { FamlrConfig } from '../config/index.ts'
 import type { ChannelReference, DomainEvent, Engine, PolicyView } from '../core/index.ts'
+import type { PluginRegistry } from '../plugins/index.ts'
 import type { EffectsQueue, PolicyConfig, SqliteStore } from '../store/index.ts'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import {
-  AgyDriver,
-  ClaudeDriver,
-  CodexDriver,
+  createBuiltinDrivers,
   validateExecutorRouteDriver,
 } from '../agent/driver.ts'
-import { SessionManager } from '../agent/session-manager.ts'
-import { HerdrHost } from '../agent/terminal-host.ts'
+import { SessionManager } from '../agent/session/index.ts'
 import { BusServer } from '../bus/server.ts'
+import { loadFamlrConfig } from '../config/index.ts'
 import { Engine as EngineImpl, logStderr } from '../core/index.ts'
+import { createBuiltinPlugins, loadPlugins } from '../plugins/index.ts'
 import { pruneExpiredAttachments } from '../shared/runtime.ts'
-import { registerFeishuSourceAdapter } from '../sources/feishu-policy.ts'
 import { cascadeDisableGoalSources, DurableOutbox, openSqliteStore } from '../store/index.ts'
 import { SourceSupervisor } from '../supervisor/supervisor.ts'
 import { loadOrCreateBusAuthTokens } from './auth-tokens.ts'
 import {
   acquireLockFile,
+  buildDaemonStatusPayload,
   createEffectsQueue,
   createEngineProxy,
   createPolicyAccessors,
+  createTerminalHostForConfig,
   ensureGoalWikiFile,
   findEarliestEvalDeadlineMs,
   ignoreErrors,
@@ -40,6 +42,9 @@ import {
 import { noticeFromDomainEvent } from './notices.ts'
 
 export { pruneExpiredAttachments, type PruneExpiredAttachmentsOptions } from '../shared/runtime.ts'
+
+const MAIN_NOTICE_EFFECT = 'main.notice'
+const DAEMON_NOT_STARTED_MESSAGE = 'FamlrDaemon is not started'
 
 export interface FamlrDaemonOptions {
   famlrHome?: string
@@ -84,6 +89,8 @@ export class FamlrDaemon {
   private started = false
   private signalHandlers?: { sigint: () => void, sigterm: () => void }
   private authTokens?: BusAuthTokens
+  private _famlrConfig?: FamlrConfig
+  private _pluginRegistry?: PluginRegistry
 
   readonly famlrHome: string
   readonly socketPath: string
@@ -110,9 +117,13 @@ export class FamlrDaemon {
     outbox: DurableOutbox
     getPolicy: () => PolicyConfig
   }): SessionManager {
-    const host = this.opts.host ?? new HerdrHost({
-      sessionName: this.opts.herdrSession,
-      defaultCwd: this.opts.defaultCwd ?? this.famlrHome,
+    const defaultCwd = this.opts.defaultCwd ?? this.famlrHome
+    const host = this.opts.host ?? createTerminalHostForConfig({
+      famlrHome: this.famlrHome,
+      config: this._famlrConfig,
+      registry: this._pluginRegistry,
+      herdrSession: this.opts.herdrSession,
+      defaultCwd,
     })
     return new SessionManager({
       engine: arguments_.engineProxy,
@@ -120,11 +131,7 @@ export class FamlrDaemon {
       effects: arguments_.effects,
       outbox: arguments_.outbox,
       host,
-      drivers: {
-        claude: new ClaudeDriver(),
-        codex: new CodexDriver(),
-        agy: new AgyDriver(),
-      },
+      drivers: createBuiltinDrivers(),
       ...resolveSessionManagerPathsAndBins({
         famlrHome: this.famlrHome,
         socketPath: this.socketPath,
@@ -138,7 +145,8 @@ export class FamlrDaemon {
       mainBusToken: this.authTokens?.admin,
       executorBusToken: this.authTokens?.executor,
       detectInstalledDrivers: this.opts.detectInstalledDrivers,
-      blockedAlertChannel: this.opts.blockedAlertChannel ?? (() => resolveDefaultBlockedAlertChannel(arguments_.store, arguments_.getPolicy)),
+      blockedAlertChannel: this.opts.blockedAlertChannel
+        ?? (() => resolveDefaultBlockedAlertChannel(arguments_.store, arguments_.getPolicy, this._famlrConfig)),
     })
   }
 
@@ -179,7 +187,7 @@ export class FamlrDaemon {
         }
         const notice = noticeFromDomainEvent(event, store)
         if (notice) {
-          effects.enqueue('main.notice', notice.key, {
+          effects.enqueue(MAIN_NOTICE_EFFECT, notice.key, {
             text: notice.text,
             ...(notice.fallback && { fallback: notice.fallback }),
           })
@@ -226,16 +234,13 @@ export class FamlrDaemon {
         this.scheduleImmediatePass()
         return { ok: true, handled: true }
       },
-      onDaemonStatus: () => ({
-        status: 'ok',
-        pid: process.pid,
+      onDaemonStatus: () => buildDaemonStatusPayload({
         famlrHome: this.famlrHome,
         socketPath: this.socketPath,
-        policyRevision: store.policyVersions.revision(),
-        sources: store.sources.list().length,
-        activeTickets: store.query.tickets({ ended: false }).total,
+        store,
         slots: sessionManager.slots.snapshot(),
       }),
+      onPluginPanels: async () => (await this._pluginRegistry?.collectWebPanels()) ?? [],
     })
   }
 
@@ -341,7 +346,12 @@ export class FamlrDaemon {
     busServer: BusServer
     supervisor: SourceSupervisor
   }> {
-    registerFeishuSourceAdapter()
+    this._famlrConfig = loadFamlrConfig(this.famlrHome)
+    this._pluginRegistry = await loadPlugins({
+      famlrHome: this.famlrHome,
+      config: this._famlrConfig,
+      builtinPlugins: createBuiltinPlugins(),
+    })
     const outbox = new DurableOutbox(store)
     this._outbox = outbox
     const effects = createEffectsQueue(store)
@@ -360,7 +370,7 @@ export class FamlrDaemon {
     })
     this._sessionManager = sessionManager
 
-    effects.handle('main.notice', async (payload) => {
+    effects.handle(MAIN_NOTICE_EFFECT, async (payload) => {
       const typed = payload as { text?: string, fallback?: ReportReplyFallback } | undefined
       if (typed?.text !== undefined && typed.text !== '') {
         await sessionManager.deliverMainNotice(typed.text, typed.fallback)
@@ -418,19 +428,19 @@ export class FamlrDaemon {
 
   get store(): SqliteStore {
     if (!this._store)
-      throw new Error('FamlrDaemon is not started')
+      throw new Error(DAEMON_NOT_STARTED_MESSAGE)
     return this._store
   }
 
   get engine(): Engine {
     if (!this._engine)
-      throw new Error('FamlrDaemon is not started')
+      throw new Error(DAEMON_NOT_STARTED_MESSAGE)
     return this._engine
   }
 
   get sessionManager(): SessionManager {
     if (!this._sessionManager)
-      throw new Error('FamlrDaemon is not started')
+      throw new Error(DAEMON_NOT_STARTED_MESSAGE)
     return this._sessionManager
   }
 
@@ -502,18 +512,12 @@ export class FamlrDaemon {
     logStderr('daemon', 'shutdown.start', { pid: process.pid })
     this.removeSignalHandlers()
 
-    if (this.passTimer) {
-      clearInterval(this.passTimer)
-      this.passTimer = undefined
-    }
-    if (this.immediateTimer) {
-      clearTimeout(this.immediateTimer)
-      this.immediateTimer = undefined
-    }
-    if (this.nextEvalTimer) {
-      clearTimeout(this.nextEvalTimer)
-      this.nextEvalTimer = undefined
-    }
+    clearInterval(this.passTimer)
+    clearTimeout(this.immediateTimer)
+    clearTimeout(this.nextEvalTimer)
+    this.passTimer = undefined
+    this.immediateTimer = undefined
+    this.nextEvalTimer = undefined
 
     if (this.activePass) {
       await ignoreErrors(this.activePass)

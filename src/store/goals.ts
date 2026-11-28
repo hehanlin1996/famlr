@@ -1,6 +1,7 @@
 import type { Goal, GoalStatus } from '../core/index.ts'
 import type { SourceRecord } from './policy.ts'
 import type { SqliteStore } from './store.ts'
+import { GoalStatusValue } from '../shared/constants.ts'
 import { asRecord } from '../shared/json.ts'
 
 export interface GoalCascadeResult {
@@ -135,7 +136,7 @@ export function buildUpdatedGoalStatus(
   status: GoalStatus,
   nowIso: string,
 ): Goal {
-  const isTerminal = status === 'achieved' || status === 'cancelled'
+  const isTerminal = status === GoalStatusValue.Achieved || status === GoalStatusValue.Cancelled
   return {
     ...goal,
     status,

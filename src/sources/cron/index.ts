@@ -1,5 +1,6 @@
 export {
   createWaitingWakeupJob,
+  evaluateAllJobs,
   runProbeCommand,
   upsertCronJobInSource,
 } from './evaluator.ts'

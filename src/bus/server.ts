@@ -42,6 +42,7 @@ export interface BusServerOptions {
   onPolicyOrSourcesChanged?: () => void
   onHookEvent?: (event: Record<string, unknown>) => Promise<unknown> | unknown
   onDaemonStatus?: () => Promise<unknown> | unknown
+  onPluginPanels?: () => Promise<unknown> | unknown
 }
 
 function noop(): void {}
@@ -223,6 +224,7 @@ export class BusServer {
       onPolicyOrSourcesChanged: this.options.onPolicyOrSourcesChanged,
       onHookEvent: this.options.onHookEvent,
       onDaemonStatus: this.options.onDaemonStatus,
+      onPluginPanels: this.options.onPluginPanels,
     }
   }
 

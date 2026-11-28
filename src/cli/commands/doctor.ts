@@ -8,7 +8,7 @@ import { resolveExecutable, resolveFamlrHome } from '../../shared/runtime.ts'
 import { daemonStatus } from './policy-daemon.ts'
 
 const MIN_NODE_MAJOR = 24
-const DRIVER_NAMES = ['claude', 'codex', 'agy'] as const
+const DRIVER_NAMES = ['claude', 'codex', 'agy', 'traex', 'pi', 'dsh'] as const
 const require = createRequire(import.meta.url)
 
 export type DoctorDriverName = (typeof DRIVER_NAMES)[number]
@@ -187,15 +187,18 @@ function checkHerdr(
   }
 }
 
+const SIBLING_MCP_RELATIVE_PATH = '../mcp/bin.js'
+
 function resolveSiblingMcpPath(cliEntryPath?: string): string | undefined {
   const candidates: string[] = []
   if (cliEntryPath !== undefined && cliEntryPath !== '') {
     const resolvedEntry = path.resolve(cliEntryPath)
-    candidates.push(path.resolve(path.dirname(resolvedEntry), '../mcp/bin.js'))
+    candidates.push(path.resolve(path.dirname(resolvedEntry), SIBLING_MCP_RELATIVE_PATH))
+    return candidates.find(candidate => fs.existsSync(candidate))
   }
   const currentFile = fileURLToPath(import.meta.url)
   candidates.push(
-    path.resolve(path.dirname(currentFile), '../mcp/bin.js'),
+    path.resolve(path.dirname(currentFile), SIBLING_MCP_RELATIVE_PATH),
     path.resolve(path.dirname(currentFile), '../../../dist/mcp/bin.js'),
   )
   return candidates.find(candidate => fs.existsSync(candidate))

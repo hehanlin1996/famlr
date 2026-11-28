@@ -1,6 +1,5 @@
 import type { ReactElement } from 'react'
 import type { TranslateFunction } from '../i18n.ts'
-import type { LogTarget } from '../types.ts'
 import { useCallback, useEffect, useState } from 'react'
 import { apiFetch } from '../api.ts'
 
@@ -9,14 +8,14 @@ interface LogsViewProperties {
   onToast: (message: string) => void
 }
 
-const LOG_TARGETS: LogTarget[] = ['daemon', 'feishu', 'cron']
+const LOG_TARGETS: string[] = ['daemon', 'feishu', 'cron']
 
 export function LogsView(properties: Readonly<LogsViewProperties>): ReactElement {
   const { t, onToast } = properties
-  const [target, setTarget] = useState<LogTarget>('daemon')
+  const [target, setTarget] = useState<string>('daemon')
   const [content, setContent] = useState('')
 
-  const loadLogs = useCallback(async (nextTarget: LogTarget): Promise<void> => {
+  const loadLogs = useCallback(async (nextTarget: string): Promise<void> => {
     const data = await apiFetch<{ content?: string }>(`/api/logs?target=${encodeURIComponent(nextTarget)}&lines=150`)
     setContent(data.content ?? '')
   }, [])

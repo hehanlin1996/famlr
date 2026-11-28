@@ -1,6 +1,6 @@
 import type { ChannelReference } from '../domain/model.ts'
 import type { PartDependencies } from './part.ts'
-import { isoTime, key } from '../domain/ids.ts'
+import { isoTime, key } from '../../shared/ids.ts'
 
 export type ReplyPurpose = 'direct_reply' | 'ack' | 'attention' | 'result' | 'proactive'
 

@@ -3,7 +3,10 @@ import { Buffer } from 'node:buffer'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
+import { readLastLogLines, resolveLogPath } from '../../shared/logs.ts'
 import { tryBusRpc, withStore } from './helpers.ts'
+
+export { readLastLogLines, resolveLogPath } from '../../shared/logs.ts'
 
 export async function sourcesList(famlrHome: string): Promise<SourceRecord[]> {
   const rpcResponse = await tryBusRpc<{ items: SourceRecord[] }>(famlrHome, {
@@ -21,26 +24,6 @@ export async function sourcesShow(famlrHome: string, id: string): Promise<Source
   if (!found)
     throw new Error(`Unknown source: ${id}`)
   return found
-}
-
-export function readLastLogLines(logPath: string, lines = 100): string {
-  if (!fs.existsSync(logPath)) {
-    return ''
-  }
-  const safeLines = Math.max(1, Math.floor(lines))
-  const content = fs.readFileSync(logPath, 'utf8')
-  if (content === '') {
-    return ''
-  }
-  const normalized = content.endsWith('\n') ? content.slice(0, -1) : content
-  return normalized.split('\n').slice(-safeLines).join('\n')
-}
-
-export function resolveLogPath(famlrHome: string, target: string): string {
-  if (target === 'daemon') {
-    return path.join(famlrHome, 'logs', 'daemon.log')
-  }
-  return path.join(famlrHome, 'logs', 'sources', `${target}.log`)
 }
 
 function parsePositiveInteger(raw: string | undefined, flag: string): number {

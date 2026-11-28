@@ -10,7 +10,8 @@ import type {
 } from './types.ts'
 import path from 'node:path'
 import { isLiveTicket, latestAssignment } from '../../core/index.ts'
-import { Later } from '../../store/index.ts'
+import { AgentPaneStateValue } from '../../shared/constants.ts'
+import { Later } from '../../shared/later.ts'
 import { detectInstalledDrivers, resolveAvailableExecutorDrivers } from '../driver.ts'
 import { formatCandidateEnvelope, formatWorkerEnvelope } from '../prompt-composer.ts'
 import { DeliveryQueue } from './delivery-queue.ts'
@@ -18,6 +19,12 @@ import { PaneLifecycle } from './pane-lifecycle.ts'
 import { resolveTriggerMeta } from './trigger-meta.ts'
 import { ticketIdFromAgentName, workerAgentName } from './types.ts'
 import { WorkerSlots } from './worker-slots.ts'
+
+const MAIN_AGENT_NAME = 'famlr-main'
+const EFFECT_ASSESSOR_DELIVER = 'assessor.deliver'
+const EFFECT_EXECUTOR_START = 'executor.start'
+const EFFECT_EXECUTOR_DELIVER = 'executor.deliver'
+const EFFECT_EXECUTOR_STOP = 'executor.stop'
 
 /**
  * Coordinates `famlr-main` and per-ticket Executor panes across `TerminalHost`, `AgentDriver`,
@@ -89,12 +96,12 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   }
 
   private registerEffectHandlers(): void {
-    this.opts.effects.handle('assessor.deliver', async (payload) => {
+    this.opts.effects.handle(EFFECT_ASSESSOR_DELIVER, async (payload) => {
       await this.handleDeliverCandidate(payload as Candidate)
     })
 
     this.opts.effects.handle(
-      'executor.start',
+      EFFECT_EXECUTOR_START,
       async (payload) => {
         await this.handleStartTicket(payload as StartPayload)
       },
@@ -102,7 +109,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     )
 
     this.opts.effects.handle(
-      'executor.deliver',
+      EFFECT_EXECUTOR_DELIVER,
       async (payload) => {
         await this.handleDeliverInputs(payload as DeliverPayload)
       },
@@ -110,7 +117,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     )
 
     this.opts.effects.handle(
-      'executor.stop',
+      EFFECT_EXECUTOR_STOP,
       async (payload) => {
         await this.handleStopTicket(payload as StopPayload)
       },
@@ -119,7 +126,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   }
 
   private async handleDeliverCandidate(candidate: Candidate): Promise<void> {
-    await this.withAgentLock('famlr-main', async () => {
+    await this.withAgentLock(MAIN_AGENT_NAME, async () => {
       if (this.delivery.cancelledEvals.has(candidate.evalId)) {
         return
       }
@@ -133,7 +140,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       const availableDrivers = resolveAvailableExecutorDrivers(policy, this.getInstalledDrivers())
       const text = formatCandidateEnvelope(candidate, triggers, { availableDrivers })
       await this.panes.ensureMainPane()
-      await this.delivery.deliverOrQueue('famlr-main', {
+      await this.delivery.deliverOrQueue(MAIN_AGENT_NAME, {
         role: 'main',
         text,
         evalId: candidate.evalId,
@@ -228,7 +235,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
 
       try {
         const state = await this.opts.host.getAgentState(agentName)
-        if (state === 'missing') {
+        if (state === AgentPaneStateValue.Missing) {
           const pane = await this.panes.ensureWorkerPane(ticket, assignment)
           this.panes.persistAssignmentPane(ticket.id, assignment.id, pane)
           if (assignment.state === 'queued') {
@@ -265,7 +272,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
 
   enqueue(candidate: Candidate): void {
     this.delivery.cancelledEvals.delete(candidate.evalId)
-    this.opts.effects.enqueue('assessor.deliver', candidate.evalId, candidate)
+    this.opts.effects.enqueue(EFFECT_ASSESSOR_DELIVER, candidate.evalId, candidate)
   }
 
   cancel(evalId: string): void {
@@ -273,34 +280,34 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   }
 
   isBusy(): boolean {
-    return this.delivery.lastObservedState.get('famlr-main') === 'working'
+    return this.delivery.lastObservedState.get(MAIN_AGENT_NAME) === 'working'
   }
 
   // --- ExecutorPort ---
 
   startTicket(ticketId: string, assignmentId: string): void {
-    this.opts.effects.enqueue('executor.start', ticketId, { ticketId, assignmentId })
+    this.opts.effects.enqueue(EFFECT_EXECUTOR_START, ticketId, { ticketId, assignmentId })
   }
 
   deliverInputs(ticketId: string, inputIds: string[]): void {
-    this.opts.effects.enqueue('executor.deliver', ticketId, { ticketId, inputIds })
+    this.opts.effects.enqueue(EFFECT_EXECUTOR_DELIVER, ticketId, { ticketId, inputIds })
   }
 
   stopTicket(ticketId: string, reason?: string): void {
-    this.opts.effects.enqueue('executor.stop', ticketId, { ticketId, reason })
+    this.opts.effects.enqueue(EFFECT_EXECUTOR_STOP, ticketId, { ticketId, reason })
   }
 
   resumeTicket(ticketId: string, assignmentId: string): void {
-    this.opts.effects.enqueue('executor.start', ticketId, { ticketId, assignmentId, resume: true })
+    this.opts.effects.enqueue(EFFECT_EXECUTOR_START, ticketId, { ticketId, assignmentId, resume: true })
   }
 
   /**
    * Delivers a notice or relay message to the `famlr-main` coordinator pane.
    */
   async deliverMainNotice(text: string, reportFallback?: ReportReplyFallback): Promise<void> {
-    await this.withAgentLock('famlr-main', async () => {
+    await this.withAgentLock(MAIN_AGENT_NAME, async () => {
       await this.panes.ensureMainPane()
-      await this.delivery.deliverOrQueue('famlr-main', {
+      await this.delivery.deliverOrQueue(MAIN_AGENT_NAME, {
         role: 'main',
         text,
         ...(reportFallback && { reportFallback }),
@@ -312,7 +319,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
    * Recycles `famlr-main` when its running driver or model diverges from the current policy.
    */
   async syncMainPolicy(): Promise<void> {
-    await this.withAgentLock('famlr-main', async () => {
+    await this.withAgentLock(MAIN_AGENT_NAME, async () => {
       await this.panes.checkAndSyncMainPolicy()
     })
   }
@@ -330,7 +337,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       const state = await this.opts.host.getAgentState(event.agentName)
       this.delivery.lastObservedState.set(event.agentName, state)
 
-      if (state === 'blocked') {
+      if (state === AgentPaneStateValue.Blocked) {
         this.delivery.emitBlockedAlert(event.agentName, ticketId)
         return
       }
@@ -368,7 +375,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
         continue
       const agentName = workerAgentName(ticket.id)
       const state = await this.opts.host.getAgentState(agentName)
-      if (state === 'missing') {
+      if (state === AgentPaneStateValue.Missing) {
         this.slots.release(ticket.id)
         this.opts.engine.assignmentInterrupted(ticket.id, latest.id)
       }
@@ -376,7 +383,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
         const isOwnerWake = ticket.inputs.some(index => index.isOwner && (index.readAt === undefined || index.readAt === ''))
         this.slots.acquire(ticket.id, isOwnerWake)
         this.delivery.lastObservedState.set(agentName, state)
-        if (state === 'working' || state === 'blocked') {
+        if (state === 'working' || state === AgentPaneStateValue.Blocked) {
           this.delivery.activeTurns.set(agentName, [
             {
               role: 'executor',

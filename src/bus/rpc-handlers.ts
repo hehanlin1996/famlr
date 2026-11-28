@@ -4,7 +4,8 @@ import type { DurableOutbox, GoalCascadeResult, PolicyConfig, SqliteStore } from
 import type { RpcRequest } from './protocol.ts'
 import { Buffer } from 'node:buffer'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
-import { buildUpdatedGoalStatus, cascadeDisableGoalSources, mergePolicyConfig, PolicyConfigSchema } from '../store/index.ts'
+import { ApprovalModeValue, BuiltinSourceId } from '../shared/constants.ts'
+import { buildUpdatedGoalStatus, cascadeDisableGoalSources, mergePolicyConfig, PolicyConfigSchema, queryTraceOnDatabase } from '../store/index.ts'
 
 export type BusAuthRole = 'admin' | 'executor'
 
@@ -18,6 +19,7 @@ export interface BusRpcContext {
   onPolicyOrSourcesChanged?: () => void
   onHookEvent?: (event: Record<string, unknown>) => Promise<unknown> | unknown
   onDaemonStatus?: () => Promise<unknown> | unknown
+  onPluginPanels?: () => Promise<unknown> | unknown
 }
 
 export class HttpError extends Error {
@@ -195,6 +197,12 @@ function handleRpcQuery(context: BusRpcContext, request: Extract<RpcRequest, { m
       policy: store.policyVersions.history(request.limit ?? 50),
       sources: store.sourceVersions.history(request.limit ?? 50),
     }),
+    trace: () => ({
+      traces: queryTraceOnDatabase(store.db, { id: request.id, limit: request.limit ?? 20 }),
+    }),
+    pluginPanels: async () => ({
+      panels: context.onPluginPanels ? await context.onPluginPanels() : [],
+    }),
   }
   return handlers[request.target]()
 }
@@ -211,11 +219,49 @@ function configurePolicy(context: BusRpcContext, request: Extract<RpcRequest, { 
   return version
 }
 
+function isTrustedDirectActor(actor: string | undefined): boolean {
+  if (actor === undefined || actor === '') {
+    return false
+  }
+  return actor === 'web:owner' || actor === 'cli' || actor.startsWith('cli:') || actor.startsWith('web:')
+}
+
+function requiresSourceCrudApproval(
+  context: BusRpcContext,
+  request: Extract<RpcRequest, { method: 'configure' }>,
+): boolean {
+  if (request.approved === true || isTrustedDirectActor(request.actor)) {
+    return false
+  }
+  const policy = context.store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
+  return policy.sourceCrudApproval === ApprovalModeValue.RequireApproval
+}
+
+const LOW_RISK_BUILTIN_SOURCE_IDS: ReadonlySet<string> = new Set([
+  BuiltinSourceId.Cron,
+  BuiltinSourceId.Telemetry,
+  BuiltinSourceId.Local,
+])
+
+function isLowRiskBuiltinSourceId(id: string): boolean {
+  return LOW_RISK_BUILTIN_SOURCE_IDS.has(id)
+}
+
 function configureSource(context: BusRpcContext, request: Extract<RpcRequest, { method: 'configure' }>): unknown {
   if (!request.source) {
     throw new HttpError(400, 'badRequest', 'source is required')
   }
   const { store } = context
+  const isNewSource = !store.sources.get(request.source.id)
+  if (isNewSource && !isLowRiskBuiltinSourceId(request.source.id) && requiresSourceCrudApproval(context, request)) {
+    return {
+      ok: false,
+      approvalRequired: true,
+      action: 'createSource',
+      sourceId: request.source.id,
+      reason: `Creating external source "${request.source.id}" requires owner approval`,
+    }
+  }
   store.sources.save(request.source)
   store.sourceVersions.save(store.sources.list(), request.actor ?? 'rpc')
   context.onPolicyOrSourcesChanged?.()
@@ -224,6 +270,15 @@ function configureSource(context: BusRpcContext, request: Extract<RpcRequest, { 
 
 function deleteConfiguredSource(context: BusRpcContext, request: Extract<RpcRequest, { method: 'configure' }>): unknown {
   const id = requireNonEmpty(request.id, 'id')
+  if (requiresSourceCrudApproval(context, request)) {
+    return {
+      ok: false,
+      approvalRequired: true,
+      action: 'deleteSource',
+      sourceId: id,
+      reason: `Deleting source "${id}" requires owner approval`,
+    }
+  }
   const { store } = context
   const isDeleted = store.sources.delete(id)
   if (isDeleted) {

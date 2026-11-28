@@ -1,6 +1,8 @@
 import type { ReactElement } from 'react'
+import type { PluginPanelDto } from '../../../src/shared/web-contract.ts'
 import type { TranslateFunction } from '../i18n.ts'
 import type { OverviewData, PolicyConfig, PolicyVersion, SourceInfo } from '../types.ts'
+import { useEffect, useState } from 'react'
 import { apiFetch } from '../api.ts'
 
 interface ControlViewProperties {
@@ -56,6 +58,10 @@ function PolicyPanel(properties: Readonly<{
   )
 }
 
+const INK_3_VAR = 'var(--ink-3)'
+const MUTED_TEXT_STYLE = { color: INK_3_VAR } as const
+const INK_2_VAR = 'var(--ink-2)'
+
 function SourcesPanel(properties: Readonly<{
   sources: SourceInfo[]
   t: TranslateFunction
@@ -70,7 +76,7 @@ function SourcesPanel(properties: Readonly<{
           <span>
             <strong>{source.id}</strong>
             {' '}
-            <span style={{ color: 'var(--ink-3)' }}>{`(${source.kind})`}</span>
+            <span style={MUTED_TEXT_STYLE}>{`(${source.kind})`}</span>
           </span>
           <button className="btn btn-sm" type="button" onClick={() => onToggleSource(source.id)}>
             {t(source.enabled ? 'control.enabled' : 'control.disabled')}
@@ -81,11 +87,50 @@ function SourcesPanel(properties: Readonly<{
         <span>
           <strong>local</strong>
           {' '}
-          <span style={{ color: 'var(--ink-3)' }}>(CLI &amp; Web)</span>
+          <span style={MUTED_TEXT_STYLE}>(CLI &amp; Web)</span>
         </span>
         <span style={{ color: 'var(--sage)' }}>{t('control.builtin')}</span>
       </div>
     </div>
+  )
+}
+
+function PluginPanelsSection(properties: Readonly<{
+  panels: PluginPanelDto[]
+}>): ReactElement | null {
+  const { panels } = properties
+  if (panels.length === 0) {
+    return null
+  }
+  return (
+    <>
+      {panels.map(panel => (
+        <div key={`${panel.pluginId}:${panel.id}`} className="panel">
+          <div className="layer-title">{panel.title}</div>
+          {panel.payload.kind === 'cards' && (
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))', gap: 10 }}>
+              {panel.payload.items.map(item => (
+                <div key={item.label} style={{ padding: '8px 10px', borderRadius: 8, background: 'var(--bg-soft)' }}>
+                  <div style={{ fontSize: 11, color: INK_3_VAR }}>{item.label}</div>
+                  <div style={{ fontSize: 14, fontWeight: 600 }}>{item.value}</div>
+                  {item.detail !== undefined && <div style={{ fontSize: 11, color: INK_2_VAR }}>{item.detail}</div>}
+                </div>
+              ))}
+            </div>
+          )}
+          {panel.payload.kind === 'list' && (
+            <ul style={{ margin: 0, paddingLeft: 18 }}>
+              {panel.payload.items.map(line => (
+                <li key={line} style={{ fontSize: 13 }}>{line}</li>
+              ))}
+            </ul>
+          )}
+          {panel.payload.kind === 'markdown' && (
+            <pre style={{ margin: 0, whiteSpace: 'pre-wrap', fontSize: 13 }}>{panel.payload.content}</pre>
+          )}
+        </div>
+      ))}
+    </>
   )
 }
 
@@ -95,6 +140,25 @@ export function ControlView(properties: Readonly<ControlViewProperties>): ReactE
   const config = policy?.value ?? {}
   const rev = policy?.revision ?? 0
   const previousVersion = versions.policy.find(v => v.revision < rev)
+  const [pluginPanels, setPluginPanels] = useState<PluginPanelDto[]>([])
+
+  useEffect(() => {
+    let isCancelled = false
+    void apiFetch<{ panels?: PluginPanelDto[] }>('/api/plugins/panels')
+      .then((response) => {
+        if (!isCancelled) {
+          setPluginPanels(response.panels ?? [])
+        }
+      })
+      .catch(() => {
+        if (!isCancelled) {
+          setPluginPanels([])
+        }
+      })
+    return () => {
+      isCancelled = true
+    }
+  }, [rev, sources.length])
 
   const postAction = (url: string, body: string, message: string): void => {
     void apiFetch(url, { method: 'POST', body })
@@ -120,6 +184,7 @@ export function ControlView(properties: Readonly<ControlViewProperties>): ReactE
         t={t}
         onToggleSource={id => postAction(`/api/sources/${encodeURIComponent(id)}/toggle`, '{}', t('toast.sourceToggled', { id }))}
       />
+      <PluginPanelsSection panels={pluginPanels} />
     </section>
   )
 }

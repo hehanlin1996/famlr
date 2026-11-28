@@ -18,6 +18,9 @@ import { FeishuOutbox } from './outbox.ts'
 import { FeishuPoller } from './poller.ts'
 import { FeishuSourceConfigSchema } from './types.ts'
 
+const TRIGGER_SKIPPED_EVENT = 'trigger.skipped'
+const TRIGGER_INBOUND_EVENT = 'trigger.inbound'
+
 /**
  * Long-lived Feishu source daemon managing `lark-cli event consume` streams,
  * startup backfill, owner-only card callbacks, and threaded outbox delivery.
@@ -156,12 +159,12 @@ export class FeishuSourceDaemon {
   private async handleMessageEvent(payload: unknown): Promise<void> {
     const normalized = normalizeFeishuMessageEvent(payload, this.effectiveConfig())
     if (!normalized) {
-      logStderr('feishu', 'trigger.skipped', { kind: 'message', reason: 'ignored_or_unaddressed' })
+      logStderr('feishu', TRIGGER_SKIPPED_EVENT, { kind: 'message', reason: 'ignored_or_unaddressed' })
       return
     }
     const trigger = await enrichTriggerAttachments(this.runner, this.famlrHome, normalized)
     const result = await this.client.submitTrigger(trigger)
-    logStderr('feishu', 'trigger.inbound', {
+    logStderr('feishu', TRIGGER_INBOUND_EVENT, {
       kind: 'message',
       triggerId: result.id,
       status: result.status,
@@ -175,7 +178,7 @@ export class FeishuSourceDaemon {
   private async handleCardActionEvent(payload: unknown): Promise<void> {
     const action = normalizeFeishuCardAction(payload, this.effectiveConfig())
     if (!action) {
-      logStderr('feishu', 'trigger.skipped', { kind: 'card_action', reason: 'ignored_or_invalid' })
+      logStderr('feishu', TRIGGER_SKIPPED_EVENT, { kind: 'card_action', reason: 'ignored_or_invalid' })
       return
     }
 
@@ -201,7 +204,7 @@ export class FeishuSourceDaemon {
     }
 
     const result = await this.client.submitTrigger(action.trigger)
-    logStderr('feishu', 'trigger.inbound', {
+    logStderr('feishu', TRIGGER_INBOUND_EVENT, {
       kind: 'card_action',
       triggerId: result.id,
       status: result.status,

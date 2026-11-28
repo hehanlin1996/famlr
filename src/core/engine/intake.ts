@@ -3,7 +3,7 @@ import type { PolicyView } from '../domain/ports.ts'
 import type { PartDependencies } from './part.ts'
 import type { Replies } from './replies.ts'
 import type { Tickets } from './tickets.ts'
-import { isoTime, key, threadKey } from '../domain/ids.ts'
+import { isoTime, key, threadKey } from '../../shared/ids.ts'
 import {
   inheritAssignmentConfig,
   latestAssignment,

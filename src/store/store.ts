@@ -476,6 +476,22 @@ export class SqliteStore implements Repositories {
   }
 
   /**
+   * Resets any in-flight `running` effects and `sending` outbox rows after a crash.
+   */
+  recoverInflight(): void {
+    const nowMs = Date.now()
+    const nowIso = new Date(nowMs).toISOString()
+    this.atomic(() => {
+      this.db
+        .prepare('UPDATE effects SET state = \'waiting\', updated_at = ? WHERE state = \'running\'')
+        .run(nowMs)
+      this.db
+        .prepare('UPDATE outbox SET status = \'pending\', updated_at = ? WHERE status = \'sending\'')
+        .run(nowIso)
+    })
+  }
+
+  /**
    * Closes the underlying SQLite connection.
    */
   close(): void {

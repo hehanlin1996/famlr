@@ -9,7 +9,7 @@ import {
   readLastLogLines,
   resolveLogPath,
   runLogsCommand,
-} from '../../src/cli/commands.ts'
+} from '../../src/cli/commands/index.ts'
 import { formatTraceReport, queryTrace, runTraceCommand } from '../../src/cli/trace.ts'
 import { key, threadKey } from '../../src/core/index.ts'
 import { DurableOutbox, EffectsQueue, openSqliteStore } from '../../src/store/index.ts'
