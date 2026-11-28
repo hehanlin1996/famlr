@@ -15,6 +15,8 @@ Subcommands:
   smoke-l1           Run 0-token L1 compiled CLI + Bus + famlr-mcp stdio JSON-RPC + retention smoke
   smoke-l3a-feishu   Run automated Feishu source smoke with a temporary mock lark-cli shim
   smoke-v05-goals    Run 0-token v0.5 Goal, probeCommand, and cascade-closeout smoke
+  smoke-web          Run 0-token Web Dashboard API/SSE smoke
+  smoke-web-browser  Run real Chrome + Playwright Web Dashboard E2E smoke
   smoke-docker-install Run bare ubuntu:24.04 Docker full-isolation installer verification
   capture-evidence   Snapshot daemon.log, trace, CLI views, and state.db into EVIDENCE_DIR
   cleanup            Stop isolated daemon & Herdr session, delete temp dirs, preserve EVIDENCE_DIR
@@ -736,6 +738,123 @@ cmd_smoke_web() {
   echo "SMOKE_WEB_OK evidence=$out_dir"
 }
 
+cmd_smoke_web_browser() {
+  assert_isolated
+  if [[ ! -x /usr/bin/google-chrome ]]; then
+    echo "ERROR: /usr/bin/google-chrome not found" >&2
+    exit 1
+  fi
+  python3 -c "import playwright" 2>/dev/null || {
+    echo "ERROR: python3 playwright package not installed" >&2
+    exit 1
+  }
+
+  local out_dir="$EVIDENCE_DIR/web-browser"
+  mkdir -p "$out_dir" "$FAMLR_HOME/logs" "$FAMLR_HOME/wiki/wiki/goals"
+  printf '[daemon] smoke-web-browser initialized\n' >>"$FAMLR_HOME/logs/daemon.log"
+  printf '[cron] smoke-web-browser cron log ready\n' >>"$FAMLR_HOME/logs/cron.log"
+  printf '# Browser Paused Goal\n\nSeeded for E2E verification.\n' >"$FAMLR_HOME/wiki/wiki/goals/browser-paused-goal.md"
+
+  # Seed realistic Goal & Tickets (1 active feishu, 1 attention cron) into state.db
+  node --input-type=module -e '
+    import { DatabaseSync } from "node:sqlite";
+    const db = new DatabaseSync(process.argv[1]);
+    const now = new Date().toISOString();
+
+    const pausedGoal = {
+      id: "goal_browser_paused",
+      slug: "browser-paused-goal",
+      title: "Browser Paused Goal",
+      status: "paused",
+      wikiPath: "wiki/goals/browser-paused-goal.md",
+      channel: { source: "local", thread: { source: "local", id: "goal:browser-paused-goal" } },
+      consecutiveFailures: 2,
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.prepare(
+      "INSERT OR REPLACE INTO goals (id, slug, status, created_at, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(pausedGoal.id, pausedGoal.slug, pausedGoal.status, now, now, JSON.stringify(pausedGoal));
+
+    const activeTicket = {
+      id: "tkt_browser_active",
+      slug: "browser-active-ticket",
+      title: "Browser Active Ticket",
+      scope: "Active ticket for board and modal E2E verification",
+      mandate: { source: "feishu" },
+      origin: { triggerId: "trg_browser_1", triggerIds: ["trg_browser_1"] },
+      channels: [{ source: "feishu", thread: { source: "feishu", id: "oc_browser_1" } }],
+      inputs: [{ kind: "trigger", at: now, text: "Initial feishu trigger" }],
+      undelivered: [],
+      assignments: [{
+        id: "asgn_browser_1",
+        driver: "claude",
+        state: "running",
+        assignedAt: now,
+        report: { state: "working", summary: "Running browser E2E checks" },
+      }],
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.prepare(
+      "INSERT OR REPLACE INTO tickets (id, slug, ended, created_at, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(activeTicket.id, activeTicket.slug, 0, now, now, JSON.stringify(activeTicket));
+
+    const attnTicket = {
+      id: "tkt_browser_attn",
+      slug: "browser-attention-ticket",
+      title: "Browser Attention Ticket",
+      scope: "Attention ticket for inbox E2E verification",
+      goalId: pausedGoal.id,
+      mandate: { source: "cron" },
+      origin: { triggerId: "trg_browser_2", triggerIds: ["trg_browser_2"] },
+      channels: [{ source: "cron", thread: { source: "cron", id: "cron_browser_1" } }],
+      inputs: [{ kind: "trigger", at: now, text: "Cron probe triggered attention" }],
+      undelivered: [],
+      assignments: [{
+        id: "asgn_browser_2",
+        driver: "codex",
+        state: "done",
+        assignedAt: now,
+        report: { state: "attention", summary: "Needs human confirmation to proceed" },
+      }],
+      attention: { question: "Approve browser deployment step?", raisedAt: now },
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.prepare(
+      "INSERT OR REPLACE INTO tickets (id, slug, ended, created_at, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(attnTicket.id, attnTicket.slug, 0, now, now, JSON.stringify(attnTicket));
+    db.close();
+  ' "$FAMLR_HOME/state.db"
+
+  local web_port
+  web_port="$(node --input-type=module -e '
+    import net from "node:net";
+    const s = net.createServer();
+    s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });
+  ')"
+
+  FAMLR_HERDR_SESSION="$FAMLR_HERDR_SESSION" famlr --home "$FAMLR_HOME" web start --host 127.0.0.1 --port "$web_port" >"$out_dir/web-start.json"
+  trap 'famlr --home "$FAMLR_HOME" web stop >/dev/null 2>&1 || true' RETURN
+
+  local ready=0
+  for _ in $(seq 1 40); do
+    if curl -fsS "http://127.0.0.1:${web_port}/api/overview" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.15
+  done
+  if [[ "$ready" -ne 1 ]]; then
+    echo "ERROR: famlr web start did not become ready on port $web_port" >&2
+    exit 1
+  fi
+
+  python3 "$SCRIPT_DIR/verify-web-browser.py" --url "http://127.0.0.1:${web_port}" --out-dir "$out_dir"
+  echo "SMOKE_WEB_BROWSER_OK evidence=$out_dir"
+}
+
 cmd_capture_evidence() {
   assert_isolated
   local snap_dir="$EVIDENCE_DIR/snapshot"
@@ -800,6 +919,7 @@ case "$subcommand" in
   smoke-l3a-feishu) cmd_smoke_l3a_feishu ;;
   smoke-v05-goals) cmd_smoke_v05_goals ;;
   smoke-web) cmd_smoke_web ;;
+  smoke-web-browser) cmd_smoke_web_browser ;;
   smoke-docker-install) bash "$REPO_ROOT/scripts/verify-docker-install.sh" --cleanup ;;
   capture-evidence) cmd_capture_evidence ;;
   cleanup) cmd_cleanup ;;

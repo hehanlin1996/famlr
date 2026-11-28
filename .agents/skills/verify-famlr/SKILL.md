@@ -78,6 +78,12 @@ Read [`features/README.md`](./features/README.md) first, then follow the matchin
   ```
   Launches `famlr --home "$FAMLR_HOME" web` on an ephemeral port and verifies static assets, `/api/overview`, SSE `/api/events`, `/api/goals`, `/api/policy` + rollback, `/api/sources` toggle, `/api/wiki/file` + Git commit + traversal `400` rejection, `/api/logs`, and paused `POST /api/chat` (`wait: false`).
 
+- **Web Dashboard Browser E2E (Chrome + Playwright, 0 tokens):**
+  ```bash
+  .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web-browser --env /tmp/famlr-verify-<runId>/verify.env
+  ```
+  Seeds realistic `active` / `attention` tickets and a `paused` goal into `$FAMLR_HOME/state.db`, starts `famlr --home "$FAMLR_HOME" web start --host 127.0.0.1 --port <port>`, and drives headless `/usr/bin/google-chrome` via Playwright (`scripts/verify-web-browser.py`) across `zh-CN`/`en` i18n persistence, all 7 views (`Board`, `Inbox`, `Goals`, `Chat`, `Wiki`, `Control`, `Logs`), and the 3-layer Ticket Modal, failing on any `pageerror` or `console.error` (`SMOKE_WEB_BROWSER_OK`) and saving screenshots to `$EVIDENCE_DIR/web-browser/`.
+
 - **L3a — Automated Feishu Source (`mock lark-cli` driving real `famlr internal source-feishu`):**
   ```bash
   .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l3a-feishu --env /tmp/famlr-verify-<runId>/verify.env
