@@ -99,6 +99,32 @@ function extractOptionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value !== '' ? value : undefined
 }
 
+function extractAgentSessionId(agent: Record<string, unknown>): string | undefined {
+  const session = agent.agent_session
+  const nested = typeof session === 'object' && session !== null
+    ? (session as Record<string, unknown>).value
+    : undefined
+  return extractOptionalString(nested ?? agent.session_id ?? agent.sessionId)
+}
+
+function parseAgentInfoFromJson(agentName: string, parsed: Record<string, unknown>): PaneInfo | undefined {
+  const result = (parsed.result as Record<string, unknown> | undefined) ?? parsed
+  const agent = (result.agent as Record<string, unknown> | undefined) ?? result
+  const paneId = extractOptionalString(agent.pane_id ?? result.pane_id)
+  if (paneId === undefined) {
+    return undefined
+  }
+  return {
+    paneId,
+    agentName: extractOptionalString(agent.name) ?? agentName,
+    state: normalizePaneState(agent.agent_status ?? agent.state ?? agent.status),
+    cwd: extractOptionalString(agent.cwd),
+    kind: extractOptionalString(agent.agent ?? agent.kind),
+    sessionId: extractAgentSessionId(agent),
+    raw: parsed,
+  }
+}
+
 function extractPaneIdFromResponse(parsed: Record<string, unknown> | undefined): string | undefined {
   const body = (parsed?.result as Record<string, unknown> | undefined) ?? parsed
   const rootPane = (body?.root_pane as Record<string, unknown> | undefined) ?? (body?.pane as Record<string, unknown> | undefined) ?? body
@@ -362,21 +388,7 @@ export class HerdrHost implements TerminalHost {
     if (!parsed) {
       return undefined
     }
-    const result = (parsed.result as Record<string, unknown> | undefined) ?? parsed
-    const agent = (result.agent as Record<string, unknown> | undefined) ?? result
-    const paneId = extractOptionalString(agent.pane_id ?? result.pane_id)
-    if (paneId === undefined) {
-      return undefined
-    }
-    return {
-      paneId,
-      agentName: extractOptionalString(agent.name) ?? agentName,
-      state: normalizePaneState(agent.state ?? agent.status),
-      cwd: extractOptionalString(agent.cwd),
-      kind: extractOptionalString(agent.kind),
-      sessionId: extractOptionalString(agent.session_id ?? agent.sessionId),
-      raw: parsed,
-    }
+    return parseAgentInfoFromJson(agentName, parsed)
   }
 
   async getAgentState(agentName: string): Promise<AgentPaneState> {

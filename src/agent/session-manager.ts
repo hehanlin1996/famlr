@@ -6,13 +6,11 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import {
-
   isLiveTicket,
   key,
   latestAssignment,
-
+  logStderr,
   runningAssignment,
-
 } from '../core/index.ts'
 import { Later } from '../store/index.ts'
 import {
@@ -133,6 +131,71 @@ function ticketIdFromAgentName(agentName: string): string | undefined {
   return agentName.startsWith('worker-') ? agentName.slice('worker-'.length) : undefined
 }
 
+function shouldQueueForState(state: AgentPaneState, activeTurnCount: number): boolean {
+  return state === 'working' || state === 'blocked' || (state === 'unknown' && activeTurnCount > 0)
+}
+
+interface MainLaunchSpec {
+  driver: string
+  model: string | null
+  paneId?: string
+}
+
+function mainLaunchSpecPath(runtimeDirectory: string): string {
+  return path.join(runtimeDirectory, 'famlr-main', 'launch.json')
+}
+
+function readMainLaunchSpec(runtimeDirectory: string): MainLaunchSpec | undefined {
+  const filePath = mainLaunchSpecPath(runtimeDirectory)
+  if (!fs.existsSync(filePath)) {
+    return undefined
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown
+    if (parsed === null || typeof parsed !== 'object') {
+      return undefined
+    }
+    const record = parsed as Record<string, unknown>
+    if (typeof record.driver !== 'string') {
+      return undefined
+    }
+    return {
+      driver: record.driver,
+      model: typeof record.model === 'string' ? record.model : null,
+      paneId: typeof record.paneId === 'string' ? record.paneId : undefined,
+    }
+  }
+  catch {
+    return undefined
+  }
+}
+
+function writeMainLaunchSpec(runtimeDirectory: string, spec: MainLaunchSpec): void {
+  const directory = path.join(runtimeDirectory, 'famlr-main')
+  fs.mkdirSync(directory, { recursive: true })
+  const target = mainLaunchSpecPath(runtimeDirectory)
+  const temporaryPath = `${target}.tmp`
+  fs.writeFileSync(temporaryPath, JSON.stringify(spec), 'utf8')
+  fs.renameSync(temporaryPath, target)
+}
+
+function isMainSpecMismatched(
+  saved: MainLaunchSpec | undefined,
+  policy: PolicyConfig,
+  paneId: string,
+): boolean {
+  if (!saved) {
+    return true
+  }
+  if (saved.driver !== policy.defaultMainDriver) {
+    return true
+  }
+  if (saved.model !== (policy.defaultMainModel ?? null)) {
+    return true
+  }
+  return saved.paneId !== undefined && saved.paneId !== paneId
+}
+
 function findSavedSessionId(
   ticket: Ticket,
   driverName: DriverKind,
@@ -175,6 +238,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   private readonly blockedAlerted = new Set<string>()
   private readonly lastObservedState = new Map<string, AgentPaneState>()
   private readonly agentLocks = new Map<string, Promise<void>>()
+  private mainRecyclePending = false
   readonly slots: WorkerSlots
 
   constructor(options: SessionManagerOptions) {
@@ -417,10 +481,51 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     return this.opts.drivers.claude
   }
 
-  private async ensureMainPane(): Promise<void> {
-    const state = await this.opts.host.getAgentState('famlr-main')
-    if (state !== 'missing') {
+  private async closeMainPaneIfIdle(info: PaneInfo): Promise<boolean> {
+    if (info.state === 'working' || info.state === 'blocked') {
+      this.mainRecyclePending = true
+      logStderr('session', 'main.recycle.deferred', { paneId: info.paneId, state: info.state })
+      return false
+    }
+    const policy = this.opts.getPolicy()
+    await this.opts.host.closePane(info.paneId)
+    this.mainRecyclePending = false
+    logStderr('session', 'main.recycled', {
+      paneId: info.paneId,
+      driver: policy.defaultMainDriver,
+      model: policy.defaultMainModel ?? 'default',
+    })
+    return true
+  }
+
+  private async maybeRecycleMainAfterTurn(): Promise<void> {
+    const info = await this.opts.host.getAgentInfo?.('famlr-main')
+    if (!info || info.state === 'missing') {
+      this.mainRecyclePending = false
       return
+    }
+    const saved = readMainLaunchSpec(this.opts.runtimeDir)
+    if (this.mainRecyclePending || isMainSpecMismatched(saved, this.opts.getPolicy(), info.paneId)) {
+      await this.closeMainPaneIfIdle(info)
+    }
+  }
+
+  private async ensureMainPane(): Promise<void> {
+    const info = await this.opts.host.getAgentInfo?.('famlr-main')
+    if (info && info.state !== 'missing') {
+      const saved = readMainLaunchSpec(this.opts.runtimeDir)
+      if (!isMainSpecMismatched(saved, this.opts.getPolicy(), info.paneId)) {
+        return
+      }
+      if (!(await this.closeMainPaneIfIdle(info))) {
+        return
+      }
+    }
+    else if (!this.opts.host.getAgentInfo) {
+      const state = await this.opts.host.getAgentState('famlr-main')
+      if (state !== 'missing') {
+        return
+      }
     }
     fs.mkdirSync(this.opts.wikiDir, { recursive: true })
     const policy = this.opts.getPolicy()
@@ -451,6 +556,11 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       cwd: this.opts.wikiDir,
       args: launch.args,
       env: launch.env,
+    })
+    writeMainLaunchSpec(this.opts.runtimeDir, {
+      driver: policy.defaultMainDriver,
+      model: policy.defaultMainModel ?? null,
+      paneId: pane.paneId,
     })
     await this.opts.host.reportMetadata(pane.paneId, {
       title: 'famlr-main',
@@ -570,14 +680,20 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       this.lastObservedState.set(agentName, state)
     }
 
-    if (state === 'working') {
-      this.pushPending(agentName, delivery)
-      return false
-    }
+    const activeTurnCount = this.activeTurns.get(agentName)?.length ?? 0
 
-    if (state === 'blocked') {
+    if (shouldQueueForState(state, activeTurnCount)) {
       this.pushPending(agentName, delivery)
-      this.emitBlockedAlert(agentName, delivery.ticketId)
+      logStderr('session', 'deliver.queued', {
+        agentName,
+        state,
+        activeTurnCount,
+        role: delivery.role,
+        ticketId: delivery.ticketId,
+      })
+      if (state === 'blocked') {
+        this.emitBlockedAlert(agentName, delivery.ticketId)
+      }
       return false
     }
 
@@ -588,6 +704,14 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     const queued = this.pendingMessages.get(agentName) ?? []
     this.pendingMessages.delete(agentName)
     const batch = [...queued, delivery]
+    logStderr('session', 'deliver.submit', {
+      agentName,
+      state,
+      activeTurnCount,
+      batchSize: batch.length,
+      role: delivery.role,
+      ticketId: delivery.ticketId,
+    })
     await this.submitBatch(agentName, batch)
     return true
   }
@@ -744,9 +868,16 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     this.blockedAlerted.delete(agentName)
     this.recordCompletedTurnItems(active)
 
+    if (agentName === 'famlr-main') {
+      await this.maybeRecycleMainAfterTurn()
+    }
+
     const pending = this.pendingMessages.get(agentName)
     if (pending && pending.length > 0) {
       this.pendingMessages.delete(agentName)
+      if (agentName === 'famlr-main') {
+        await this.ensureMainPane()
+      }
       await this.submitBatch(agentName, pending)
       return
     }
@@ -830,6 +961,23 @@ export class SessionManager implements AssessorPort, ExecutorPort {
         role: 'main',
         text,
       })
+    })
+  }
+
+  /**
+   * Recycles `famlr-main` when its running driver or model diverges from the current policy.
+   */
+  async syncMainPolicy(): Promise<void> {
+    await this.withAgentLock('famlr-main', async () => {
+      const info = await this.opts.host.getAgentInfo?.('famlr-main')
+      if (!info || info.state === 'missing') {
+        this.mainRecyclePending = false
+        return
+      }
+      const saved = readMainLaunchSpec(this.opts.runtimeDir)
+      if (isMainSpecMismatched(saved, this.opts.getPolicy(), info.paneId)) {
+        await this.closeMainPaneIfIdle(info)
+      }
     })
   }
 
