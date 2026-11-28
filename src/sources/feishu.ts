@@ -83,6 +83,7 @@ interface FeishuCursor {
   botOpenId?: string
   botAppId?: string
   seenTopicMessages?: Record<string, string[]>
+  topicPollWatermarks?: Record<string, string>
 }
 
 interface ActiveConsumer {
@@ -210,19 +211,27 @@ function parseFeishuTimestamp(rawTime: unknown): string {
   }
 }
 
+function extractPostElementText(element: unknown): string {
+  const rec = asRecord(element)
+  const text = asString(rec?.text)
+  if (text !== undefined) {
+    return text
+  }
+  if (rec?.tag !== 'at') {
+    return ''
+  }
+  const username = asString(rec.user_name)
+  if (username === undefined || username === '') {
+    return ''
+  }
+  return username.startsWith('@') ? username : `@${username}`
+}
+
 function extractPostLineText(line: unknown): string {
   if (!Array.isArray(line)) {
     return ''
   }
-  const lineParts: string[] = []
-  for (const element of line) {
-    const rec = asRecord(element)
-    const text = asString(rec?.text)
-    if (text !== undefined) {
-      lineParts.push(text)
-    }
-  }
-  return lineParts.join('')
+  return line.map(element => extractPostElementText(element)).join('')
 }
 
 function extractPostText(postObject: Record<string, unknown>): string {
@@ -424,6 +433,22 @@ function extractTextFromContentRecord(
   return extractPostAttachments(record, '').length > 0 ? '[image]' : undefined
 }
 
+function formatMessageTypeFallback(messageType?: string): string {
+  return messageType !== undefined && messageType !== '' ? `[${messageType}]` : ''
+}
+
+function extractStringContentText(rawContent: string, messageType?: string): string {
+  const parsed = parseJsonRecord(rawContent)
+  if (parsed !== undefined) {
+    return extractTextFromContentRecord(parsed, messageType) ?? formatMessageTypeFallback(messageType)
+  }
+  const trimmed = rawContent.trim()
+  if (trimmed === '') {
+    return ''
+  }
+  return trimmed.startsWith('{') ? formatMessageTypeFallback(messageType) : rawContent
+}
+
 function extractMessageText(message: Record<string, unknown>, messageType?: string): string {
   const directText = asString(message.text)
   if (directText !== undefined) {
@@ -433,19 +458,12 @@ function extractMessageText(message: Record<string, unknown>, messageType?: stri
   const body = asRecord(message.body)
   const rawContent = body?.content ?? message.content
   if (typeof rawContent === 'string') {
-    const parsed = parseJsonRecord(rawContent)
-    if (parsed !== undefined) {
-      const extracted = extractTextFromContentRecord(parsed, messageType)
-      if (extracted !== undefined) {
-        return extracted
-      }
-    }
-    return rawContent
+    return extractStringContentText(rawContent, messageType)
   }
 
   const contentRec = asRecord(rawContent)
   if (contentRec !== undefined) {
-    return extractTextFromContentRecord(contentRec, messageType) ?? ''
+    return extractTextFromContentRecord(contentRec, messageType) ?? formatMessageTypeFallback(messageType)
   }
 
   return ''
@@ -1273,19 +1291,46 @@ export class FeishuSourceDaemon {
     }
   }
 
+  private resolveBackfillStartMs(nowMs: number, cursor: FeishuCursor): number {
+    const windowStartMs = nowMs - this.config.backfillWindowHours * 3_600_000
+    const lastBackfillAt = cursor.lastBackfillAt
+    if (lastBackfillAt === undefined || lastBackfillAt === '') {
+      return windowStartMs
+    }
+    const numericTimestamp = /^\d+$/.test(lastBackfillAt.trim())
+      ? parseNumericTimestamp(Number(lastBackfillAt.trim()))
+      : lastBackfillAt
+    const parsedMs = Date.parse(numericTimestamp)
+    if (!Number.isFinite(parsedMs) || parsedMs > nowMs) {
+      return windowStartMs
+    }
+    return Math.max(windowStartMs, parsedMs)
+  }
+
   private async runStartupBackfill(): Promise<void> {
     const chatIds = await this.discoverBackfillChats()
     if (chatIds.length === 0) {
       return
     }
 
+    let cursor: FeishuCursor = {}
+    try {
+      cursor = ((await this.client.getCursor('feishu')) as FeishuCursor | null) ?? {}
+    }
+    catch {
+      // non-fatal cursor read failure
+    }
+
     const now = new Date()
-    const start = new Date(now.getTime() - this.config.backfillWindowHours * 3_600_000)
+    const start = new Date(this.resolveBackfillStartMs(now.getTime(), cursor))
     const startIso = start.toISOString()
     const endIso = now.toISOString()
     const notices: FeishuNotice[] = []
 
     for (const chatId of chatIds) {
+      if (this.stopped) {
+        return
+      }
       const notice = await this.backfillChat(chatId, startIso, endIso)
       if (notice) {
         notices.push(notice)
@@ -1630,11 +1675,63 @@ export class FeishuSourceDaemon {
     }
   }
 
-  private async pollSingleTopic(
+  private resolveTopicPollStartIso(thread: Thread, watermarks: Record<string, string | undefined>, nowMs: number): string {
+    const existing = watermarks[thread.key]
+    if (existing !== undefined && existing !== '') {
+      return existing
+    }
+    const windowStartMs = nowMs - this.config.backfillWindowHours * 3_600_000
+    const createdMs = Date.parse(thread.createdAt)
+    if (Number.isFinite(createdMs) && createdMs <= nowMs) {
+      return new Date(Math.max(windowStartMs, createdMs)).toISOString()
+    }
+    return new Date(windowStartMs).toISOString()
+  }
+
+  private parseTopicPollPayload(
+    stdout: string,
     thread: Thread,
     parsedReference: { chatId: string, rootId: string },
-    seenMap: Record<string, string[]>,
-  ): Promise<boolean> {
+  ): Record<string, unknown> | undefined {
+    try {
+      return JSON.parse(stdout || '{}') as Record<string, unknown>
+    }
+    catch (error) {
+      logStderr('feishu', 'topic.poll_parse_failed', {
+        threadKey: thread.key,
+        chatId: parsedReference.chatId,
+        rootId: parsedReference.rootId,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return undefined
+    }
+  }
+
+  private async submitTopicPollTriggers(triggers: Trigger[]): Promise<void> {
+    if (triggers.length === 0) {
+      return
+    }
+    const response = await this.client.submitTriggers(triggers)
+    for (const [index, resultItem] of response.results.entries()) {
+      logStderr('feishu', 'trigger.inbound', {
+        kind: 'topic_poll',
+        triggerId: resultItem.id,
+        status: resultItem.status,
+        messageId: asString(triggers[index]?.meta.messageId),
+      })
+    }
+    this.reactToEligibleTriggers(triggers, response.results)
+  }
+
+  private async pollSingleTopic(options: {
+    thread: Thread
+    parsedReference: { chatId: string, rootId: string }
+    seenMap: Record<string, string[]>
+    watermarks: Record<string, string>
+  }): Promise<boolean> {
+    const { thread, parsedReference, seenMap, watermarks } = options
+    const pollNowMs = Date.now()
+    const startIso = this.resolveTopicPollStartIso(thread, watermarks, pollNowMs)
     const result = await this.runner.exec([
       'im',
       '+chat-messages-list',
@@ -1642,6 +1739,8 @@ export class FeishuSourceDaemon {
       'bot',
       '--chat-id',
       parsedReference.chatId,
+      '--start',
+      startIso,
       '--order',
       'asc',
       '--page-all',
@@ -1652,31 +1751,28 @@ export class FeishuSourceDaemon {
       return false
     }
 
+    const parsed = this.parseTopicPollPayload(result.stdout, thread, parsedReference)
+    if (!parsed) {
+      return false
+    }
+
     const existingSeen = seenMap[thread.key] ?? [parsedReference.rootId]
     const seen = new Set<string>(existingSeen)
-    const parsed = JSON.parse(result.stdout || '{}') as Record<string, unknown>
     const { triggers: normalizedTriggers, hasNewMessages } = this.collectNewTopicTriggers({
       items: extractBackfillItems(parsed),
       parsedReference,
       seen,
     })
     const triggers = await this.enrichTriggersAttachments(normalizedTriggers)
+    await this.submitTopicPollTriggers(triggers)
 
-    if (triggers.length > 0) {
-      const response = await this.client.submitTriggers(triggers)
-      for (const [index, resultItem] of response.results.entries()) {
-        logStderr('feishu', 'trigger.inbound', {
-          kind: 'topic_poll',
-          triggerId: resultItem.id,
-          status: resultItem.status,
-          messageId: asString(triggers[index]?.meta.messageId),
-        })
-      }
-      this.reactToEligibleTriggers(triggers, response.results)
-    }
-    const isChanged = seenMap[thread.key] === undefined || hasNewMessages
+    const nextWatermark = new Date(pollNowMs - 5000).toISOString()
+    const isChanged = !Object.hasOwn(seenMap, thread.key)
+      || watermarks[thread.key] !== nextWatermark
+      || hasNewMessages
     if (isChanged) {
       seenMap[thread.key] = [...seen].slice(-200)
+      watermarks[thread.key] = nextWatermark
     }
     return isChanged
   }
@@ -1690,18 +1786,20 @@ export class FeishuSourceDaemon {
     return hasOwnEligible ? this.parseTopicThreadRef(thread) : undefined
   }
 
-  private async pollTopicTargets(
-    threads: Thread[],
-    eligibleIds: Set<string>,
-    seenMap: Record<string, string[]>,
-  ): Promise<boolean> {
+  private async pollTopicTargets(options: {
+    threads: Thread[]
+    eligibleIds: Set<string>
+    seenMap: Record<string, string[]>
+    watermarks: Record<string, string>
+  }): Promise<boolean> {
+    const { threads, eligibleIds, seenMap, watermarks } = options
     let isCursorChanged = false
     for (const thread of threads) {
       if (this.stopped) {
         break
       }
       const parsedReference = this.findPollableTopicTarget(thread, eligibleIds)
-      if (parsedReference && await this.pollSingleTopic(thread, parsedReference, seenMap)) {
+      if (parsedReference && await this.pollSingleTopic({ thread, parsedReference, seenMap, watermarks })) {
         isCursorChanged = true
       }
     }
@@ -1925,7 +2023,6 @@ export class FeishuSourceDaemon {
       topicPollIntervalMs: this.config.topicPollIntervalMs,
     })
     await this.detectBotIdentity()
-    await this.runStartupBackfill()
 
     try {
       const messageConsumer = await this.spawnAndAwaitReady('im.message.receive_v1', async payload =>
@@ -1949,6 +2046,12 @@ export class FeishuSourceDaemon {
     logStderr('feishu', 'pollers.started', {
       outboxPollMs: this.outboxPollMs,
       topicPollIntervalMs: this.config.topicPollIntervalMs,
+    })
+
+    void this.runStartupBackfill().catch((error) => {
+      logStderr('feishu', 'backfill.failed', {
+        error: error instanceof Error ? error.message : String(error),
+      })
     })
   }
 
@@ -2040,9 +2143,19 @@ export class FeishuSourceDaemon {
       )
       const cursor = ((await this.client.getCursor('feishu')) as FeishuCursor | null) ?? {}
       const seenMap = { ...cursor.seenTopicMessages }
-      const isCursorChanged = await this.pollTopicTargets(threadsResult.items, eligibleIds, seenMap)
+      const watermarks = { ...cursor.topicPollWatermarks }
+      const isCursorChanged = await this.pollTopicTargets({
+        threads: threadsResult.items,
+        eligibleIds,
+        seenMap,
+        watermarks,
+      })
       if (isCursorChanged) {
-        await this.updateCursorSerialized(existing => ({ ...existing, seenTopicMessages: seenMap }))
+        await this.updateCursorSerialized(existing => ({
+          ...existing,
+          seenTopicMessages: seenMap,
+          topicPollWatermarks: watermarks,
+        }))
       }
     }
     catch (error) {
@@ -2135,7 +2248,7 @@ export async function runFeishuSourceCli(argv: string[] = process.argv.slice(2))
 
 const isDirectExecution
   = typeof process.argv[1] === 'string'
-    && path.basename(process.argv[1]) === 'feishu.ts'
+    && (path.basename(process.argv[1]) === 'feishu.ts' || path.basename(process.argv[1]) === 'feishu.js')
     && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
 
 async function runDirectFeishuCli(): Promise<void> {

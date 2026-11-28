@@ -423,7 +423,11 @@ describe('feishu source', () => {
     await daemon.start()
     cleanups.push(async () => daemon.stop())
 
-    // Backfill recovered om_missed_1
+    // Backfill runs asynchronously after WS startup and recovers om_missed_1
+    const deadline = Date.now() + 2000
+    while (store.query.triggers({ source: 'feishu' }).items.length === 0 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 10))
+    }
     const afterBackfill = store.query.triggers({ source: 'feishu' })
     expect(afterBackfill.items).toHaveLength(1)
     expect(afterBackfill.items[0].id).toBe(key('feishu', 'om_missed_1'))
@@ -492,7 +496,15 @@ describe('feishu source', () => {
     await daemon2.start()
     cleanups.push(async () => daemon2.stop())
 
-    const cursor = (await client.getCursor('feishu')) as { notices?: Array<{ subtype?: string }> } | null
+    let cursor: { notices?: Array<{ subtype?: string }> } | null = null
+    const noticeDeadline = Date.now() + 2000
+    while (Date.now() < noticeDeadline) {
+      cursor = (await client.getCursor('feishu')) as { notices?: Array<{ subtype?: string }> } | null
+      if (cursor?.notices?.some(n => n.subtype === 'missing_scope')) {
+        break
+      }
+      await new Promise(r => setTimeout(r, 10))
+    }
     expect(cursor?.notices?.some(n => n.subtype === 'missing_scope')).toBe(true)
 
     // Live stream still works after missing_scope backfill notice
@@ -960,7 +972,7 @@ describe('feishu source', () => {
     const runner = new MockLarkRunner()
     runner.execHandler = async (arguments_) => {
       if (arguments_[0] === 'im' && arguments_[1] === '+chat-messages-list') {
-        const isBackfill = arguments_.includes('--start')
+        const isBackfill = arguments_.includes('--end')
         return {
           exitCode: 0,
           stdout: JSON.stringify({
@@ -1619,5 +1631,215 @@ describe('feishu source', () => {
     expect(fs.existsSync(smallAttachments[0].localPath!)).toBe(true)
     expect(largeAttachments?.[0]?.localPath).toBeUndefined()
     expect(largeAttachments?.[0]?.pendingDownload).toBe(true)
+  })
+
+  it('start() brings up WS consumers without blocking on slow startup backfill and bounds --start by cursor.lastBackfillAt', async () => {
+    const environment = makeTestEnvironment()
+    const server = new BusServer({
+      engine: environment.engine,
+      store: environment.store,
+      outbox: environment.outbox,
+      policyView: environment.getPolicyView,
+    })
+    await server.listen(environment.socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      environment.store.close()
+      fs.rmSync(environment.directory, { recursive: true, force: true })
+    })
+
+    const runner = new MockLarkRunner()
+    const seenStartFlags: string[] = []
+    const { promise: backfillGate, resolve: releaseBackfill } = Promise.withResolvers<void>()
+
+    const lastBackfillAt = new Date(Date.now() - 3_600_000).toISOString()
+    environment.store.sources.save({
+      id: 'feishu',
+      title: 'Feishu',
+      kind: 'daemon',
+      command: 'famlr internal source-feishu',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+    environment.store.sources.updateCursor('feishu', { lastBackfillAt })
+
+    runner.exec = async (arguments_: string[]): Promise<LarkCommandResult> => {
+      runner.execCalls.push(arguments_)
+      if (arguments_[0] === 'im' && arguments_[1] === '+chat-messages-list') {
+        const startIndex = arguments_.indexOf('--start')
+        if (startIndex !== -1) {
+          seenStartFlags.push(arguments_[startIndex + 1])
+        }
+        await backfillGate
+        return { exitCode: 0, stdout: JSON.stringify({ messages: [] }), stderr: '' }
+      }
+      return { exitCode: 0, stdout: '{}', stderr: '' }
+    }
+
+    const daemon = new FeishuSourceDaemon({
+      client: new BusClient(environment.socketPath),
+      config: FeishuSourceConfigSchema.parse({
+        ownerOpenId: 'ou_owner',
+        allowedChats: ['oc_chat_1'],
+        backfillWindowHours: 24,
+        topicPollIntervalMs: 0,
+      }),
+      famlrHome: environment.directory,
+      runner,
+      outboxPollMs: 50,
+    })
+    cleanups.push(async () => {
+      releaseBackfill()
+      await daemon.stop()
+    })
+
+    // start() must resolve even while backfillGate is still pending
+    await daemon.start()
+    expect(runner.spawnCalls.map(c => c.eventKey)).toEqual([
+      'im.message.receive_v1',
+      'card.action.trigger',
+    ])
+
+    releaseBackfill()
+    await new Promise(r => setTimeout(r, 60))
+    expect(seenStartFlags).toEqual([lastBackfillAt])
+  })
+
+  it('pollSubscribedTopicsOnce uses per-topic watermark --start and survives malformed JSON on one topic', async () => {
+    const environment = makeTestEnvironment()
+    const server = new BusServer({
+      engine: environment.engine,
+      store: environment.store,
+      outbox: environment.outbox,
+      policyView: environment.getPolicyView,
+    })
+    await server.listen(environment.socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      environment.store.close()
+      fs.rmSync(environment.directory, { recursive: true, force: true })
+    })
+
+    const runner = new MockLarkRunner()
+    const startFlagsByChat = new Map<string, string[]>()
+    environment.store.sources.save({
+      id: 'feishu',
+      title: 'Feishu',
+      kind: 'daemon',
+      command: 'famlr internal source-feishu',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+
+    const nowIso = new Date().toISOString()
+    environment.store.threads.save({
+      key: 'thread_bad',
+      ref: { source: 'feishu', id: 'oc_bad:om_root_bad' },
+      createdAt: nowIso,
+      subscriptions: ['tk_bad'],
+      pending: [],
+      meta: {},
+    })
+    environment.store.threads.save({
+      key: 'thread_good',
+      ref: { source: 'feishu', id: 'oc_good:om_root_good' },
+      createdAt: nowIso,
+      subscriptions: ['tk_good'],
+      pending: [],
+      meta: {},
+    })
+    for (const [id, threadKey] of [['tk_bad', 'thread_bad'], ['tk_good', 'thread_good']] as const) {
+      environment.store.tickets.save({
+        id,
+        slug: id,
+        title: id,
+        scope: 'direct',
+        origin: { triggerId: 'tr_1', triggerIds: ['tr_1'] },
+        channels: [{ source: 'feishu', thread: { source: 'feishu', id: threadKey } }],
+        inputs: [],
+        undelivered: [],
+        assignments: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+    }
+
+    runner.exec = async (arguments_: string[]): Promise<LarkCommandResult> => {
+      runner.execCalls.push(arguments_)
+      if (arguments_[0] === 'im' && arguments_[1] === '+chat-messages-list') {
+        const chatId = arguments_[arguments_.indexOf('--chat-id') + 1]
+        const startValue = arguments_[arguments_.indexOf('--start') + 1]
+        const list = startFlagsByChat.get(chatId) ?? []
+        list.push(startValue)
+        startFlagsByChat.set(chatId, list)
+        if (chatId === 'oc_bad') {
+          return { exitCode: 0, stdout: '{not-valid-json', stderr: '' }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ messages: [] }), stderr: '' }
+      }
+      return { exitCode: 0, stdout: '{}', stderr: '' }
+    }
+
+    const daemon = new FeishuSourceDaemon({
+      client: new BusClient(environment.socketPath),
+      config: FeishuSourceConfigSchema.parse({ ownerOpenId: 'ou_owner', topicPollIntervalMs: 0 }),
+      famlrHome: environment.directory,
+      runner,
+      outboxPollMs: 50,
+    })
+
+    await daemon.pollSubscribedTopicsOnce()
+    await daemon.pollSubscribedTopicsOnce()
+
+    const goodStarts = startFlagsByChat.get('oc_good') ?? []
+    expect(goodStarts).toHaveLength(2)
+    expect(goodStarts[0]).toBe(nowIso)
+    expect(goodStarts[1]).not.toBe(nowIso)
+    const cursor = environment.store.sources.get('feishu')?.cursor as { topicPollWatermarks?: Record<string, string> }
+    expect(cursor.topicPollWatermarks?.thread_good).toBeDefined()
+    expect(Date.parse(cursor.topicPollWatermarks!.thread_good)).toBeGreaterThanOrEqual(Date.parse(goodStarts[1]))
+    expect(cursor.topicPollWatermarks?.thread_bad).toBeUndefined()
+  })
+
+  it('extractMessageText returns [messageType] for unsupported JSON payloads and extracts @mentions in post', () => {
+    const config = FeishuSourceConfigSchema.parse({ ownerOpenId: 'ou_owner' })
+    const stickerTrigger = normalizeFeishuMessageEvent({
+      event: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_sticker_1',
+          chat_id: 'oc_dm_1',
+          chat_type: 'p2p',
+          message_type: 'sticker',
+          content: JSON.stringify({ file_key_unused: 'stk_123' }),
+          create_time: String(Date.now()),
+        },
+      },
+    }, config)
+    expect(stickerTrigger?.text).toBe('[sticker]')
+
+    const postTrigger = normalizeFeishuMessageEvent({
+      event: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_post_at_1',
+          chat_id: 'oc_dm_1',
+          chat_type: 'p2p',
+          message_type: 'post',
+          content: JSON.stringify({
+            zh_cn: {
+              content: [[
+                { tag: 'at', user_id: 'ou_alice', user_name: 'Alice' },
+                { tag: 'text', text: ' please check' },
+              ]],
+            },
+          }),
+          create_time: String(Date.now()),
+        },
+      },
+    }, config)
+    expect(postTrigger?.text).toBe('@Alice please check')
   })
 })

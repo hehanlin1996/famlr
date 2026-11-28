@@ -547,12 +547,13 @@ export async function runCronSourceCli(argv: string[] = process.argv.slice(2)): 
       ?? path.join(famlrHome, 'famlr.sock')
 
   const client = new BusClient(socketPath)
-  return runCronTick(client, new Date(), famlrHome)
+  await runCronTick(client, new Date(), famlrHome)
+  return 0
 }
 
 const isDirectExecution
   = typeof process.argv[1] === 'string'
-    && path.basename(process.argv[1]) === 'cron.ts'
+    && (path.basename(process.argv[1]) === 'cron.ts' || path.basename(process.argv[1]) === 'cron.js')
     && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
 
 async function runDirectCronCli(): Promise<void> {

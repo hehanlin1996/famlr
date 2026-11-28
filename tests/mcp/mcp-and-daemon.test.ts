@@ -16,9 +16,10 @@ import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BusClient, BusError } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
-import { goalsList, goalsShow, goalsUpdateStatus } from '../../src/cli/commands.ts'
+import { goalsList, goalsShow, goalsUpdateStatus, runInternalCommand } from '../../src/cli/commands.ts'
 import { Engine } from '../../src/core/index.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
+import { resolveMcpConnectionOptions } from '../../src/mcp/config.ts'
 import { McpServer } from '../../src/mcp/server.ts'
 import { createMcpTools } from '../../src/mcp/tools.ts'
 import { buildPolicyView, DurableOutbox, EffectsQueue, openSqliteStore, PolicyConfigSchema } from '../../src/store/index.ts'
@@ -1028,5 +1029,71 @@ describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
     expect(closedOffline.goal.status).toBe('achieved')
 
     mcp.close()
+  })
+
+  it('resolveMcpConnectionOptions prioritizes --home/--socket CLI flags over env vars and defaults', () => {
+    const flagHome = path.join(temporaryDirectory, 'flag-home')
+    const flagSocket = path.join(temporaryDirectory, 'flag.sock')
+    const environmentHome = path.join(temporaryDirectory, 'env-home')
+    const environmentSocket = path.join(temporaryDirectory, 'env.sock')
+    const fromFlags = resolveMcpConnectionOptions(
+      ['--home', flagHome, `--socket=${flagSocket}`],
+      { FAMLR_HOME: environmentHome, FAMLR_SOCKET: environmentSocket },
+    )
+    expect(fromFlags).toEqual({
+      famlrHome: path.resolve(flagHome),
+      socketPath: path.resolve(flagSocket),
+    })
+
+    const homeOnly = path.join(temporaryDirectory, 'flag-home-only')
+    const fromHomeFlag = resolveMcpConnectionOptions([`--home=${homeOnly}`], {})
+    expect(fromHomeFlag).toEqual({
+      famlrHome: path.resolve(homeOnly),
+      socketPath: path.resolve(path.join(homeOnly, 'famlr.sock')),
+    })
+  })
+
+  it('wires custom wikiDir into BusServer and forwards --socket/FAMLR_HOME in runInternalCommand', async () => {
+    const customWikiDirectory = path.join(temporaryDirectory, 'custom-wiki')
+    fs.mkdirSync(path.join(customWikiDirectory, 'wiki', 'projects'), { recursive: true })
+    fs.writeFileSync(path.join(customWikiDirectory, 'wiki', 'projects', 'custom.md'), '# Custom Wiki Doc\n', 'utf8')
+
+    const host = new FakeTerminalHost()
+    daemon = new FamlrDaemon({
+      famlrHome: temporaryDirectory,
+      wikiDir: customWikiDirectory,
+      host,
+      evalWindowMs: 10,
+      passIntervalMs: 5000,
+    })
+    await daemon.start()
+
+    const mcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
+    await mcp.call('initialize', { protocolVersion: '2024-11-05' })
+    mcp.notify('notifications/initialized')
+    const createdGoal = await mcp.callTool('famlr_goal', {
+      action: 'create',
+      slug: 'custom-wiki-goal',
+      title: 'Custom Wiki Goal',
+      content: '# Custom Wiki Goal\n',
+    }) as { wikiPath: string }
+    expect(fs.existsSync(path.join(customWikiDirectory, createdGoal.wikiPath))).toBe(true)
+    mcp.close()
+
+    const previousHome = process.env.FAMLR_HOME
+    delete process.env.FAMLR_HOME
+    try {
+      const exitCode = await runInternalCommand(temporaryDirectory, 'source-cron', [])
+      expect(exitCode).toBe(0)
+      expect(process.env.FAMLR_HOME).toBe(temporaryDirectory)
+    }
+    finally {
+      if (previousHome === undefined) {
+        delete process.env.FAMLR_HOME
+      }
+      else {
+        process.env.FAMLR_HOME = previousHome
+      }
+    }
   })
 })

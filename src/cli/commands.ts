@@ -677,6 +677,17 @@ async function runHookEventCommand(famlrHome: string, arguments_: string[]): Pro
   return 0
 }
 
+function buildInternalSourceArguments(famlrHome: string, arguments_: string[]): string[] {
+  if (famlrHome !== '') {
+    process.env.FAMLR_HOME = famlrHome
+  }
+  const hasSocket = arguments_.includes('--socket') || arguments_.some(argument => argument.startsWith('--socket='))
+  if (hasSocket || famlrHome === '') {
+    return arguments_
+  }
+  return ['--socket', resolveSocketPath(famlrHome), ...arguments_]
+}
+
 export async function runInternalCommand(
   famlrHome: string,
   subcommand: string,
@@ -687,10 +698,10 @@ export async function runInternalCommand(
       return runHookEventCommand(famlrHome, arguments_)
     }
     case 'source-cron': {
-      return runCronSourceCli(arguments_)
+      return runCronSourceCli(buildInternalSourceArguments(famlrHome, arguments_))
     }
     case 'source-feishu': {
-      return runFeishuSourceCli(arguments_)
+      return runFeishuSourceCli(buildInternalSourceArguments(famlrHome, arguments_))
     }
     default: {
       throw new Error(`Unknown internal command: ${subcommand}`)
