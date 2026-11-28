@@ -1,85 +1,37 @@
+import type {
+  WebGoalDto,
+  WebPolicyVersionDto,
+  WebSourceInfoDto,
+  WebTicketAssignment,
+  WebTicketChannel,
+  WebTicketDetailDto,
+  WebTicketDto,
+  WebTicketInput,
+  WebTicketReport,
+  WebTraceEntryDto,
+} from '../../src/shared/web-contract.ts'
+import {
+  BuiltinSourceId,
+  DriverKindValue,
+  TicketWorkerState,
+} from '../../src/shared/constants.ts'
+
 export type Lang = 'zh-CN' | 'en'
 
-export type ViewId = 'board' | 'inbox' | 'goals' | 'chat' | 'wiki' | 'control' | 'logs'
+export type ViewId = 'board' | 'inbox' | 'goals' | 'chat' | 'terminals' | 'wiki' | 'control' | 'logs'
 export type BoardLayout = 'kanban' | 'list'
-export type SourceFilter = 'all' | 'feishu' | 'cron' | 'local'
 export type GoalStatusFilter = 'all' | 'active' | 'paused'
-export type LogTarget = 'daemon' | 'feishu' | 'cron'
 export type BoardColumn = 'active' | 'attention' | 'waiting' | 'done'
 
-export interface TicketReport {
-  state?: string
-  summary?: string
-}
-
-export interface TicketAssignment {
-  driver?: string
-  report?: TicketReport
-}
-
-export interface TicketInput {
-  kind: string
-  text?: string
-}
-
-export interface TicketChannel {
-  source?: string
-  thread?: {
-    id?: string
-  }
-}
-
-export interface Ticket {
-  id: string
-  title: string
-  scope?: string
-  goalId?: string
-  channels?: TicketChannel[]
-  mandate?: {
-    source?: string
-  }
-  assignments?: TicketAssignment[]
-  inputs?: TicketInput[]
-  attention?: {
-    question?: string
-    answeredAt?: string
-  }
-  delivery?: unknown
-  ended?: {
-    reason: string
-  }
-}
-
-export interface TraceEntry {
-  at: string
-  source: string
-  textPreview: string
-  decision?: {
-    at: string
-    kind: string
-  }
-}
-
-export interface TicketDetail {
-  ticket: Ticket
-  traces?: TraceEntry[]
-  terminal?: string
-  diff?: string
-}
-
-export interface Goal {
-  id: string
-  slug: string
-  title: string
-  status: string
-  wikiPath: string
-  consecutiveFailures: number
-}
-
-export interface SourceInfo {
-  id: string
-  kind: string
-  enabled: boolean
+export type TicketReport = WebTicketReport
+export type TicketAssignment = WebTicketAssignment
+export type TicketInput = WebTicketInput
+export type TicketChannel = WebTicketChannel
+export type Ticket = WebTicketDto
+export type TraceEntry = WebTraceEntryDto
+export type TicketDetail = WebTicketDetailDto
+export type Goal = WebGoalDto
+export type SourceInfo = WebSourceInfoDto & {
   schedule?: string
   config?: {
     goalId?: string
@@ -93,8 +45,7 @@ export interface PolicyConfig {
   acceptMode?: string
 }
 
-export interface PolicyVersion {
-  revision: number
+export type PolicyVersion = WebPolicyVersionDto & {
   value?: PolicyConfig
 }
 
@@ -128,9 +79,10 @@ export interface ChatMessage {
 }
 
 export const SRC_COLORS: Record<string, string> = {
-  feishu: 'var(--cyan)',
-  cron: 'var(--purple)',
-  local: 'var(--terra)',
+  [BuiltinSourceId.Feishu]: 'var(--cyan)',
+  [BuiltinSourceId.Cron]: 'var(--purple)',
+  [BuiltinSourceId.Local]: 'var(--terra)',
+  [BuiltinSourceId.Telemetry]: 'var(--amber)',
 }
 
 export function latestAssignment(ticket: Ticket): TicketAssignment | undefined {
@@ -141,7 +93,11 @@ export function latestAssignment(ticket: Ticket): TicketAssignment | undefined {
 
 export function isAttentionTicket(ticket: Ticket, reportState?: string): boolean {
   const hasOpenAttention = ticket.attention !== undefined && ticket.attention.answeredAt === undefined
-  const isActionableReport = reportState !== undefined && ['attention', 'blocked', 'failed'].includes(reportState)
+  const isActionableReport = reportState !== undefined && [
+    TicketWorkerState.Attention,
+    TicketWorkerState.Blocked,
+    TicketWorkerState.Failed,
+  ].includes(reportState as typeof TicketWorkerState.Attention)
   return hasOpenAttention || ticket.delivery !== undefined || isActionableReport
 }
 
@@ -153,14 +109,14 @@ export function ticketColumn(ticket: Ticket): BoardColumn {
   if (isAttentionTicket(ticket, reportState)) {
     return 'attention'
   }
-  if (reportState === 'waiting' || reportState === 'ready') {
+  if (reportState === TicketWorkerState.Waiting || reportState === TicketWorkerState.Ready) {
     return 'waiting'
   }
   return 'active'
 }
 
 export function ticketSource(ticket: Ticket): string {
-  return ticket.channels?.[0]?.source ?? ticket.mandate?.source ?? 'local'
+  return ticket.channels?.[0]?.source ?? ticket.mandate?.source ?? BuiltinSourceId.Local
 }
 
 export function ticketOrigin(ticket: Ticket): string {
@@ -189,5 +145,5 @@ export function ticketSummary(ticket: Ticket): string {
 }
 
 export function ticketDriver(ticket: Ticket, overview: OverviewData): string {
-  return latestAssignment(ticket)?.driver ?? overview.policy?.value?.defaultExecutorDriver ?? 'claude'
+  return latestAssignment(ticket)?.driver ?? overview.policy?.value?.defaultExecutorDriver ?? DriverKindValue.Claude
 }

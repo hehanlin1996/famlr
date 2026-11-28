@@ -2,8 +2,9 @@ import type { Assignment, Ticket, WorkerReport } from '../domain/model.ts'
 import type { PartDependencies } from './part.ts'
 import type { Replies } from './replies.ts'
 import type { Tickets } from './tickets.ts'
+import { TicketWorkerState } from '../../shared/constants.ts'
+import { isoTime, key } from '../../shared/ids.ts'
 import { DomainError } from '../domain/errors.ts'
-import { isoTime, key } from '../domain/ids.ts'
 import {
   inheritAssignmentConfig,
   isLiveTicket,
@@ -12,6 +13,8 @@ import {
 } from '../domain/model.ts'
 import { canRetry } from '../domain/stage.ts'
 import { enqueueForEval, isHandedBackFromTicket, updateDisposition } from './part.ts'
+
+const TICKET_UPDATED_EVENT = 'ticket.updated'
 
 function recordGoalFailure(options: {
   dependencies: PartDependencies
@@ -102,7 +105,7 @@ export class Assignments {
       return
     }
 
-    if (report.state === 'blocked' || report.state === 'dropped') {
+    if (report.state === TicketWorkerState.Blocked || report.state === TicketWorkerState.Dropped) {
       assignment.state = 'completed'
       assignment.endedAt = now
       return
@@ -177,7 +180,7 @@ export class Assignments {
     ticket.delivery = undefined
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
-    this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+    this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
   }
 
   inputsRead(ticketId: string, inputIds: string[]): void {
@@ -196,7 +199,7 @@ export class Assignments {
     ticket.undelivered = ticket.undelivered.filter(id => !idSet.has(id))
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
-    this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+    this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
   }
 
   turnEnded(ticketId: string, assignmentId: string): void {
@@ -210,7 +213,7 @@ export class Assignments {
       assignment.endedAt = now
       ticket.updatedAt = now
       this.deps.repo.tickets.save(ticket)
-      this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+      this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
     }
   }
 
@@ -220,7 +223,7 @@ export class Assignments {
     ticket.delivery = { error, at: now }
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
-    this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+    this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
   }
 
   report(ticketId: string, report: WorkerReport): Ticket {
@@ -257,9 +260,9 @@ export class Assignments {
         return ended
       }
     }
-    else if (report.state === 'dropped') {
-      const ended = this.tickets.endTicket(ticketId, 'dropped')
-      this.deps.executor.stopTicket(ticketId, 'dropped')
+    else if (report.state === TicketWorkerState.Dropped) {
+      const ended = this.tickets.endTicket(ticketId, TicketWorkerState.Dropped)
+      this.deps.executor.stopTicket(ticketId, TicketWorkerState.Dropped)
       return ended
     }
 
@@ -308,7 +311,7 @@ export class Assignments {
       ticket.undelivered = ticket.undelivered.filter(id => !handedBackInputIds.has(id))
       ticket.updatedAt = now
       this.deps.repo.tickets.save(ticket)
-      this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+      this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
     }
 
     const primaryReference = trigger.threads[0] ?? { source: trigger.source, id: trigger.id }
@@ -350,7 +353,7 @@ export class Assignments {
       }
       ticket.updatedAt = now
       this.deps.repo.tickets.save(ticket)
-      this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+      this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
       return
     }
 
@@ -363,7 +366,7 @@ export class Assignments {
     ticket.assignments.push(replacement)
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
-    this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+    this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
 
     this.deps.executor.resumeTicket(ticketId, replacement.id)
   }
@@ -393,7 +396,7 @@ export class Assignments {
     ticket.assignments.push(assignment)
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
-    this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+    this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
 
     this.deps.executor.resumeTicket(ticketId, assignment.id)
     return ticket

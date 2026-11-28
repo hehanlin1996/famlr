@@ -5,6 +5,15 @@ import { useEffect, useState } from 'react'
 import { apiFetch } from '../api.ts'
 import { ticketColumn, ticketDriver } from '../types.ts'
 
+const SPACE_BETWEEN = 'space-between'
+const INK_2_VAR = 'var(--ink-2)'
+const INK_3_VAR = 'var(--ink-3)'
+const FULL_PANEL_STYLE = { maxWidth: 'none', margin: 0 } as const
+const HEADER_ROW_STYLE = { display: 'flex', justifyContent: SPACE_BETWEEN, alignItems: 'flex-start', gap: 12, marginBottom: 14, flexWrap: 'wrap' } as const
+const META_INK2_STYLE = { fontSize: 12, color: INK_2_VAR } as const
+const MUTED_TINY_STYLE = { fontSize: '11.5px', color: INK_3_VAR } as const
+const GOAL_FAILURES_KEY = 'goals.failures'
+
 interface GoalsViewProperties {
   overview: OverviewData
   t: TranslateFunction
@@ -75,7 +84,7 @@ function GoalTicketsLayer(properties: Readonly<{
                 <strong>{ticket.id}</strong>
                 {` · ${ticket.title}`}
               </div>
-              <span style={{ fontSize: 12, color: 'var(--ink-2)' }}>{`${ticketColumn(ticket)} · ${ticketDriver(ticket, overview)} →`}</span>
+              <span style={META_INK2_STYLE}>{`${ticketColumn(ticket)} · ${ticketDriver(ticket, overview)} →`}</span>
             </div>
           ))
         : <div className="empty-note" style={{ padding: 0 }}>{t('goals.noTickets')}</div>}
@@ -132,13 +141,13 @@ function GoalDetailPane(properties: Readonly<{
   }
 
   return (
-    <div className="panel" style={{ maxWidth: 'none', margin: 0 }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, marginBottom: 14 }}>
+    <div className="panel" style={FULL_PANEL_STYLE}>
+      <div style={HEADER_ROW_STYLE}>
         <div>
-          <div style={{ fontSize: 12, color: 'var(--ink-2)' }}>
+          <div style={META_INK2_STYLE}>
             <code>{goal.slug}</code>
             {' · '}
-            {t('goals.failures', { count: goal.consecutiveFailures })}
+            {t(GOAL_FAILURES_KEY, { count: goal.consecutiveFailures })}
           </div>
           <h2 style={{ margin: '4px 0 0', fontFamily: 'var(--serif)', fontSize: 21, fontWeight: 500 }}>{goal.title}</h2>
         </div>
@@ -174,7 +183,7 @@ function GoalsListPane(properties: Readonly<{
   const { filtered, activeGoalId, overview, statusFilter, showNewForm, newTitle, t } = properties
   return (
     <div className="split-list">
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4, gap: 8 }}>
+      <div style={{ display: 'flex', justifyContent: SPACE_BETWEEN, alignItems: 'center', marginBottom: 4, gap: 8, flexWrap: 'wrap' }}>
         <div className="pills">
           {GOAL_FILTERS.map(filter => (
             <button key={filter} className={statusFilter === filter ? 'pill active' : 'pill'} type="button" onClick={() => properties.onSelectFilter(filter)}>
@@ -195,12 +204,12 @@ function GoalsListPane(properties: Readonly<{
         const statusColor = goal.status === 'active' ? 'var(--sage)' : 'var(--amber)'
         return (
           <div key={goal.id} className={goal.id === activeGoalId ? 'split-item selected' : 'split-item'} onClick={() => properties.onSelectGoal(goal.id)}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+            <div style={{ display: 'flex', justifyContent: SPACE_BETWEEN, alignItems: 'center', marginBottom: 4 }}>
               <span style={{ fontSize: 12, color: statusColor, fontWeight: 600 }}>{`● ${goal.status}`}</span>
-              <span style={{ fontSize: '11.5px', color: 'var(--ink-3)' }}>{t('goals.failures', { count: goal.consecutiveFailures })}</span>
+              <span style={MUTED_TINY_STYLE}>{t(GOAL_FAILURES_KEY, { count: goal.consecutiveFailures })}</span>
             </div>
             <div style={{ fontWeight: 600, marginBottom: 4 }}>{goal.title}</div>
-            <div style={{ fontSize: 12, color: 'var(--ink-3)' }}>{`${goal.slug} · ${t('goals.linkedCount', { count: linkedCount })}`}</div>
+            <div style={{ fontSize: 12, color: INK_3_VAR }}>{`${goal.slug} · ${t('goals.linkedCount', { count: linkedCount })}`}</div>
           </div>
         )
       })}

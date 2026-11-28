@@ -10,6 +10,7 @@ interface TicketModalProperties {
   overview: OverviewData
   t: TranslateFunction
   onClose: () => void
+  onOpenTerminal?: (agentName: string) => void
   onRefresh: () => Promise<void>
   onToast: (message: string) => void
 }
@@ -103,12 +104,14 @@ function useTicketDetail(ticketId: string | null, onToast: (message: string) => 
 function ModalHeader(properties: Readonly<{
   subtitle: string
   title: string
+  canOpenTerminal: boolean
   t: TranslateFunction
+  onOpenTerminal?: () => void
   onRetry: () => void
   onStop: () => void
   onClose: () => void
 }>): ReactElement {
-  const { subtitle, title, t, onRetry, onStop, onClose } = properties
+  const { subtitle, title, canOpenTerminal, t, onOpenTerminal, onRetry, onStop, onClose } = properties
   return (
     <div className="sheet-hdr">
       <div>
@@ -116,6 +119,9 @@ function ModalHeader(properties: Readonly<{
         <h2 className="modal-title" id="modal-title">{title}</h2>
       </div>
       <div className="modal-actions">
+        {canOpenTerminal && onOpenTerminal && (
+          <button className="btn btn-sm" id="modal-terminal-btn" type="button" onClick={onOpenTerminal}>{t('modal.liveTerminal')}</button>
+        )}
         <button className="btn btn-sm" id="modal-retry-btn" type="button" onClick={onRetry}>{t('modal.retry')}</button>
         <button className="btn btn-sm" id="modal-stop-btn" type="button" onClick={onStop}>{t('modal.stop')}</button>
         <button className="btn btn-sm" id="modal-close-btn" type="button" onClick={onClose}>{t('modal.close')}</button>
@@ -176,7 +182,7 @@ function useTicketActions(options: Readonly<{
 }
 
 export function TicketModal(properties: Readonly<TicketModalProperties>): ReactElement {
-  const { ticketId, overview, t, onClose, onRefresh, onToast } = properties
+  const { ticketId, overview, t, onClose, onOpenTerminal, onRefresh, onToast } = properties
   const { detail, loadDetail } = useTicketDetail(ticketId, onToast)
   const { followupText, setFollowupText, runAction, handleFollowup } = useTicketActions({
     ticketId,
@@ -204,7 +210,9 @@ export function TicketModal(properties: Readonly<TicketModalProperties>): ReactE
         <ModalHeader
           subtitle={buildSubtitle(ticket, overview)}
           title={ticket?.title ?? ''}
+          canOpenTerminal={ticket !== undefined && ticket.ended === undefined}
           t={t}
+          onOpenTerminal={ticket ? () => onOpenTerminal?.(`worker-${ticket.id}`) : undefined}
           onRetry={() => runAction('retry')}
           onStop={() => runAction('stop')}
           onClose={onClose}

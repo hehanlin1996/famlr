@@ -1,8 +1,8 @@
 import type { Assignment, Mandate, ThreadReference, Ticket, TicketEnded, TicketInput, Trigger } from '../domain/model.ts'
 import type { PartDependencies } from './part.ts'
 import type { Replies } from './replies.ts'
+import { isoTime, key, threadKey } from '../../shared/ids.ts'
 import { DomainError } from '../domain/errors.ts'
-import { isoTime, key, threadKey } from '../domain/ids.ts'
 import {
   inheritAssignmentConfig,
   isLiveTicket,
@@ -10,6 +10,8 @@ import {
   runningAssignment,
 } from '../domain/model.ts'
 import { enqueueForEval, getOrCreateThread, isHandedBackFromTicket } from './part.ts'
+
+const TICKET_UPDATED_EVENT = 'ticket.updated'
 
 function extractGoalId(trigger: Trigger): string | undefined {
   return typeof trigger.meta.goalId === 'string' && trigger.meta.goalId !== ''
@@ -196,7 +198,7 @@ export class Tickets {
     ticket.undelivered.push(created.id)
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
-    this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+    this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
     return { ticket, input: created }
   }
 
@@ -209,7 +211,7 @@ export class Tickets {
     ticket.attention.answeredAt = now
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
-    this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+    this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
     return ticket
   }
 
@@ -290,7 +292,7 @@ export class Tickets {
       })
       ticket.updatedAt = now
       this.deps.repo.tickets.save(ticket)
-      this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+      this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
     }
     this.bindThread(ticketId, threadReference, false)
     return true
@@ -312,7 +314,7 @@ export class Tickets {
     }
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
-    this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+    this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
   }
 
   unsubscribe(tKey: string): boolean {
@@ -352,7 +354,7 @@ export class Tickets {
     latest.assignments.push(assignment)
     latest.updatedAt = now
     this.deps.repo.tickets.save(latest)
-    this.deps.events.emit({ type: 'ticket.updated', ticketId, at: now })
+    this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
 
     return { ticket: latest, input, assignment }
   }

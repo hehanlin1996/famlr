@@ -1,6 +1,6 @@
 import type { ReactElement } from 'react'
 import type { TranslateFunction } from '../i18n.ts'
-import type { BoardColumn, BoardLayout, Goal, OverviewData, SourceFilter, Ticket } from '../types.ts'
+import type { BoardColumn, BoardLayout, Goal, OverviewData, Ticket } from '../types.ts'
 import { useState } from 'react'
 import { SRC_COLORS, ticketColumn, ticketDriver, ticketOrigin, ticketSource, ticketSummary } from '../types.ts'
 
@@ -11,12 +11,15 @@ interface BoardViewProperties {
 }
 
 const COLUMNS: BoardColumn[] = ['active', 'attention', 'waiting', 'done']
-const SOURCE_OPTIONS: Array<{ value: SourceFilter, labelKey?: 'board.allSources', fixed?: string }> = [
+const SOURCE_OPTIONS: Array<{ value: string, labelKey?: 'board.allSources', fixed?: string }> = [
   { value: 'all', labelKey: 'board.allSources' },
   { value: 'feishu', fixed: 'Feishu' },
   { value: 'cron', fixed: 'Cron' },
   { value: 'local', fixed: 'Local' },
 ]
+
+const MUTED_DOT_COLOR = 'var(--ink-3)'
+const PILL_ACTIVE_CLASS = 'pill active'
 
 function BoardCard(properties: Readonly<{
   ticket: Ticket
@@ -26,7 +29,7 @@ function BoardCard(properties: Readonly<{
   const { ticket, overview, onOpenTicket } = properties
   const col = ticketColumn(ticket)
   const source = ticketSource(ticket)
-  const color = SRC_COLORS[source] ?? 'var(--ink-3)'
+  const color = SRC_COLORS[source] ?? MUTED_DOT_COLOR
   const goal = overview.goals.find(g => g.id === ticket.goalId)
   const footRight = goal ? goal.slug : ticketDriver(ticket, overview)
 
@@ -58,7 +61,7 @@ function BoardList(properties: Readonly<{
     <div className="list-box">
       {tickets.map((ticket) => {
         const source = ticketSource(ticket)
-        const color = SRC_COLORS[source] ?? 'var(--ink-3)'
+        const color = SRC_COLORS[source] ?? MUTED_DOT_COLOR
         return (
           <div key={ticket.id} className="list-row" onClick={() => onOpenTicket(ticket.id)}>
             <div style={{ minWidth: 0 }}>
@@ -79,12 +82,12 @@ function BoardList(properties: Readonly<{
 }
 
 function BoardFiltersBar(properties: Readonly<{
-  sourceFilter: SourceFilter
+  sourceFilter: string
   goalFilter: string
   layout: BoardLayout
   goals: Goal[]
   t: TranslateFunction
-  onChangeSource: (value: SourceFilter) => void
+  onChangeSource: (value: string) => void
   onChangeGoal: (value: string) => void
   onChangeLayout: (value: BoardLayout) => void
 }>): ReactElement {
@@ -95,7 +98,7 @@ function BoardFiltersBar(properties: Readonly<{
         {SOURCE_OPTIONS.map(option => (
           <button
             key={option.value}
-            className={sourceFilter === option.value ? 'pill active' : 'pill'}
+            className={sourceFilter === option.value ? PILL_ACTIVE_CLASS : 'pill'}
             type="button"
             onClick={() => onChangeSource(option.value)}
           >
@@ -113,10 +116,10 @@ function BoardFiltersBar(properties: Readonly<{
         </select>
       </div>
       <div className="pills">
-        <button className={layout === 'kanban' ? 'pill active' : 'pill'} type="button" onClick={() => onChangeLayout('kanban')}>
+        <button className={layout === 'kanban' ? PILL_ACTIVE_CLASS : 'pill'} type="button" onClick={() => onChangeLayout('kanban')}>
           {t('board.kanban')}
         </button>
-        <button className={layout === 'list' ? 'pill active' : 'pill'} type="button" onClick={() => onChangeLayout('list')}>
+        <button className={layout === 'list' ? PILL_ACTIVE_CLASS : 'pill'} type="button" onClick={() => onChangeLayout('list')}>
           {t('board.list')}
         </button>
       </div>
@@ -126,7 +129,7 @@ function BoardFiltersBar(properties: Readonly<{
 
 export function BoardView(properties: Readonly<BoardViewProperties>): ReactElement {
   const { overview, t, onOpenTicket } = properties
-  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all')
+  const [sourceFilter, setSourceFilter] = useState<string>('all')
   const [goalFilter, setGoalFilter] = useState<string>('all')
   const [layout, setLayout] = useState<BoardLayout>('kanban')
 

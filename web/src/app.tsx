@@ -12,6 +12,7 @@ import { ControlView } from './views/control-view.tsx'
 import { GoalsView } from './views/goals-view.tsx'
 import { InboxView } from './views/inbox-view.tsx'
 import { LogsView } from './views/logs-view.tsx'
+import { TerminalsView } from './views/terminals-view.tsx'
 import { WikiView } from './views/wiki-view.tsx'
 
 const EMPTY_OVERVIEW: OverviewData = {
@@ -28,13 +29,14 @@ function ActiveViewContent(properties: Readonly<{
   view: ViewId
   overview: OverviewData
   chatMessages: ChatMessage[]
+  terminalAgentTarget?: string
   t: (key: TranslationKey, parameters?: Record<string, string | number>) => string
   onOpenTicket: (ticketId: string) => void
   onAppendChatMessage: (message: ChatMessage) => void
   onRefresh: () => Promise<void>
   onToast: (message: string) => void
 }>): ReactElement {
-  const { view, overview, chatMessages, t, onOpenTicket, onAppendChatMessage, onRefresh, onToast } = properties
+  const { view, overview, chatMessages, terminalAgentTarget, t, onOpenTicket, onAppendChatMessage, onRefresh, onToast } = properties
   switch (view) {
     case 'board': {
       return <BoardView overview={overview} t={t} onOpenTicket={onOpenTicket} />
@@ -57,6 +59,9 @@ function ActiveViewContent(properties: Readonly<{
           onToast={onToast}
         />
       )
+    }
+    case 'terminals': {
+      return <TerminalsView initialAgentName={terminalAgentTarget} t={t} onToast={onToast} />
     }
     case 'wiki': {
       return <WikiView t={t} onToast={onToast} />
@@ -112,10 +117,27 @@ function useOverviewState(showToast: (message: string) => void): {
   return { overview, refreshOverview }
 }
 
+function togglePolicyPause(options: {
+  isPaused: boolean
+  showToast: (message: string) => void
+  t: (key: TranslationKey) => string
+  refreshOverview: () => Promise<void>
+}): void {
+  const { isPaused, showToast, t, refreshOverview } = options
+  void apiFetch('/api/policy', { method: 'POST', body: JSON.stringify({ paused: !isPaused }) })
+    .then(async () => {
+      showToast(t('toast.policyUpdated'))
+      await refreshOverview()
+    })
+    .catch((error: unknown) => showToast(error instanceof Error ? error.message : String(error)))
+}
+
 export function App(): ReactElement {
   const [view, setView] = useState<ViewId>('board')
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false)
   const [lang, setLang] = useState<Lang>(() => resolveInitialLang())
   const [modalTicketId, setModalTicketId] = useState<string | null>(null)
+  const [terminalAgentTarget, setTerminalAgentTarget] = useState<string | undefined>(undefined)
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
   const { toastMessage, showToast } = useToast()
   const { overview, refreshOverview } = useOverviewState(showToast)
@@ -130,46 +152,38 @@ export function App(): ReactElement {
     persistLang(lang)
   }, [lang])
 
-  const handleTogglePause = (): void => {
-    const isPaused = overview.policy?.value?.paused === true
-    void apiFetch('/api/policy', { method: 'POST', body: JSON.stringify({ paused: !isPaused }) })
-      .then(async () => {
-        showToast(t('toast.policyUpdated'))
-        await refreshOverview()
-      })
-      .catch((error: unknown) => showToast(error instanceof Error ? error.message : String(error)))
+  const handleSelectView = (nextView: ViewId): void => {
+    setView(nextView)
+    setIsMobileMenuOpen(false)
+  }
+
+  const openTerminalForAgent = (agentName: string): void => {
+    setModalTicketId(null)
+    setTerminalAgentTarget(agentName)
+    handleSelectView('terminals')
   }
 
   return (
     <div className="app">
-      <Sidebar
-        activeView={view}
-        lang={lang}
-        overview={overview}
-        t={t}
-        onSelectView={setView}
-        onToggleLang={() => setLang(previous => (previous === 'zh-CN' ? 'en' : 'zh-CN'))}
-        onTogglePause={handleTogglePause}
+      <div
+        className={isMobileMenuOpen ? 'sidebar-backdrop open' : 'sidebar-backdrop'}
+        id="sidebar-backdrop"
+        onClick={() => setIsMobileMenuOpen(false)}
       />
+      <Sidebar activeView={view} isOpen={isMobileMenuOpen} lang={lang} overview={overview} t={t} onSelectView={handleSelectView} onToggleLang={() => setLang(previous => (previous === 'zh-CN' ? 'en' : 'zh-CN'))} onTogglePause={() => togglePolicyPause({ isPaused: overview.policy?.value?.paused === true, showToast, t, refreshOverview })} />
       <main className="main">
         <header className="topbar">
-          <h1 className="page-title" id="page-title">{t(`title.${view}`)}</h1>
-          <button className="btn btn-terra btn-sm" id="top-chat-btn" type="button" onClick={() => setView('chat')}>
-            {t('top.chatBtn')}
-          </button>
+          <div className="topbar-left">
+            <button aria-label="Menu" className="menu-btn" id="mobile-menu-btn" type="button" onClick={() => setIsMobileMenuOpen(previous => !previous)}>
+              ☰
+            </button>
+            <h1 className="page-title" id="page-title">{t(`title.${view}`)}</h1>
+          </div>
+          <button className="btn btn-terra btn-sm" id="top-chat-btn" type="button" onClick={() => handleSelectView('chat')}>{t('top.chatBtn')}</button>
         </header>
-        <ActiveViewContent
-          view={view}
-          overview={overview}
-          chatMessages={chatMessages}
-          t={t}
-          onOpenTicket={setModalTicketId}
-          onAppendChatMessage={message => setChatMessages(previous => [...previous, message])}
-          onRefresh={refreshOverview}
-          onToast={showToast}
-        />
+        <ActiveViewContent view={view} overview={overview} chatMessages={chatMessages} terminalAgentTarget={terminalAgentTarget} t={t} onOpenTicket={setModalTicketId} onAppendChatMessage={message => setChatMessages(previous => [...previous, message])} onRefresh={refreshOverview} onToast={showToast} />
       </main>
-      <TicketModal ticketId={modalTicketId} overview={overview} t={t} onClose={() => setModalTicketId(null)} onRefresh={refreshOverview} onToast={showToast} />
+      <TicketModal ticketId={modalTicketId} overview={overview} t={t} onClose={() => setModalTicketId(null)} onOpenTerminal={openTerminalForAgent} onRefresh={refreshOverview} onToast={showToast} />
       <div className={toastMessage !== null && toastMessage !== '' ? 'toast show' : 'toast'} id="toast">{toastMessage ?? ''}</div>
     </div>
   )

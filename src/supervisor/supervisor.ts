@@ -16,6 +16,10 @@ import {
 
 export { parseIntervalMs, type SourceSupervisorOptions } from './schedule.ts'
 
+const SOURCE_EVENT_BACKOFF = 'source.backoff'
+const SOURCE_EVENT_ERROR = 'source.error'
+const SOURCE_EVENT_EXIT = 'source.exit'
+
 /**
  * Manages `daemon` long-lived source processes and `interval` / `cron` scheduled
  * source runs with per-run timeouts, exponential backoff, log redirection, and health updates.
@@ -237,7 +241,7 @@ export class SourceSupervisor {
     const atIso = new Date().toISOString()
     const nextRunAt = new Date(Date.now() + delayMs).toISOString()
 
-    logSourceLifecycle(entry, 'source.backoff', {
+    logSourceLifecycle(entry, SOURCE_EVENT_BACKOFF, {
       kind: entry.record.kind,
       failures: entry.consecutiveFailures,
       backoffMs: delayMs,
@@ -289,12 +293,12 @@ export class SourceSupervisor {
     }
 
     child.once('error', (error) => {
-      logSourceLifecycle(entry, 'source.error', { kind: entry.record.kind, error: error.message })
+      logSourceLifecycle(entry, SOURCE_EVENT_ERROR, { kind: entry.record.kind, error: error.message })
       onFailure(`Daemon spawn error: ${error.message}`)
     })
 
     child.once('exit', (code, signal) => {
-      logSourceLifecycle(entry, 'source.exit', {
+      logSourceLifecycle(entry, SOURCE_EVENT_EXIT, {
         kind: entry.record.kind,
         code: code ?? 'null',
         signal: signal ?? 'null',
@@ -364,7 +368,7 @@ export class SourceSupervisor {
     const nextRunAt = new Date(Date.now() + backoffMs).toISOString()
     const message = details.errorMessage ?? 'Source run failed'
 
-    logSourceLifecycle(entry, 'source.backoff', {
+    logSourceLifecycle(entry, SOURCE_EVENT_BACKOFF, {
       kind: entry.record.kind,
       failures: entry.consecutiveFailures,
       backoffMs,
@@ -434,12 +438,12 @@ export class SourceSupervisor {
     }
 
     child.once('error', (error) => {
-      logSourceLifecycle(entry, 'source.error', { kind: entry.record.kind, error: error.message })
+      logSourceLifecycle(entry, SOURCE_EVENT_ERROR, { kind: entry.record.kind, error: error.message })
       finish(false, `Source spawn error: ${error.message}`)
     })
 
     child.once('exit', (code, signal) => {
-      logSourceLifecycle(entry, 'source.exit', {
+      logSourceLifecycle(entry, SOURCE_EVENT_EXIT, {
         kind: entry.record.kind,
         code: code ?? 'null',
         signal: signal ?? 'null',

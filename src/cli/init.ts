@@ -2,9 +2,12 @@ import type { SourceRecord } from '../store/index.ts'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { loadFamlrConfig, seedDefaultFamlrConfig } from '../config/index.ts'
+import { BuiltinSourceId } from '../shared/constants.ts'
 import { resolveExecutable, resolveFamlrHome } from '../shared/runtime.ts'
 import { createDefaultCronSourceRecord } from '../sources/cron.ts'
 import { createDefaultFeishuSourceRecord } from '../sources/feishu.ts'
+import { createDefaultTelemetrySourceRecord } from '../sources/telemetry/index.ts'
 import { openSqliteStore, PolicyConfigSchema } from '../store/index.ts'
 
 export interface InitFamlrHomeOptions {
@@ -95,11 +98,12 @@ function initWikiGitRepo(wikiDirectory: string, nowIso: string): void {
   catch {
     execFileSync(gitBin, ['config', 'user.name', 'Famlr'], { cwd: wikiDirectory, stdio: 'ignore' })
   }
+  const gitUserEmailKey = 'user.email'
   try {
-    execFileSync(gitBin, ['config', 'user.email'], { cwd: wikiDirectory, stdio: 'ignore' })
+    execFileSync(gitBin, ['config', gitUserEmailKey], { cwd: wikiDirectory, stdio: 'ignore' })
   }
   catch {
-    execFileSync(gitBin, ['config', 'user.email', 'famlr@local'], { cwd: wikiDirectory, stdio: 'ignore' })
+    execFileSync(gitBin, ['config', gitUserEmailKey, 'famlr@local'], { cwd: wikiDirectory, stdio: 'ignore' })
   }
 
   execFileSync(gitBin, ['add', '-A'], { cwd: wikiDirectory, stdio: 'ignore' })
@@ -232,13 +236,17 @@ function buildFeishuConfigPatch(
 function seedSources(
   store: ReturnType<typeof openSqliteStore>,
   options: InitFamlrHomeOptions,
-  identity: ProbedFeishuIdentity,
+  identity: ProbedFeishuIdentity & { famlrHome: string },
 ): void {
   if (!store.sources.get('local')) {
     store.sources.save(createDefaultLocalSourceRecord())
   }
   if (!store.sources.get('cron')) {
-    store.sources.save(createDefaultCronSourceRecord())
+    const famlrConfig = loadFamlrConfig(identity.famlrHome)
+    store.sources.save(createDefaultCronSourceRecord(famlrConfig.heartbeat))
+  }
+  if (!store.sources.get(BuiltinSourceId.Telemetry)) {
+    store.sources.save(createDefaultTelemetrySourceRecord())
   }
 
   const existingFeishu = store.sources.get('feishu')
@@ -267,7 +275,7 @@ function seedInitialStore(
   const store = openSqliteStore(databasePath)
   try {
     const policyRevision = seedPolicyVersion(store, ownerOpenId)
-    seedSources(store, options, { ownerOpenId, botOpenId: probed.botOpenId })
+    seedSources(store, options, { ownerOpenId, botOpenId: probed.botOpenId, famlrHome: path.dirname(databasePath) })
 
     return {
       policyRevision,
@@ -303,6 +311,7 @@ export async function initFamlrHome(
   }
 
   initWikiGitRepo(wikiDirectory, nowIso)
+  seedDefaultFamlrConfig(famlrHome)
   const probes = probeBinaries(options.probeBins !== false)
   const seeded = seedInitialStore(databasePath, options)
 

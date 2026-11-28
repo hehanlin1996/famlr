@@ -8,9 +8,12 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { latestAssignment, logStderr } from '../../core/index.ts'
+import { AgentPaneStateValue } from '../../shared/constants.ts'
 import { asDriverKind, resolveExecutorModel } from '../driver.ts'
 import { composeExecutorPrompt, composeMainPrompt } from '../prompt-composer.ts'
 import { workerAgentName } from './types.ts'
+
+const MAIN_AGENT_NAME = 'famlr-main'
 
 interface MainLaunchSpec {
   driver: string
@@ -19,7 +22,7 @@ interface MainLaunchSpec {
 }
 
 function mainLaunchSpecPath(runtimeDirectory: string): string {
-  return path.join(runtimeDirectory, 'famlr-main', 'launch.json')
+  return path.join(runtimeDirectory, MAIN_AGENT_NAME, 'launch.json')
 }
 
 function readMainLaunchSpec(runtimeDirectory: string): MainLaunchSpec | undefined {
@@ -48,7 +51,7 @@ function readMainLaunchSpec(runtimeDirectory: string): MainLaunchSpec | undefine
 }
 
 function writeMainLaunchSpec(runtimeDirectory: string, spec: MainLaunchSpec): void {
-  const directory = path.join(runtimeDirectory, 'famlr-main')
+  const directory = path.join(runtimeDirectory, MAIN_AGENT_NAME)
   fs.mkdirSync(directory, { recursive: true })
   const target = mainLaunchSpecPath(runtimeDirectory)
   const temporaryPath = `${target}.tmp`
@@ -144,7 +147,7 @@ export class PaneLifecycle {
   }
 
   async closeMainPaneIfIdle(info: PaneInfo): Promise<boolean> {
-    if (info.state === 'working' || info.state === 'blocked') {
+    if (info.state === 'working' || info.state === AgentPaneStateValue.Blocked) {
       this.mainRecyclePending = true
       logStderr('session', 'main.recycle.deferred', { paneId: info.paneId, state: info.state })
       return false
@@ -161,8 +164,8 @@ export class PaneLifecycle {
   }
 
   async maybeRecycleMainAfterTurn(): Promise<void> {
-    const info = await this.opts.host.getAgentInfo?.('famlr-main')
-    if (!info || info.state === 'missing') {
+    const info = await this.opts.host.getAgentInfo?.(MAIN_AGENT_NAME)
+    if (!info || info.state === AgentPaneStateValue.Missing) {
       this.mainRecyclePending = false
       return
     }
@@ -173,8 +176,8 @@ export class PaneLifecycle {
   }
 
   async checkAndSyncMainPolicy(): Promise<void> {
-    const info = await this.opts.host.getAgentInfo?.('famlr-main')
-    if (!info || info.state === 'missing') {
+    const info = await this.opts.host.getAgentInfo?.(MAIN_AGENT_NAME)
+    if (!info || info.state === AgentPaneStateValue.Missing) {
       this.mainRecyclePending = false
       return
     }
@@ -185,8 +188,8 @@ export class PaneLifecycle {
   }
 
   async ensureMainPane(): Promise<void> {
-    const info = await this.opts.host.getAgentInfo?.('famlr-main')
-    if (info && info.state !== 'missing') {
+    const info = await this.opts.host.getAgentInfo?.(MAIN_AGENT_NAME)
+    if (info && info.state !== AgentPaneStateValue.Missing) {
       const saved = readMainLaunchSpec(this.opts.runtimeDir)
       if (!isMainSpecMismatched(saved, this.opts.getPolicy(), info.paneId)) {
         return
@@ -196,8 +199,8 @@ export class PaneLifecycle {
       }
     }
     else if (!this.opts.host.getAgentInfo) {
-      const state = await this.opts.host.getAgentState('famlr-main')
-      if (state !== 'missing') {
+      const state = await this.opts.host.getAgentState(MAIN_AGENT_NAME)
+      if (state !== AgentPaneStateValue.Missing) {
         return
       }
     }
@@ -207,10 +210,10 @@ export class PaneLifecycle {
     const sessionId = policy.defaultMainDriver === 'claude' ? randomUUID() : undefined
     const famlrHome = this.getFamlrHome()
     const launch = driver.prepareLaunch({
-      agentName: 'famlr-main',
+      agentName: MAIN_AGENT_NAME,
       role: 'main',
       famlrHome,
-      runtimeDir: path.join(this.opts.runtimeDir, 'famlr-main'),
+      runtimeDir: path.join(this.opts.runtimeDir, MAIN_AGENT_NAME),
       socketPath: this.opts.socketPath,
       busToken: this.opts.mainBusToken,
       mcpCommand: this.opts.mcpCommand,
@@ -227,7 +230,7 @@ export class PaneLifecycle {
     })
 
     const pane = await this.opts.host.ensureAgentPane({
-      agentName: 'famlr-main',
+      agentName: MAIN_AGENT_NAME,
       kind: launch.herdrKind,
       cwd: this.opts.wikiDir,
       args: launch.args,
@@ -239,7 +242,7 @@ export class PaneLifecycle {
       paneId: pane.paneId,
     })
     await this.opts.host.reportMetadata(pane.paneId, {
-      title: 'famlr-main',
+      title: MAIN_AGENT_NAME,
       displayAgent: 'Famlr Main',
     })
   }

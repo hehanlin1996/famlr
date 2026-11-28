@@ -17,6 +17,7 @@ import {
   asDriverKind,
   ClaudeDriver,
   CodexDriver,
+  createBuiltinDrivers,
   detectInstalledDrivers,
   DRIVER_KINDS,
   resolveAvailableExecutorDrivers,
@@ -29,7 +30,7 @@ import {
   formatWorkerEnvelope,
   renderWikiIndex,
 } from '../../src/agent/prompt-composer.ts'
-import { SessionManager } from '../../src/agent/session-manager.ts'
+import { SessionManager } from '../../src/agent/session/index.ts'
 import { HerdrHost, resolveHerdrSessionName } from '../../src/agent/terminal-host.ts'
 import { initFamlrHome } from '../../src/cli/init.ts'
 import { buildPolicyView, Engine } from '../../src/core/index.ts'
@@ -232,11 +233,7 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       effects,
       outbox,
       host,
-      drivers: options?.drivers ?? {
-        claude: new ClaudeDriver(),
-        codex: new CodexDriver(),
-        agy: new AgyDriver(),
-      },
+      drivers: options?.drivers ?? createBuiltinDrivers(),
       wikiDir: wikiDirectory,
       runtimeDir: runtimeDirectory,
       socketPath: path.join(temporaryDirectory, 'famlr.sock'),
@@ -958,7 +955,7 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
   })
 
   it('detects installed drivers, resolves available drivers, and resolves executor models without cross-driver leakage', () => {
-    expect(DRIVER_KINDS).toEqual(['claude', 'codex', 'agy'])
+    expect(DRIVER_KINDS).toEqual(['claude', 'codex', 'agy', 'traex', 'pi', 'dsh'])
     expect(asDriverKind('codex')).toBe('codex')
     expect(asDriverKind('unknown')).toBeUndefined()
 
@@ -1029,6 +1026,7 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
 
     const { engine, manager } = createHarness({
       drivers: {
+        ...createBuiltinDrivers(),
         claude: wrapDriver(new ClaudeDriver()),
         codex: wrapDriver(new CodexDriver()),
         agy: wrapDriver(new AgyDriver()),

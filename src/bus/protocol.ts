@@ -183,6 +183,8 @@ export const RpcRequestSchema = z.discriminatedUnion('method', [
       'policy',
       'outbox',
       'versions',
+      'trace',
+      'pluginPanels',
     ]),
     id: z.string().optional(),
     limit: z.number().int().positive().max(500).optional(),
@@ -199,6 +201,7 @@ export const RpcRequestSchema = z.discriminatedUnion('method', [
     id: z.string().optional(),
     actor: z.string().optional(),
     reason: z.string().optional(),
+    approved: z.boolean().optional(),
   }),
   z.object({
     method: z.literal('policyAction'),

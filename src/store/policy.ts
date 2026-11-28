@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { ApprovalModeValue, DriverKindValue } from '../shared/constants.ts'
 import { asRecord } from '../shared/json.ts'
 
 export {
@@ -7,9 +8,12 @@ export {
   isInQuietHours,
 } from '../shared/policy-utilities.ts'
 
+const HH_MM_PATTERN = /^\d{2}:\d{2}$/
+const EXPECTED_HH_MM_MESSAGE = 'Expected HH:MM'
+
 export const QuietHoursSchema = z.object({
-  start: z.string().regex(/^\d{2}:\d{2}$/, 'Expected HH:MM'),
-  end: z.string().regex(/^\d{2}:\d{2}$/, 'Expected HH:MM'),
+  start: z.string().regex(HH_MM_PATTERN, EXPECTED_HH_MM_MESSAGE),
+  end: z.string().regex(HH_MM_PATTERN, EXPECTED_HH_MM_MESSAGE),
   timezone: z.string().optional(),
 })
 
@@ -81,8 +85,16 @@ export const PolicyConfigSchema = z.object({
   defaultMainModel: z.string().min(1).optional(),
   defaultExecutorDriver: z.string().min(1).default('claude'),
   defaultExecutorModel: z.string().min(1).optional(),
-  executorDrivers: z.partialRecord(z.enum(['claude', 'codex', 'agy']), ExecutorDriverPolicySchema).optional(),
+  executorDrivers: z.partialRecord(z.enum([
+    DriverKindValue.Claude,
+    DriverKindValue.Codex,
+    DriverKindValue.Agy,
+    DriverKindValue.Traex,
+    DriverKindValue.Pi,
+    DriverKindValue.Dsh,
+  ]), ExecutorDriverPolicySchema).optional(),
   acceptMode: z.enum(['off', 'observe', 'auto']).default('observe'),
+  sourceCrudApproval: z.enum([ApprovalModeValue.Auto, ApprovalModeValue.RequireApproval]).default(ApprovalModeValue.RequireApproval),
   sourcePolicies: z.record(z.string(), SourcePolicySchema).default({}),
   rules: z.array(PolicyRuleSchema).default([]),
 })

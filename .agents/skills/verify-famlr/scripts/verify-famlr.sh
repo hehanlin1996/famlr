@@ -15,6 +15,7 @@ Subcommands:
   smoke-l1           Run 0-token L1 compiled CLI + Bus + famlr-mcp stdio JSON-RPC + retention smoke
   smoke-l3a-feishu   Run automated Feishu source smoke with a temporary mock lark-cli shim
   smoke-v05-goals    Run 0-token v0.5 Goal, probeCommand, and cascade-closeout smoke
+  smoke-v06          Run 0-token v0.6 config, plugins, heartbeat, telemetry, and Herdr API smoke
   smoke-web          Run 0-token Web Dashboard API/SSE smoke
   smoke-web-browser  Run real Chrome + Playwright Web Dashboard E2E smoke
   smoke-docker-install Run bare ubuntu:24.04 Docker full-isolation installer verification
@@ -903,6 +904,103 @@ cmd_cleanup() {
   ls -la "$EVIDENCE_DIR"
 }
 
+cmd_smoke_v06() {
+  assert_isolated
+  local out_dir="$EVIDENCE_DIR/v06"
+  mkdir -p "$out_dir"
+
+  test -f "$FAMLR_HOME/famlr.config.json"
+
+  local sources_json
+  sources_json="$(famlr --home "$FAMLR_HOME" sources list)"
+  printf '%s\n' "$sources_json" >"$out_dir/sources.json"
+
+  node --input-type=module -e '
+    import fs from "node:fs";
+    const sources = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const byId = new Map(sources.map(s => [s.id, s]));
+    if (!byId.has("telemetry")) throw new Error("Expected seeded telemetry source");
+    const cron = byId.get("cron");
+    if (!cron) throw new Error("Expected seeded cron source");
+    const jobs = cron.config?.jobs ?? [];
+    if (!jobs.some(j => j.id === "proactive-heartbeat" && j.kind === "heartbeat")) {
+      throw new Error("Expected proactive-heartbeat job in cron config");
+    }
+  ' "$out_dir/sources.json"
+
+  famlr --home "$FAMLR_HOME" internal source-telemetry >"$out_dir/telemetry-tick.json"
+
+  # Verify tiered sourceCrudApproval blocks unapproved external source creation via famlr-mcp
+  node --input-type=module -e '
+    import { spawnSync } from "node:child_process";
+    const reqs = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "v06", version: "1.0.0" } } }),
+      JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "famlr_configure",
+          arguments: {
+            target: "source",
+            source: { id: "v06-blocked-probe", title: "Blocked", kind: "interval", command: "echo hi", schedule: "60000", mode: "auto", enabled: true, config: {} }
+          }
+        }
+      })
+    ].join("\n") + "\n";
+    const res = spawnSync("famlr-mcp", ["--home", process.argv[1], "--role", "main"], { input: reqs, encoding: "utf8" });
+    if (res.status !== 0) throw new Error("famlr-mcp failed: " + res.stderr);
+    const lines = res.stdout.trim().split("\n").map(l => JSON.parse(l));
+    const toolRes = lines.find(l => l.id === 2);
+    const text = toolRes?.result?.content?.[0]?.text ?? "";
+    if (!text.includes("approvalRequired")) {
+      throw new Error("Expected approvalRequired from unapproved external source creation, got: " + text);
+    }
+  ' "$FAMLR_HOME"
+
+  local web_port
+  web_port="$(node --input-type=module -e '
+    import net from "node:net";
+    const s = net.createServer();
+    s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });
+  ')"
+
+  FAMLR_HERDR_SESSION="$FAMLR_HERDR_SESSION" famlr --home "$FAMLR_HOME" web --host 127.0.0.1 --port "$web_port" >"$out_dir/web.log" 2>&1 &
+  local web_pid=$!
+  trap 'kill "$web_pid" 2>/dev/null || true; wait "$web_pid" 2>/dev/null || true' RETURN
+
+  local ready=0
+  for _ in $(seq 1 40); do
+    if curl -fsS "http://127.0.0.1:${web_port}/api/overview" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.15
+  done
+  if [[ "$ready" -ne 1 ]]; then
+    echo "ERROR: famlr web did not become ready for smoke-v06" >&2
+    exit 1
+  fi
+
+  curl -fsS "http://127.0.0.1:${web_port}/api/plugins/panels" >"$out_dir/plugin-panels.json"
+  curl -fsS "http://127.0.0.1:${web_port}/api/herdr/panes" >"$out_dir/herdr-panes.json"
+
+  node --input-type=module -e '
+    import fs from "node:fs";
+    const panels = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    if (!Array.isArray(panels.panels) || panels.panels.length < 1) {
+      throw new Error("Expected at least 1 builtin plugin panel");
+    }
+    const panes = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+    if (!Array.isArray(panes.panes)) {
+      throw new Error("Expected panes array from /api/herdr/panes");
+    }
+  ' "$out_dir/plugin-panels.json" "$out_dir/herdr-panes.json"
+
+  echo "SMOKE_V06_OK"
+}
+
 subcommand="${1:-}"
 if [[ -z "$subcommand" ]]; then
   usage
@@ -918,6 +1016,7 @@ case "$subcommand" in
   smoke-l1) cmd_smoke_l1 ;;
   smoke-l3a-feishu) cmd_smoke_l3a_feishu ;;
   smoke-v05-goals) cmd_smoke_v05_goals ;;
+  smoke-v06) cmd_smoke_v06 ;;
   smoke-web) cmd_smoke_web ;;
   smoke-web-browser) cmd_smoke_web_browser ;;
   smoke-docker-install) bash "$REPO_ROOT/scripts/verify-docker-install.sh" --cleanup ;;

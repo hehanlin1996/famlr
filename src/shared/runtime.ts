@@ -13,6 +13,20 @@ export interface PruneExpiredAttachmentsOptions {
 }
 
 /**
+ * Resolves the active Herdr session name from an explicit override, `FAMLR_HERDR_SESSION`, or `'famlr'`.
+ */
+export function resolveHerdrSessionName(
+  explicit?: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): string {
+  const value = explicit ?? environment.FAMLR_HERDR_SESSION
+  if (typeof value === 'string' && value.trim() !== '') {
+    return value.trim()
+  }
+  return 'famlr'
+}
+
+/**
  * Resolves the active famlr home directory from an explicit override, `FAMLR_HOME`, or `~/.famlr`.
  */
 export function resolveFamlrHome(

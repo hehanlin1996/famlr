@@ -1,9 +1,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { readLastLogLines, resolveLogPath } from '../cli/commands/sources-logs.ts'
+import { readLastLogLines, resolveLogPath } from '../shared/logs.ts'
 import { ApiError, execCommand } from './http-utilities.ts'
 
 const VALID_LOG_TARGETS = new Set(['daemon', 'feishu', 'cron'])
+const INVALID_WIKI_PATH_MESSAGE = 'Invalid wiki file path'
 
 function collectMarkdownFiles(rootDirectory: string, currentDirectory: string, output: string[]): void {
   const entries = fs.readdirSync(currentDirectory, { withFileTypes: true })
@@ -43,7 +44,7 @@ export function resolveSafeWikiPath(famlrHome: string, relativePath: string | nu
   }
   const trimmed = relativePath.trim()
   if (trimmed.includes('\0') || path.isAbsolute(trimmed)) {
-    throw new ApiError(400, 'invalidPath', 'Invalid wiki file path')
+    throw new ApiError(400, 'invalidPath', INVALID_WIKI_PATH_MESSAGE)
   }
   const wikiDirectory = path.resolve(famlrHome, 'wiki')
   const resolvedPath = path.resolve(wikiDirectory, trimmed)
@@ -53,7 +54,7 @@ export function resolveSafeWikiPath(famlrHome: string, relativePath: string | nu
   const relative = path.relative(wikiDirectory, resolvedPath)
   const segments = relative.split(path.sep)
   if (relative === '' || segments.includes('.git') || segments.includes('..')) {
-    throw new ApiError(400, 'invalidPath', 'Invalid wiki file path')
+    throw new ApiError(400, 'invalidPath', INVALID_WIKI_PATH_MESSAGE)
   }
   return {
     wikiDirectory,

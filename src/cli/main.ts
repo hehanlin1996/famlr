@@ -36,7 +36,7 @@ import {
   ticketsRetry,
   ticketsShow,
   ticketsStop,
-} from './commands.ts'
+} from './commands/index.ts'
 import { initFamlrHome } from './init.ts'
 import { runTraceCommand } from './trace.ts'
 
@@ -62,7 +62,7 @@ Commands:
   logs [<target>] [--lines <n>] [-f | --follow]
   web [start [--foreground] | stop | restart | status] [--host <addr>] [--port <port>]
   attach [main | <ticket-id>]
-  internal <hook-event | source-cron | source-feishu>
+  internal <hook-event | source-cron | source-feishu | source-telemetry>
 `
 
 function takeGlobalFlags(argv: string[]): { home?: string, rest: string[] } {
@@ -387,7 +387,7 @@ const COMMAND_HANDLERS: Record<string, CommandHandler> = {
   attach: async (_famlrHome, sub) => attachAgent(sub ?? 'main'),
   internal: async (famlrHome, sub, tail) => {
     if (sub === undefined || sub === '')
-      throw new Error('Usage: famlr internal <hook-event | source-cron | source-feishu>')
+      throw new Error('Usage: famlr internal <hook-event | source-cron | source-feishu | source-telemetry>')
     return runInternalCommand(famlrHome, sub, tail)
   },
 }

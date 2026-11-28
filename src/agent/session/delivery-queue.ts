@@ -3,10 +3,13 @@ import type { PaneLifecycle } from './pane-lifecycle.ts'
 import type { PendingDelivery, ReportReplyFallback, SessionManagerOptions } from './types.ts'
 import type { WorkerSlots } from './worker-slots.ts'
 import { key, logStderr, runningAssignment } from '../../core/index.ts'
+import { AgentPaneStateValue } from '../../shared/constants.ts'
 import { isIdleCloseableState, ticketIdFromAgentName } from './types.ts'
 
+const MAIN_AGENT_NAME = 'famlr-main'
+
 function shouldQueueForState(state: AgentPaneState, activeTurnCount: number): boolean {
-  return state === 'working' || state === 'blocked' || (state === 'unknown' && activeTurnCount > 0)
+  return state === 'working' || state === AgentPaneStateValue.Blocked || (state === 'unknown' && activeTurnCount > 0)
 }
 
 async function readPolledAgentInfo(
@@ -97,7 +100,7 @@ export class DeliveryQueue {
       }
       return
     }
-    if (agentName === 'famlr-main') {
+    if (agentName === MAIN_AGENT_NAME) {
       const active = this.activeTurns.get(agentName) ?? []
       this.activeTurns.delete(agentName)
       this.recordCompletedTurnItems(active)
@@ -180,7 +183,7 @@ export class DeliveryQueue {
     let state = await this.opts.host.getAgentState(agentName)
     this.lastObservedState.set(agentName, state)
 
-    if (state === 'missing' && delivery.role === 'main') {
+    if (state === AgentPaneStateValue.Missing && delivery.role === 'main') {
       await this.panes.ensureMainPane()
       state = await this.opts.host.getAgentState(agentName)
       this.lastObservedState.set(agentName, state)
@@ -197,13 +200,13 @@ export class DeliveryQueue {
         role: delivery.role,
         ticketId: delivery.ticketId,
       })
-      if (state === 'blocked') {
+      if (state === AgentPaneStateValue.Blocked) {
         this.emitBlockedAlert(agentName, delivery.ticketId)
       }
       return false
     }
 
-    if (state === 'missing') {
+    if (state === AgentPaneStateValue.Missing) {
       throw new Error(`Agent ${agentName} pane is missing`)
     }
 
@@ -272,7 +275,7 @@ export class DeliveryQueue {
     const { state: next, sessionId } = await readPolledAgentInfo(this.opts.host, agentName)
     this.lastObservedState.set(agentName, next)
 
-    if (next === 'missing') {
+    if (next === AgentPaneStateValue.Missing) {
       await this.handleMissingPolledAgent(agentName)
       return
     }
@@ -282,7 +285,7 @@ export class DeliveryQueue {
       this.panes.syncObservedSessionId(ticketId, sessionId)
     }
 
-    if (next === 'blocked') {
+    if (next === AgentPaneStateValue.Blocked) {
       this.emitBlockedAlert(agentName, ticketId)
       return
     }
@@ -297,14 +300,14 @@ export class DeliveryQueue {
     this.blockedAlerted.delete(agentName)
     this.recordCompletedTurnItems(active)
 
-    if (agentName === 'famlr-main') {
+    if (agentName === MAIN_AGENT_NAME) {
       await this.panes.maybeRecycleMainAfterTurn()
     }
 
     const pending = this.pendingMessages.get(agentName)
     if (pending && pending.length > 0) {
       this.pendingMessages.delete(agentName)
-      if (agentName === 'famlr-main') {
+      if (agentName === MAIN_AGENT_NAME) {
         await this.panes.ensureMainPane()
       }
       await this.submitBatch(agentName, pending)

@@ -1,4 +1,5 @@
 import type { Ticket, TicketEnded } from './model.ts'
+import { TicketWorkerState } from '../../shared/constants.ts'
 import { latestAssignment } from './model.ts'
 
 export type TicketStage
@@ -66,5 +67,5 @@ export function canRetry(ticket: Ticket): boolean {
   if (latest.state === 'failed' || latest.state === 'interrupted') {
     return true
   }
-  return latest.report?.state === 'blocked' || latest.report?.state === 'failed'
+  return latest.report?.state === TicketWorkerState.Blocked || latest.report?.state === TicketWorkerState.Failed
 }
