@@ -1,4 +1,5 @@
 import type { SqliteStore } from './store.ts'
+import { logStderr } from '../core/index.ts'
 
 /**
  * Deferral token returned or thrown by an effect handler to reschedule without counting a failure.
@@ -16,6 +17,14 @@ export interface EffectContext {
   kind: string
   key: string
   attempts: number
+}
+
+export interface DeadEffectEvent {
+  id: number
+  kind: string
+  key: string
+  attempts: number
+  error: string
 }
 
 export type EffectRunner = (payload: unknown, context: EffectContext) => Promise<unknown> | unknown
@@ -54,13 +63,57 @@ interface EffectRow {
 export class EffectsQueue {
   private readonly store: SqliteStore
   private readonly now: () => number
+  private readonly onDead?: (event: DeadEffectEvent) => void
   private readonly handlers = new Map<string, RegisteredHandler>()
   private readonly runningCounts = new Map<string, number>()
   private readonly inflight = new Set<Promise<void>>()
 
-  constructor(store: SqliteStore, options?: { now?: () => number }) {
+  constructor(store: SqliteStore, options?: { now?: () => number, onDead?: (event: DeadEffectEvent) => void }) {
     this.store = store
     this.now = options?.now ?? (() => Date.now())
+    this.onDead = options?.onDead
+  }
+
+  private recordEffectFailure(row: EffectRow, handler: RegisteredHandler, error: unknown): void {
+    if (error instanceof Later) {
+      const delayMs = error.delayMs ?? handler.baseDelayMs
+      const ts = this.now()
+      this.store.db
+        .prepare('UPDATE effects SET state = \'waiting\', available_at = ?, updated_at = ? WHERE id = ?')
+        .run(ts + delayMs, ts, row.id)
+      return
+    }
+
+    const nextAttempts = row.attempts + 1
+    const ts = this.now()
+    const message = error instanceof Error ? error.message : String(error)
+    if (nextAttempts >= handler.maxAttempts) {
+      this.store.db
+        .prepare('UPDATE effects SET state = \'dead\', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?')
+        .run(nextAttempts, message, ts, row.id)
+      logStderr('effects', 'effect.dead', {
+        id: row.id,
+        kind: row.kind,
+        key: row.key,
+        attempts: nextAttempts,
+        error: message,
+      })
+      this.onDead?.({
+        id: row.id,
+        kind: row.kind,
+        key: row.key,
+        attempts: nextAttempts,
+        error: message,
+      })
+      return
+    }
+
+    const backoff = Math.min(handler.maxDelayMs, handler.baseDelayMs * 2 ** (nextAttempts - 1))
+    this.store.db
+      .prepare(
+        'UPDATE effects SET state = \'waiting\', attempts = ?, available_at = ?, last_error = ?, updated_at = ? WHERE id = ?',
+      )
+      .run(nextAttempts, ts + backoff, message, ts, row.id)
   }
 
   private async runRow(row: EffectRow, handler: RegisteredHandler): Promise<void> {
@@ -88,31 +141,7 @@ export class EffectsQueue {
         .run(ts, row.id)
     }
     catch (error) {
-      if (error instanceof Later) {
-        const delayMs = error.delayMs ?? handler.baseDelayMs
-        const ts = this.now()
-        this.store.db
-          .prepare('UPDATE effects SET state = \'waiting\', available_at = ?, updated_at = ? WHERE id = ?')
-          .run(ts + delayMs, ts, row.id)
-        return
-      }
-
-      const nextAttempts = row.attempts + 1
-      const ts = this.now()
-      const message = error instanceof Error ? error.message : String(error)
-      if (nextAttempts >= handler.maxAttempts) {
-        this.store.db
-          .prepare('UPDATE effects SET state = \'dead\', attempts = ?, last_error = ?, updated_at = ? WHERE id = ?')
-          .run(nextAttempts, message, ts, row.id)
-      }
-      else {
-        const backoff = Math.min(handler.maxDelayMs, handler.baseDelayMs * 2 ** (nextAttempts - 1))
-        this.store.db
-          .prepare(
-            'UPDATE effects SET state = \'waiting\', attempts = ?, available_at = ?, last_error = ?, updated_at = ? WHERE id = ?',
-          )
-          .run(nextAttempts, ts + backoff, message, ts, row.id)
-      }
+      this.recordEffectFailure(row, handler, error)
     }
   }
 

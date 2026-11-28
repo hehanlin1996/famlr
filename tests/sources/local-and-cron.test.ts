@@ -14,6 +14,7 @@ import { createMcpTools } from '../../src/mcp/tools.ts'
 import {
   CronSourceConfigSchema,
   DEFAULT_MEMORY_UPKEEP_JOB,
+  runCronSourceCli,
   runCronTick,
   scheduleWaitingWakeup,
 } from '../../src/sources/cron.ts'
@@ -779,5 +780,60 @@ describe('local & cron sources', () => {
     expect(updatedTicket.assignments[0].report?.silent).toBe(true)
     expect(observedNotices).toHaveLength(0)
     expect(outbox.list().total).toBe(0)
+  })
+
+  it('runCronSourceCli returns 0 even when triggers are emitted', async () => {
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
+    const dueTimeIso = new Date(Date.now() - 1000).toISOString()
+    store.sources.save({
+      id: 'cron',
+      title: 'Cron',
+      kind: 'interval',
+      command: 'famlr internal source-cron',
+      mode: 'auto',
+      config: CronSourceConfigSchema.parse({
+        jobs: [
+          {
+            id: 'always-due',
+            kind: 'at',
+            at: dueTimeIso,
+            prompt: 'Due job',
+            catchUpWindowMs: 3_600_000,
+          },
+        ],
+      }),
+      enabled: true,
+    })
+
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+    })
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    const previousHome = process.env.FAMLR_HOME
+    process.env.FAMLR_HOME = directory
+    try {
+      const exitCode = await runCronSourceCli(['--socket', socketPath])
+      expect(exitCode).toBe(0)
+      expect(store.query.triggers().total).toBe(1)
+    }
+    finally {
+      if (previousHome === undefined) {
+        delete process.env.FAMLR_HOME
+      }
+      else {
+        process.env.FAMLR_HOME = previousHome
+      }
+    }
   })
 })

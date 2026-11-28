@@ -1,6 +1,6 @@
 import type { OutboundMessage, OutboxPort } from '../core/index.ts'
 import type { SqliteStore } from './store.ts'
-import { threadKey } from '../core/index.ts'
+import { logStderr, threadKey } from '../core/index.ts'
 
 export type OutboxStatus = 'pending' | 'sending' | 'sent' | 'failed' | 'gone' | 'withdrawn'
 
@@ -173,6 +173,8 @@ export class DurableOutbox implements OutboxPort {
     const ts = this.now()
     const nowIso = new Date(ts).toISOString()
 
+    let failedLogContext: { source: string, ticketId?: string, channelKey: string, kind: OutboundMessage['kind'], attempts: number, error: string } | undefined
+
     this.store.atomic(() => {
       const row = this.store.db
         .prepare('SELECT * FROM outbox WHERE id = ?')
@@ -203,7 +205,24 @@ export class DurableOutbox implements OutboxPort {
           'UPDATE outbox SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE id = ?',
         )
         .run(nextStatus, nextAttempts, ts + backoffMs, outcome.error, nowIso, id)
+      if (nextStatus === 'failed') {
+        failedLogContext = {
+          source: row.source,
+          ticketId: row.ticket_id ?? undefined,
+          channelKey: row.channel_key,
+          kind: row.kind,
+          attempts: nextAttempts,
+          error: outcome.error,
+        }
+      }
     })
+
+    if (failedLogContext) {
+      logStderr('outbox', 'outbox.failed', {
+        id,
+        ...failedLogContext,
+      })
+    }
   }
 
   /**
