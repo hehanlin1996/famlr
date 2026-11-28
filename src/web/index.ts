@@ -1,56 +1,112 @@
 import process from 'node:process'
-import { startWebServer } from './server.ts'
+import {
+  runWebForeground,
+  webRestartBackground,
+  webStartBackground,
+  webStatus,
+  webStop,
+} from './daemon.ts'
 
+export {
+  readWebLock,
+  resolveWebLockPath,
+  runWebForeground,
+  type WebDaemonOptions,
+  type WebLockData,
+  webRestartBackground,
+  webStartBackground,
+  webStatus,
+  type WebStatusResult,
+  webStop,
+} from './daemon.ts'
 export { startWebServer, type WebServerHandle, type WebServerOptions } from './server.ts'
 
-function parseWebFlags(arguments_: string[]): { host: string, port: number } {
-  let host = '127.0.0.1'
-  let port = 4310
+interface ParsedWebFlags {
+  host?: string
+  port?: number
+  foreground: boolean
+}
+
+function parseRequiredHost(raw: string | undefined): string {
+  if (raw === undefined || raw === '') {
+    throw new Error('Usage: famlr web [start [--foreground] | stop | restart | status] [--host <addr>] [--port <port>]')
+  }
+  return raw
+}
+
+function parsePortNumber(raw: string | undefined): number {
+  const parsed = Number(raw)
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 65_535) {
+    throw new Error(`Invalid --port value: ${raw ?? ''}`)
+  }
+  return parsed
+}
+
+function parseWebFlags(arguments_: string[]): ParsedWebFlags {
+  let host: string | undefined
+  let port: number | undefined
+  let isForeground = false
 
   for (let index = 0; index < arguments_.length; index += 1) {
     const token = arguments_[index]
+    if (token === '--foreground') {
+      isForeground = true
+      continue
+    }
     if (token === '--host') {
-      const next = arguments_.at(index + 1)
-      if (next === undefined || next === '') {
-        throw new Error('Usage: famlr web [--host <addr>] [--port <port>]')
-      }
-      host = next
+      host = parseRequiredHost(arguments_.at(index + 1))
       index += 1
       continue
     }
     if (token === '--port') {
-      const next = Number(arguments_.at(index + 1))
-      if (!Number.isSafeInteger(next) || next <= 0 || next > 65_535) {
-        throw new Error(`Invalid --port value: ${arguments_.at(index + 1) ?? ''}`)
-      }
-      port = next
+      port = parsePortNumber(arguments_.at(index + 1))
       index += 1
       continue
     }
     throw new Error(`Unknown web option: ${token}`)
   }
 
-  return { host, port }
+  return { host, port, foreground: isForeground }
 }
 
-export async function runWebCommand(famlrHome: string, arguments_: string[]): Promise<number> {
-  const { host, port } = parseWebFlags(arguments_)
-  const handle = await startWebServer({ famlrHome, host, port })
-  process.stdout.write(`famlr web listening on ${handle.url}\n`)
+function writeJson(payload: unknown): void {
+  process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`)
+}
 
-  await new Promise<void>((resolve) => {
-    let isStopping = false
-    const shutdown = (): void => {
-      if (isStopping) {
-        return
-      }
-      isStopping = true
-      process.off('SIGINT', shutdown)
-      process.off('SIGTERM', shutdown)
-      void handle.close().finally(resolve)
+export async function runWebCommand(
+  famlrHome: string,
+  arguments_: string[],
+  cliEntryPath = process.argv[1],
+): Promise<number> {
+  const [sub, ...rest] = arguments_
+  if (sub === 'status') {
+    if (rest.length > 0) {
+      throw new Error(`Unknown web option: ${rest[0]}`)
     }
-    process.on('SIGINT', shutdown)
-    process.on('SIGTERM', shutdown)
-  })
-  return 0
+    writeJson(await webStatus(famlrHome))
+    return 0
+  }
+  if (sub === 'stop') {
+    if (rest.length > 0) {
+      throw new Error(`Unknown web option: ${rest[0]}`)
+    }
+    writeJson(await webStop(famlrHome))
+    return 0
+  }
+  if (sub === 'start') {
+    const flags = parseWebFlags(rest)
+    if (flags.foreground) {
+      return runWebForeground(famlrHome, { host: flags.host, port: flags.port })
+    }
+    writeJson(await webStartBackground(famlrHome, cliEntryPath, { host: flags.host, port: flags.port }))
+    return 0
+  }
+  if (sub === 'restart') {
+    const flags = parseWebFlags(rest)
+    writeJson(await webRestartBackground(famlrHome, cliEntryPath, { host: flags.host, port: flags.port }))
+    return 0
+  }
+
+  const flags = parseWebFlags(arguments_)
+  return runWebForeground(famlrHome, { host: flags.host, port: flags.port })
 }
