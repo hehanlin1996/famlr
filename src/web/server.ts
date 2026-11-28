@@ -49,12 +49,10 @@ interface RouteContext {
   herdrSession?: string
 }
 
-const STATIC_ASSETS: Record<string, { file: string, contentType: string }> = {
-  '/': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
-  '/index.html': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
-  '/styles.css': { file: 'styles.css', contentType: 'text/css; charset=utf-8' },
-  '/i18n.js': { file: 'i18n.js', contentType: 'application/javascript; charset=utf-8' },
-  '/app.js': { file: 'app.js', contentType: 'application/javascript; charset=utf-8' },
+const STATIC_CONTENT_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
 }
 
 export function findWebAssetDirectory(): string | undefined {
@@ -74,21 +72,44 @@ export function findWebAssetDirectory(): string | undefined {
   return fs.existsSync(path.join(cwdCandidate, 'index.html')) ? cwdCandidate : undefined
 }
 
+function resolveStaticAssetPath(webDirectory: string, pathname: string): { filePath: string, contentType: string } | undefined {
+  let decodedPath: string
+  try {
+    decodedPath = decodeURIComponent(pathname)
+  }
+  catch {
+    return undefined
+  }
+  const relativePath = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '')
+  if (relativePath === '' || relativePath.startsWith('api/')) {
+    return undefined
+  }
+  const extension = path.extname(relativePath)
+  const contentType = Object.hasOwn(STATIC_CONTENT_TYPES, extension) ? STATIC_CONTENT_TYPES[extension] : undefined
+  if (contentType === undefined) {
+    return undefined
+  }
+  const resolvedRoot = path.resolve(webDirectory)
+  const resolvedFile = path.resolve(resolvedRoot, relativePath)
+  if (!resolvedFile.startsWith(`${resolvedRoot}${path.sep}`)) {
+    return undefined
+  }
+  if (!fs.existsSync(resolvedFile) || !fs.statSync(resolvedFile).isFile()) {
+    return undefined
+  }
+  return { filePath: resolvedFile, contentType }
+}
+
 function isStaticAssetServed(
   webDirectory: string,
   pathname: string,
   response: http.ServerResponse,
 ): boolean {
-  const asset = Object.hasOwn(STATIC_ASSETS, pathname) ? STATIC_ASSETS[pathname] : undefined
+  const asset = resolveStaticAssetPath(webDirectory, pathname)
   if (!asset) {
     return false
   }
-  const filePath = path.join(webDirectory, asset.file)
-  if (!fs.existsSync(filePath)) {
-    sendJson(response, 404, { error: { code: 'notFound', message: `Missing asset: ${asset.file}` } })
-    return true
-  }
-  const content = fs.readFileSync(filePath)
+  const content = fs.readFileSync(asset.filePath)
   response.writeHead(200, {
     'content-type': asset.contentType,
     'content-length': content.length,

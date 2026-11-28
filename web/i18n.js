@@ -1,5 +1,8 @@
 const STORAGE_KEY = 'famlr.lang'
 
+/**
+ * @type {Record<'zh-CN' | 'en', Record<string, string>>}
+ */
 const DICT = {
   'zh-CN': {
     'nav.board': '◫ 看板',
@@ -213,8 +216,14 @@ const DICT = {
   },
 }
 
+/**
+ * @type {{ lang: 'zh-CN' | 'en' }}
+ */
 const i18nState = { lang: resolveInitialLang() }
 
+/**
+ * @returns {'zh-CN' | 'en'} Initial UI language
+ */
 function resolveInitialLang() {
   try {
     const saved = globalThis.localStorage?.getItem(STORAGE_KEY)
@@ -229,10 +238,17 @@ function resolveInitialLang() {
   return navLang.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en'
 }
 
+/**
+ * @returns {'zh-CN' | 'en'} Current UI language
+ */
 export function getLang() {
   return i18nState.lang
 }
 
+/**
+ * @param {string} lang
+ * @returns {'zh-CN' | 'en'} Updated UI language
+ */
 export function setLang(lang) {
   i18nState.lang = lang === 'zh-CN' ? 'zh-CN' : 'en'
   try {
@@ -244,10 +260,18 @@ export function setLang(lang) {
   return i18nState.lang
 }
 
+/**
+ * @returns {'zh-CN' | 'en'} Toggled UI language
+ */
 export function toggleLang() {
   return setLang(i18nState.lang === 'zh-CN' ? 'en' : 'zh-CN')
 }
 
+/**
+ * @param {string} key
+ * @param {Record<string, string | number>} [parameters]
+ * @returns {string} Translated text
+ */
 export function t(key, parameters = {}) {
   const table = DICT[i18nState.lang] ?? DICT.en
   let text = table[key] ?? DICT.en[key] ?? key

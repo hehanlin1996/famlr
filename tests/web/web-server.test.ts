@@ -40,9 +40,26 @@ describe('famlr web server', () => {
 
     const i18nResponse = await fetch(`${web.url}/i18n.js`)
     expect(i18nResponse.status).toBe(200)
-    expect(i18nResponse.headers.get('content-type')).toContain('application/javascript')
+    expect(i18nResponse.headers.get('content-type')).toContain('text/javascript')
     const i18nBody = await i18nResponse.text()
     expect(i18nBody).toContain('zh-CN')
+
+    const appResponse = await fetch(`${web.url}/app.js`)
+    expect(appResponse.status).toBe(200)
+    expect(appResponse.headers.get('content-type')).toContain('text/javascript')
+
+    const apiResponse = await fetch(`${web.url}/api.js`)
+    expect(apiResponse.status).toBe(200)
+    expect(apiResponse.headers.get('content-type')).toContain('text/javascript')
+
+    const staticTraversalResponse = await fetch(`${web.url}/../package.json`)
+    expect([400, 404]).toContain(staticTraversalResponse.status)
+
+    const encodedTraversalResponse = await fetch(`${web.url}/..%2Fpackage.json`)
+    expect([400, 404]).toContain(encodedTraversalResponse.status)
+
+    const missingAssetResponse = await fetch(`${web.url}/nonexistent.js`)
+    expect(missingAssetResponse.status).toBe(404)
 
     // 2. GET /api/overview
     const overviewResponse = await fetch(`${web.url}/api/overview`)
