@@ -6,7 +6,8 @@ Restart recovery and policy gates lets a user pause/resume/rollback policy revis
 
 - `policy-pause-resume` gates inbound triggers while paused and resumes processing afterward.
 - `policy-rollback` restores an earlier policy revision while preserving immutable revision history and recycles stale `famlr-main` panes (`main.recycled` once idle) when launch args change.
-- `daemon-restart-reconcile` preserves `state.db` tickets/outbox, reconciles active assignments across restarts, and runs 7-day attachment retention pruning (`attachments.pruned`).
+- `bus-auth-and-actor-gate` enforces Bearer token separation (`admin` vs `executor`) and requires an authorized `actor` on `policyAction` (`stopTicket`/`retryTicket`, returning `403` when omitted).
+- `daemon-restart-reconcile` preserves `state.db` tickets/outbox, resets in-flight `effects` (`running`→`waiting`) and `outbox` (`sending`→`pending`), reconciles active assignments across restarts, surfaces `effect.dead` (`main.notice`) / `outbox.failed` stderr alerts + `blockedAlertChannel` fallback, and runs 7-day attachment retention pruning (`attachments.pruned`).
 
 ## How to get to it (user POV)
 

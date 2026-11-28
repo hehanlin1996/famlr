@@ -4,16 +4,16 @@ Goals and proactive tracking lets `famlr-main` and the operator track multi-week
 
 ## Sub-features
 
-- `goals-mcp-and-wiki` creates, lists, queries, pauses, resumes, achieves, and cancels goals via `famlr_goal` and scaffolds `wiki/wiki/goals/<slug>.md`.
-- `goals-cli-and-cascade` inspects and transitions goals via `famlr goals` and atomically disables linked `cron` jobs/custom sources and stops open child tickets on pause/close.
-- `cron-probe-gate` executes `CronJobSpec.probeCommand` before emitting triggers (suppressing on non-zero exit, empty stdout, or `SILENT`, and attaching `[Probe output]` on change).
-- `silent-report-and-wakeup` supports `famlr_report(..., silent: true)` to suppress Outbox/`main.notice` delivery and `scheduleWaitingWakeup` to schedule `at` wakeups for `waiting` tickets.
-- `cooldown-and-auto-pause` filters proactive triggers during `cooldownUntil` and auto-pauses a goal after 3 consecutive `failed` worker reports (`goal.auto_paused`).
+- `goals-mcp-and-wiki` creates, lists, queries, pauses, resumes, achieves, and cancels goals via `famlr_goal` (exposed to `main`/`cli`, hidden/blocked for `executor` role/token) and scaffolds `<wikiDir>/wiki/goals/<slug>.md` (delegated from Bus RPC to daemon helper).
+- `goals-cli-and-cascade` inspects and transitions goals via `famlr goals` (with optional `--reason`) and atomically disables linked `cron` jobs/custom sources and stops open child tickets on pause/close.
+- `cron-probe-gate` executes `CronJobSpec.probeCommand` before emitting triggers (suppressing on non-zero exit, empty stdout, or `SILENT`, and attaching `[Probe output]` on change), with `famlr --home "$FAMLR_HOME" internal source-cron` exiting `0`.
+- `silent-report-and-wakeup` supports `famlr_report(..., silent: true)` to suppress `main.notice` delivery and `scheduleWaitingWakeup` to schedule `at` wakeups for `waiting` tickets.
+- `cooldown-and-auto-pause` filters proactive triggers during `cooldownUntil` and auto-pauses a goal after 3 consecutive `failed` worker reports (`goal.auto_paused`, `[Goal Auto-Paused]` notice).
 
 ## How to get to it (user POV)
 
-- Run `famlr --home "$FAMLR_HOME" goals <list [--status <status>] | show <id-or-slug> | pause <id-or-slug> | resume <id-or-slug> | close <id-or-slug> [--cancel]>`.
-- Invoke `famlr_goal` via `famlr-mcp` (with `FAMLR_HOME` exported).
+- Run `famlr --home "$FAMLR_HOME" goals <list [--status <status>] | show <id-or-slug> | pause <id-or-slug> [--reason <text>] | resume <id-or-slug> [--reason <text>] | close <id-or-slug> [--cancel] [--reason <text>]>`.
+- Invoke `famlr_goal` via `famlr-mcp --home "$FAMLR_HOME"` (or with `FAMLR_HOME` exported, authenticating via `runtime/bus.token`).
 - Run `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-v05-goals --env "$VERIFY_ENV_FILE"`.
 
 ## Driving it with verify-famlr.sh
