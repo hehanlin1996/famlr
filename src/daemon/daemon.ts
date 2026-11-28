@@ -1,8 +1,10 @@
 import type { DriverKind } from '../agent/driver.ts'
 import type { HookEvent } from '../agent/session-manager.ts'
 import type { TerminalHost } from '../agent/terminal-host.ts'
+import type { BusAuthTokens } from '../bus/server.ts'
 import type { ChannelReference, DomainEvent } from '../core/index.ts'
 import type { PolicyConfig, SourceRecord, SqliteStore } from '../store/index.ts'
+import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -42,6 +44,7 @@ export interface FamlrDaemonOptions {
   mcpCommand?: string
   mcpArgs?: string[]
   famlrBin?: string
+  authTokens?: BusAuthTokens
   detectInstalledDrivers?: () => ReadonlySet<DriverKind>
   blockedAlertChannel?: () => ChannelReference | undefined
   onDomainEvent?: (event: DomainEvent) => void
@@ -227,11 +230,13 @@ export class FamlrDaemon {
   private rerunRequested = false
   private started = false
   private signalHandlers?: { sigint: () => void, sigterm: () => void }
+  private authTokens?: BusAuthTokens
 
   readonly famlrHome: string
   readonly socketPath: string
   readonly dbPath: string
   readonly lockPath: string
+  readonly busTokenPath: string
 
   constructor(options: FamlrDaemonOptions = {}) {
     this.opts = options
@@ -239,6 +244,7 @@ export class FamlrDaemon {
     this.socketPath = options.socketPath ?? path.join(this.famlrHome, 'famlr.sock')
     this.dbPath = options.dbPath ?? path.join(this.famlrHome, 'state.db')
     this.lockPath = path.join(this.famlrHome, 'famlr.lock')
+    this.busTokenPath = path.join(this.famlrHome, 'runtime', 'bus.token')
     this.passIntervalMs = options.passIntervalMs ?? 2000
   }
 
@@ -285,11 +291,11 @@ export class FamlrDaemon {
     outbox: DurableOutbox
     getPolicy: () => PolicyConfig
   }): SessionManager {
+    const defaults = resolveDefaultBinaries()
     const host = this.opts.host ?? new HerdrHost({
       sessionName: this.opts.herdrSession,
       defaultCwd: this.opts.defaultCwd ?? this.famlrHome,
     })
-    const defaults = resolveDefaultBinaries()
     return new SessionManager({
       engine: arguments_.engineProxy,
       store: arguments_.store,
@@ -301,33 +307,55 @@ export class FamlrDaemon {
         codex: new CodexDriver(),
         agy: new AgyDriver(),
       },
+      ...this.resolveSessionManagerPathsAndBins(defaults),
+      getPolicy: arguments_.getPolicy,
+      mainBusToken: this.authTokens?.admin,
+      executorBusToken: this.authTokens?.executor,
+      detectInstalledDrivers: this.opts.detectInstalledDrivers,
+      blockedAlertChannel: this.opts.blockedAlertChannel ?? (() => this.resolveDefaultBlockedAlertChannel(arguments_.store, arguments_.getPolicy)),
+    })
+  }
+
+  private resolveSessionManagerPathsAndBins(defaults: ReturnType<typeof resolveDefaultBinaries>): {
+    wikiDir: string
+    famlrHome: string
+    runtimeDir: string
+    socketPath: string
+    defaultCwd: string
+    mcpCommand?: string
+    mcpArgs?: string[]
+    famlrBin?: string
+  } {
+    return {
       wikiDir: this.opts.wikiDir ?? path.join(this.famlrHome, 'wiki'),
       famlrHome: this.famlrHome,
       runtimeDir: path.join(this.famlrHome, 'runtime'),
       socketPath: this.socketPath,
       defaultCwd: this.opts.defaultCwd ?? this.famlrHome,
-      getPolicy: arguments_.getPolicy,
       mcpCommand: this.opts.mcpCommand ?? defaults.mcpCommand,
       mcpArgs: this.opts.mcpArgs ?? defaults.mcpArgs,
       famlrBin: this.opts.famlrBin ?? defaults.famlrBin,
-      detectInstalledDrivers: this.opts.detectInstalledDrivers,
-      blockedAlertChannel: this.opts.blockedAlertChannel ?? (() => {
-        const feishuSource = arguments_.store.sources.get('feishu')
-        if (!feishuSource || !feishuSource.enabled) {
-          return
-        }
-        const configOwner = typeof feishuSource.config?.ownerOpenId === 'string' ? feishuSource.config.ownerOpenId : ''
-        const ownerOpenId = configOwner === '' ? arguments_.getPolicy().ownerOpenId : configOwner
-        if (ownerOpenId === '') {
-          return
-        }
-        return {
-          source: 'feishu',
-          thread: { source: 'feishu', id: ownerOpenId },
-          meta: { ownerOpenId },
-        }
-      }),
-    })
+    }
+  }
+
+  private resolveDefaultBlockedAlertChannel(
+    store: SqliteStore,
+    getPolicy: () => PolicyConfig,
+  ): ChannelReference | undefined {
+    const feishuSource = store.sources.get('feishu')
+    if (!feishuSource || !feishuSource.enabled) {
+      return undefined
+    }
+    const configOwner = typeof feishuSource.config?.ownerOpenId === 'string' ? feishuSource.config.ownerOpenId : ''
+    const ownerOpenId = configOwner === '' ? getPolicy().ownerOpenId : configOwner
+    if (ownerOpenId === '') {
+      return undefined
+    }
+    return {
+      source: 'feishu',
+      thread: { source: 'feishu', id: ownerOpenId },
+      meta: { ownerOpenId },
+    }
   }
 
   private createEngine(arguments_: {
@@ -392,6 +420,7 @@ export class FamlrDaemon {
       policyView: getPolicyView,
       detectInstalledDrivers: this.opts.detectInstalledDrivers,
       unlinkStaleSocket: true,
+      authTokens: this.authTokens,
       onPolicyOrSourcesChanged: () => {
         logStderr('daemon', 'policy.reload', { revision: store.policyVersions.revision() })
         engineReference.policyChanged()
@@ -528,6 +557,7 @@ export class FamlrDaemon {
       // ignore
     }
     releaseLockFile(this.lockPath)
+    this.removeBusTokenFile()
   }
 
   private createEffectsQueue(store: SqliteStore): EffectsQueue {
@@ -594,6 +624,7 @@ export class FamlrDaemon {
       store,
       famlrHome: this.famlrHome,
       socketPath: this.socketPath,
+      busToken: this.authTokens?.admin,
     })
     this._supervisor = supervisor
 
@@ -608,6 +639,27 @@ export class FamlrDaemon {
     this._busServer = busServer
 
     return { sessionManager, busServer, supervisor }
+  }
+
+  private prepareBusAuthTokens(): void {
+    const tokens = this.opts.authTokens ?? {
+      admin: randomBytes(24).toString('hex'),
+      executor: randomBytes(24).toString('hex'),
+    }
+    this.authTokens = tokens
+    fs.mkdirSync(path.dirname(this.busTokenPath), { recursive: true })
+    fs.writeFileSync(this.busTokenPath, `${tokens.admin}\n`, { encoding: 'utf8', mode: 0o600 })
+    fs.chmodSync(this.busTokenPath, 0o600)
+  }
+
+  private removeBusTokenFile(): void {
+    this.authTokens = undefined
+    try {
+      fs.rmSync(this.busTokenPath, { force: true })
+    }
+    catch {
+      // ignore cleanup errors
+    }
   }
 
   get store(): SqliteStore {
@@ -634,6 +686,7 @@ export class FamlrDaemon {
     acquireLockFile(this.lockPath)
 
     try {
+      this.prepareBusAuthTokens()
       const store = openSqliteStore(this.dbPath)
       this._store = store
       const { sessionManager, busServer, supervisor } = await this.initializeSubsystems(store)
@@ -725,6 +778,7 @@ export class FamlrDaemon {
     this._busServer = undefined
 
     releaseLockFile(this.lockPath)
+    this.removeBusTokenFile()
     logStderr('daemon', 'shutdown.complete', { pid: process.pid })
   }
 }

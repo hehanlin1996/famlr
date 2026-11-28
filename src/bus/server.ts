@@ -15,7 +15,7 @@ import type {
 } from '../store/index.ts'
 import type { RpcRequest } from './protocol.ts'
 import { Buffer } from 'node:buffer'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, timingSafeEqual } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
@@ -50,6 +50,11 @@ function formatAvailableList(available: DriverKind[]): string {
   return available.length > 0 ? available.join(', ') : 'none'
 }
 
+export interface BusAuthTokens {
+  admin: string
+  executor: string
+}
+
 export interface BusServerOptions {
   store: SqliteStore
   outbox: DurableOutbox
@@ -58,9 +63,34 @@ export interface BusServerOptions {
   policyView?: () => PolicyView
   detectInstalledDrivers?: () => ReadonlySet<DriverKind>
   unlinkStaleSocket?: boolean
+  authTokens?: BusAuthTokens
   onPolicyOrSourcesChanged?: () => void
   onHookEvent?: (event: Record<string, unknown>) => Promise<unknown> | unknown
   onDaemonStatus?: () => Promise<unknown> | unknown
+}
+
+type BusAuthRole = 'admin' | 'executor'
+
+function isTokenMatch(a: string, b: string): boolean {
+  const bufferA = Buffer.from(a, 'utf8')
+  const bufferB = Buffer.from(b, 'utf8')
+  if (bufferA.length !== bufferB.length) {
+    return false
+  }
+  return timingSafeEqual(bufferA, bufferB)
+}
+
+const EXECUTOR_ALLOWED_RPC_METHODS = new Set<RpcRequest['method']>([
+  'report',
+  'ack',
+  'hookEvent',
+])
+
+function isExecutorAllowedRpc(rpcRequest: RpcRequest): boolean {
+  if (EXECUTOR_ALLOWED_RPC_METHODS.has(rpcRequest.method)) {
+    return true
+  }
+  return rpcRequest.method === 'subscription' && rpcRequest.action !== 'unsubscribe'
 }
 
 class HttpError extends Error {
@@ -482,8 +512,8 @@ export class BusServer {
     actor: Extract<RpcRequest, { method: 'policyAction' }>['actor'],
     ticketId: string,
   ): void {
-    if (!actor) {
-      return
+    if (!actor || actor.id.trim() === '' || actor.source.trim() === '') {
+      throw new HttpError(403, 'forbidden', 'actor is required to control this ticket')
     }
     const ticket = this.options.store.tickets.get(ticketId)
     if (!this.resolvePolicyView().canControlTicket(actor, ticket)) {
@@ -658,11 +688,45 @@ export class BusServer {
     sendJson(response, 500, { error: { code: 'internalError', message } })
   }
 
+  private resolveAuthRole(request: IncomingMessage): BusAuthRole {
+    const { authTokens } = this.options
+    if (!authTokens) {
+      return 'admin'
+    }
+    const header = request.headers.authorization
+    const match = typeof header === 'string' ? /^Bearer\s+(\S+)$/i.exec(header.trim()) : null
+    const token = match?.[1]
+    if (token === undefined || token === '') {
+      throw new HttpError(401, 'unauthorized', 'Missing or invalid bearer token')
+    }
+    if (isTokenMatch(token, authTokens.admin)) {
+      return 'admin'
+    }
+    if (isTokenMatch(token, authTokens.executor)) {
+      return 'executor'
+    }
+    throw new HttpError(401, 'unauthorized', 'Invalid bearer token')
+  }
+
+  private assertExecutorRouteAllowed(authRole: BusAuthRole, method: string, pathname: string): void {
+    if (authRole !== 'executor') {
+      return
+    }
+    if (method === 'POST' && (pathname === '/v1/rpc' || pathname === '/v1/hooks')) {
+      return
+    }
+    throw new HttpError(403, 'forbidden', `Executor token is not authorized for ${method} ${pathname}`)
+  }
+
   private async handlePostRoute(
-    pathname: string,
-    request: IncomingMessage,
-    response: ServerResponse,
+    context: {
+      pathname: string
+      request: IncomingMessage
+      response: ServerResponse
+      authRole: BusAuthRole
+    },
   ): Promise<boolean> {
+    const { pathname, request, response, authRole } = context
     if (pathname === '/v1/triggers') {
       await this.handlePostTriggers(request, response)
       return true
@@ -673,6 +737,9 @@ export class BusServer {
     }
     if (pathname === '/v1/rpc') {
       const rpcRequest = RpcRequestSchema.parse(await readJsonBody(request))
+      if (authRole === 'executor' && !isExecutorAllowedRpc(rpcRequest)) {
+        throw new HttpError(403, 'forbidden', `Executor token is not authorized for RPC method "${rpcRequest.method}"`)
+      }
       sendJson(response, 200, await this.dispatchRpc(rpcRequest))
       return true
     }
@@ -686,11 +753,14 @@ export class BusServer {
 
   private async handleRequest(request: IncomingMessage, response: ServerResponse): Promise<void> {
     try {
+      const authRole = this.resolveAuthRole(request)
       const method = request.method ?? 'GET'
       const url = new URL(request.url ?? '/', 'http://localhost')
       const pathname = url.pathname
 
-      if (method === 'POST' && await this.handlePostRoute(pathname, request, response)) {
+      this.assertExecutorRouteAllowed(authRole, method, pathname)
+
+      if (method === 'POST' && await this.handlePostRoute({ pathname, request, response, authRole })) {
         return
       }
 
@@ -727,6 +797,7 @@ export class BusServer {
       }
       onListening = (): void => {
         this.server.off('error', onError)
+        fs.chmodSync(socketPath, 0o600)
         this.socketPath = socketPath
         resolve()
       }

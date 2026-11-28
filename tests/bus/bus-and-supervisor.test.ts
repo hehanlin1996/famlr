@@ -46,6 +46,9 @@ function makeTestEnvironment() {
 
   const engine = new Engine({
     repo: store,
+    config: {
+      evalWindowMs: 10,
+    },
     policy: {
       sourceMode: s => getPolicyView().sourceMode(s),
       policyRevision: () => getPolicyView().policyRevision(),
@@ -102,6 +105,16 @@ describe('busServer, BusClient & SourceSupervisor', () => {
       kind: 'interval',
       command: '',
       schedule: '60000',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+
+    store.sources.save({
+      id: 'local',
+      title: 'Local',
+      kind: 'interval',
+      command: '',
       mode: 'auto',
       config: {},
       enabled: true,
@@ -195,6 +208,16 @@ describe('busServer, BusClient & SourceSupervisor', () => {
       policyView: getPolicyView,
       unlinkStaleSocket: true,
     })
+    store.sources.save({
+      id: 'local',
+      title: 'Local',
+      kind: 'interval',
+      command: '',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+
     await server.listen(socketPath)
 
     const probePath = path.join(directory, 'probe-ok.mjs')
@@ -293,6 +316,16 @@ await req('PUT', '/v1/sources/' + encodeURIComponent(sourceId) + '/cursor', { cu
       policyView: getPolicyView,
       unlinkStaleSocket: true,
     })
+    store.sources.save({
+      id: 'local',
+      title: 'Local',
+      kind: 'interval',
+      command: '',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+
     await server.listen(socketPath)
 
     const badProbePath = path.join(directory, 'probe-hang.mjs')
@@ -423,6 +456,16 @@ setInterval(() => {}, 10000);
       enabled: true,
     })
 
+    store.sources.save({
+      id: 'local',
+      title: 'Local',
+      kind: 'interval',
+      command: '',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+
     await server.listen(socketPath)
     cleanups.push(async () => {
       await server.close()
@@ -483,5 +526,149 @@ setInterval(() => {}, 10000);
     expect(currentPolicy.ownerOpenId).toBe('ou_keep')
     expect(currentPolicy.defaultMainDriver).toBe('agy')
     expect(Object.keys(currentPolicy.sourcePolicies).toSorted((a, b) => a.localeCompare(b))).toEqual(['feishu', 'github'])
+  })
+
+  it('sets 0o600 on socket, enforces bearer authTokens roles, and requires actor for stopTicket/retryTicket', async () => {
+    const { directory, socketPath, store, outbox, engine, getPolicyView } = makeTestEnvironment()
+    const server = new BusServer({
+      store,
+      outbox,
+      engine,
+      policyView: getPolicyView,
+      unlinkStaleSocket: true,
+      authTokens: {
+        admin: 'admin-secret-token',
+        executor: 'executor-secret-token',
+      },
+    })
+
+    store.sources.save({
+      id: 'local',
+      title: 'Local',
+      kind: 'interval',
+      command: '',
+      mode: 'auto',
+      config: {},
+      enabled: true,
+    })
+
+    await server.listen(socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      store.close()
+      fs.rmSync(directory, { recursive: true, force: true })
+      fs.rmSync(socketPath, { force: true })
+    })
+
+    expect(fs.statSync(socketPath).mode & 0o777).toBe(0o600)
+
+    const unauthClient = new BusClient(socketPath)
+    const executorClient = new BusClient(socketPath, { token: 'executor-secret-token' })
+    const adminClient = new BusClient(socketPath, { token: 'admin-secret-token' })
+
+    // Missing token -> 401
+    await expect(unauthClient.rpc({ method: 'query', target: 'tickets' })).rejects.toMatchObject({
+      statusCode: 401,
+      code: 'unauthorized',
+    })
+
+    // Seed a trigger + ticket as admin so executor RPCs can be exercised
+    const submitted = await adminClient.submitTrigger({
+      source: 'local',
+      threads: [{ source: 'local', id: 'auth-test' }],
+      actor: { source: 'local', id: 'owner-1' },
+      isOwner: true,
+      strength: 'explicit',
+      text: 'Do work',
+      channel: { source: 'local', thread: { source: 'local', id: 'auth-test' } },
+    })
+    await new Promise(resolve => setTimeout(resolve, 60))
+    engine.evaluateDue()
+    const decided = await adminClient.rpc<{ ticketId?: string }>({
+      method: 'route',
+      triggerId: submitted.id,
+      outcome: { kind: 'accept', title: 'Test auth', scope: 'local', slug: 'auth-work' },
+    })
+    const ticketId = decided.ticketId!
+
+    // Executor token -> 403 on privileged RPCs & non-RPC routes
+    await expect(executorClient.rpc({ method: 'route', triggerId: submitted.id, outcome: { kind: 'ignore' } })).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'forbidden',
+    })
+    await expect(executorClient.rpc({ method: 'configure', target: 'policy', policy: { paused: true } })).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'forbidden',
+    })
+    await expect(executorClient.rpc({ method: 'goals', action: 'list' })).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'forbidden',
+    })
+    await expect(executorClient.rpc({ method: 'query', target: 'tickets' })).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'forbidden',
+    })
+    await expect(executorClient.rpc({ method: 'subscription', action: 'unsubscribe', threadKey: 'local:auth-test' })).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'forbidden',
+    })
+    await expect(executorClient.submitTrigger({
+      source: 'local',
+      threads: [{ source: 'local', id: 'auth-test' }],
+      actor: { source: 'local', id: 'owner-1' },
+      strength: 'explicit',
+      text: 'Injected',
+    })).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'forbidden',
+    })
+
+    // Executor token -> 200 on ack, report, subscription(followForContext), hookEvent
+    const ackResult = await executorClient.rpc<{ acked: boolean }>({
+      method: 'ack',
+      ticketId,
+      triggerId: submitted.id,
+      text: 'On it',
+    })
+    expect(ackResult).toEqual({ acked: true })
+
+    const reportResult = await executorClient.rpc<{ id: string }>({
+      method: 'report',
+      ticketId,
+      report: { state: 'progress', summary: 'Halfway', at: new Date().toISOString() },
+    })
+    expect(reportResult.id).toBe(ticketId)
+
+    const followResult = await executorClient.rpc<{ followed: boolean }>({
+      method: 'subscription',
+      action: 'followForContext',
+      ticketId,
+      thread: { source: 'local', id: 'ctx-thread' },
+    })
+    expect(followResult).toEqual({ followed: true })
+
+    const hookResult = await executorClient.rpc<{ ok: boolean }>({
+      method: 'hookEvent',
+      event: { agentName: `worker-${ticketId}`, event: 'stop' },
+    })
+    expect(hookResult.ok).toBe(true)
+
+    // policyAction stopTicket/retryTicket rejects missing actor with 403
+    await expect(adminClient.rpc({
+      method: 'policyAction',
+      action: 'stopTicket',
+      ticketId,
+    })).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'forbidden',
+    })
+    await expect(adminClient.rpc({
+      method: 'policyAction',
+      action: 'retryTicket',
+      ticketId,
+    })).rejects.toMatchObject({
+      statusCode: 403,
+      code: 'forbidden',
+    })
   })
 })
