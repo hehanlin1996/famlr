@@ -102,8 +102,8 @@ node dist/cli/main.js init --owner-open-id <ou_xxx>
 # 如需启用飞书通道：
 # node dist/cli/main.js init --owner-open-id <ou_xxx> --enable-feishu [--lark-profile <profile>]
 
-# 4. 启动后台守护进程
-node dist/cli/main.js daemon start
+# 4. 一键后台启动守护进程与 Web 控制台
+node dist/cli/main.js start
 
 # 5. 发送消息
 node dist/cli/main.js send "记住我喜欢先看结论，再看原因。" --thread chat-1
@@ -118,19 +118,23 @@ node dist/cli/main.js attach main
 
 ## CLI 与环境变量
 
-| 命令                                                                                 | 说明                                                |
-| ------------------------------------------------------------------------------------ | --------------------------------------------------- |
-| `famlr init [--owner-open-id <ou_xxx>] [--enable-feishu] [--lark-profile <profile>]` | 初始化数据目录、Git 化 `wiki/` 与 `state.db`        |
-| `famlr doctor [--json]`                                                              | 检查核心运行时依赖、Agent Driver 与守护进程状态     |
-| `famlr daemon <start [--foreground] \| stop \| restart \| status>`                   | 管理 `famlr` 守护进程                               |
-| `famlr send "<message>" [--thread <id>] [--wait \| --no-wait] [--timeout <ms>]`      | 发送本地消息并可选等待回复                          |
-| `famlr tickets [list \| show <id> \| stop <id> \| retry <id>]`                       | 查看或控制后台工单                                  |
-| `famlr sources [list \| show <id> \| logs <id> \| enable <id> \| disable <id>]`      | 管理与查看事件源                                    |
-| `famlr policy [show \| pause \| resume \| history \| rollback <rev>]`                | 查看、暂停/恢复或回滚策略版本                       |
-| `famlr trace [<id>] [--limit <n>] [--json]`                                          | 查看评估、工单与 Driver 链路追踪                    |
-| `famlr logs [<target>] [--lines <n>] [-f \| --follow]`                               | 查看守护进程或事件源日志                            |
-| `famlr web [--host <addr>] [--port <port>]`                                          | 启动本地 Web 控制台（默认 `http://127.0.0.1:4310`） |
-| `famlr attach [main \| <ticket-id>]`                                                 | 实时接入运行中的 `Herdr` Agent 终端                 |
+| 命令                                                                                            | 说明                                                |
+| ----------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| `famlr init [--owner-open-id <ou_xxx>] [--enable-feishu] [--lark-profile <profile>]`            | 初始化数据目录、Git 化 `wiki/` 与 `state.db`        |
+| `famlr doctor [--json]`                                                                         | 检查核心运行时依赖、Agent Driver 与守护进程状态     |
+| `famlr start [--host <addr>] [--port <port>] [--no-web]`                                        | 后台一键启动 `daemon` 与 `web`                      |
+| `famlr stop`                                                                                    | 停止 `web` 与 `daemon`                              |
+| `famlr restart [--host <addr>] [--port <port>] [--no-web]`                                      | 重启 `daemon` 与 `web`（保留之前的 host/port）      |
+| `famlr status`                                                                                  | 查看 `daemon` 与 `web` 统一状态                     |
+| `famlr daemon <start [--foreground] \| stop \| restart \| status>`                              | 管理 `famlr` 守护进程                               |
+| `famlr send "<message>" [--thread <id>] [--wait \| --no-wait] [--timeout <ms>]`                 | 发送本地消息并可选等待回复                          |
+| `famlr tickets [list \| show <id> \| stop <id> \| retry <id>]`                                  | 查看或控制后台工单                                  |
+| `famlr sources [list \| show <id> \| logs <id> \| enable <id> \| disable <id>]`                 | 管理与查看事件源                                    |
+| `famlr policy [show \| pause \| resume \| history \| rollback <rev>]`                           | 查看、暂停/恢复或回滚策略版本                       |
+| `famlr trace [<id>] [--limit <n>] [--json]`                                                     | 查看评估、工单与 Driver 链路追踪                    |
+| `famlr logs [<target>] [--lines <n>] [-f \| --follow]`                                          | 查看守护进程或事件源日志                            |
+| `famlr web [start [--foreground] \| stop \| restart \| status] [--host <addr>] [--port <port>]` | 管理本地 Web 控制台（默认 `http://127.0.0.1:4310`） |
+| `famlr attach [main \| <ticket-id>]`                                                            | 实时接入运行中的 `Herdr` Agent 终端                 |
 
 常用环境变量：
 
@@ -145,9 +149,10 @@ node dist/cli/main.js attach main
 ```text
 ~/.famlr/
 ├── famlr.lock          # 守护进程单实例排他锁
+├── web.lock            # Web 控制台锁文件（pid、host、port、url）
 ├── famlr.sock          # 本地 Unix Domain Socket 总线
 ├── state.db            # SQLite WAL 状态库（triggers、tickets、outbox、策略版本等）
-├── logs/               # daemon.log 与 sources/<id>.log
+├── logs/               # daemon.log、web.log 与 sources/<id>.log
 ├── runtime/            # 自动生成的会话级 MCP 配置、Prompt 与 Hook 脚本
 ├── wiki/               # Git 托管的 Personal Wiki（IDENTITY.md、USER.md、MEMORY.md、memory/、wiki/）
 ├── sources/            # Agent 自编写的监控探针脚本

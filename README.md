@@ -102,8 +102,8 @@ node dist/cli/main.js init --owner-open-id <ou_xxx>
 # With Feishu enabled:
 # node dist/cli/main.js init --owner-open-id <ou_xxx> --enable-feishu [--lark-profile <profile>]
 
-# 4. Start the background daemon
-node dist/cli/main.js daemon start
+# 4. Start the background daemon and Web Dashboard
+node dist/cli/main.js start
 
 # 5. Send a message
 node dist/cli/main.js send "Remember that I prefer concise conclusions first." --thread chat-1
@@ -118,19 +118,23 @@ node dist/cli/main.js attach main
 
 ## CLI & Environment Variables
 
-| Command                                                                              | Description                                                   |
-| ------------------------------------------------------------------------------------ | ------------------------------------------------------------- |
-| `famlr init [--owner-open-id <ou_xxx>] [--enable-feishu] [--lark-profile <profile>]` | Initialize home directory, Git-backed `wiki/`, and `state.db` |
-| `famlr doctor [--json]`                                                              | Check core runtime dependencies, agent drivers, and daemon    |
-| `famlr daemon <start [--foreground] \| stop \| restart \| status>`                   | Manage the `famlr` daemon process                             |
-| `famlr send "<message>" [--thread <id>] [--wait \| --no-wait] [--timeout <ms>]`      | Send a local trigger and optionally wait for replies          |
-| `famlr tickets [list \| show <id> \| stop <id> \| retry <id>]`                       | Inspect or control background tickets                         |
-| `famlr sources [list \| show <id> \| logs <id> \| enable <id> \| disable <id>]`      | Manage event sources                                          |
-| `famlr policy [show \| pause \| resume \| history \| rollback <rev>]`                | View, pause/resume, or roll back policy revisions             |
-| `famlr trace [<id>] [--limit <n>] [--json]`                                          | Inspect evaluation, ticket, and driver trace timeline         |
-| `famlr logs [<target>] [--lines <n>] [-f \| --follow]`                               | View daemon or source logs                                    |
-| `famlr web [--host <addr>] [--port <port>]`                                          | Start local Web Dashboard (`http://127.0.0.1:4310`)           |
-| `famlr attach [main \| <ticket-id>]`                                                 | Attach interactively to a running `Herdr` agent pane          |
+| Command                                                                                         | Description                                                   |
+| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| `famlr init [--owner-open-id <ou_xxx>] [--enable-feishu] [--lark-profile <profile>]`            | Initialize home directory, Git-backed `wiki/`, and `state.db` |
+| `famlr doctor [--json]`                                                                         | Check core runtime dependencies, agent drivers, and daemon    |
+| `famlr start [--host <addr>] [--port <port>] [--no-web]`                                        | Start `daemon` and `web` in background                        |
+| `famlr stop`                                                                                    | Stop `web` and `daemon`                                       |
+| `famlr restart [--host <addr>] [--port <port>] [--no-web]`                                      | Restart `daemon` and `web` (preserving prior host/port)       |
+| `famlr status`                                                                                  | Show unified `daemon` and `web` status                        |
+| `famlr daemon <start [--foreground] \| stop \| restart \| status>`                              | Manage the `famlr` daemon process                             |
+| `famlr send "<message>" [--thread <id>] [--wait \| --no-wait] [--timeout <ms>]`                 | Send a local trigger and optionally wait for replies          |
+| `famlr tickets [list \| show <id> \| stop <id> \| retry <id>]`                                  | Inspect or control background tickets                         |
+| `famlr sources [list \| show <id> \| logs <id> \| enable <id> \| disable <id>]`                 | Manage event sources                                          |
+| `famlr policy [show \| pause \| resume \| history \| rollback <rev>]`                           | View, pause/resume, or roll back policy revisions             |
+| `famlr trace [<id>] [--limit <n>] [--json]`                                                     | Inspect evaluation, ticket, and driver trace timeline         |
+| `famlr logs [<target>] [--lines <n>] [-f \| --follow]`                                          | View daemon or source logs                                    |
+| `famlr web [start [--foreground] \| stop \| restart \| status] [--host <addr>] [--port <port>]` | Manage local Web Dashboard (`http://127.0.0.1:4310`)          |
+| `famlr attach [main \| <ticket-id>]`                                                            | Attach interactively to a running `Herdr` agent pane          |
 
 Environment variables:
 
@@ -145,9 +149,10 @@ Environment variables:
 ```text
 ~/.famlr/
 ├── famlr.lock          # Single-instance daemon lockfile
+├── web.lock            # Web dashboard lockfile (pid, host, port, url)
 ├── famlr.sock          # Local Unix domain socket bus
 ├── state.db            # SQLite WAL state store (triggers, tickets, outbox, policy versions)
-├── logs/               # daemon.log & sources/<id>.log
+├── logs/               # daemon.log, web.log & sources/<id>.log
 ├── runtime/            # Generated per-session MCP configs, prompts, and hook scripts
 ├── wiki/               # Git-backed Personal Wiki (IDENTITY.md, USER.md, MEMORY.md, memory/, wiki/)
 ├── sources/            # Custom monitoring probes
