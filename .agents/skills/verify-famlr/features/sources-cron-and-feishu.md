@@ -5,8 +5,9 @@ Sources, cron, and Feishu lets a user list, inspect, enable, disable, and view l
 ## Sub-features
 
 - `sources-cli` lists, shows, enables, disables, and reads logs for registered sources.
-- `feishu-l3a-automated` drives the real `famlr internal source-feishu` process with a mock `lark-cli` shim, verifying ready handshake, owner trigger ingestion, and bot self-echo filtering.
+- `feishu-l3a-automated` drives the real `famlr internal source-feishu` process with a mock `lark-cli` shim, verifying ready handshake, owner text + `<20MB` pre-downloaded image (`cwd` isolated) + `>=20MB` `pendingDownload` file ingestion, and bot self-echo filtering.
 - `feishu-l3b-manual` verifies real Feishu client messaging, emoji reactions (`OnIt`/`DONE`), and owner-only card callbacks on demand.
+- `cron-probe-and-retention` gates scheduled `cron` jobs via 0-token `probeCommand` and prunes expired attachments during `memory-upkeep`.
 
 ## How to get to it (user POV)
 
@@ -20,7 +21,7 @@ Preconditions:
 - `verify-famlr.sh launch` and `doctor` have succeeded.
 
 - **Run L3a automated Feishu smoke.** Execute `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l3a-feishu --env "$VERIFY_ENV_FILE"`. Exit code is `0` and stdout prints `SMOKE_L3A_FEISHU_OK`.
-- **Inspect L3a proof.** Check `$EVIDENCE_DIR/l3a/feishu-source.log` for `[feishu] ws.ready` and `$EVIDENCE_DIR/l3a/feishu-triggers.json` for `l3a feishu smoke` (owner) and absence of `bot self echo`.
+- **Inspect L3a proof.** Check `$EVIDENCE_DIR/l3a/feishu-source.log` for `[feishu] ws.ready` and `$EVIDENCE_DIR/l3a/feishu-triggers.json` for `l3a feishu smoke` (owner), pre-downloaded `img_l3a_1` (`localPath`), `file_l3a_big_1` (`pendingDownload: true`), and absence of `bot self echo`.
 - **Optional L3b manual real Feishu check.** Only when modifying real Feishu OpenAPI / `lark-cli` integration: initialize an isolated home with `--enable-feishu --owner-open-id <your_open_id>`, start daemon, send a DM to the bot in Feishu, verify reply + reactions + `famlr --home "$FAMLR_HOME" sources logs feishu`, then run `cleanup`.
 
 ## Gotchas
