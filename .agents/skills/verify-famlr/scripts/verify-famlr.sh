@@ -15,6 +15,7 @@ Subcommands:
   smoke-l1           Run 0-token L1 compiled CLI + Bus + famlr-mcp stdio JSON-RPC + retention smoke
   smoke-l3a-feishu   Run automated Feishu source smoke with a temporary mock lark-cli shim
   smoke-v05-goals    Run 0-token v0.5 Goal, probeCommand, and cascade-closeout smoke
+  smoke-docker-install Run bare ubuntu:24.04 Docker full-isolation installer verification
   capture-evidence   Snapshot daemon.log, trace, CLI views, and state.db into EVIDENCE_DIR
   cleanup            Stop isolated daemon & Herdr session, delete temp dirs, preserve EVIDENCE_DIR
 EOF
@@ -553,6 +554,7 @@ case "$subcommand" in
   smoke-l1) cmd_smoke_l1 ;;
   smoke-l3a-feishu) cmd_smoke_l3a_feishu ;;
   smoke-v05-goals) cmd_smoke_v05_goals ;;
+  smoke-docker-install) bash "$REPO_ROOT/scripts/verify-docker-install.sh" --cleanup ;;
   capture-evidence) cmd_capture_evidence ;;
   cleanup) cmd_cleanup ;;
   -h|--help|help) usage ;;

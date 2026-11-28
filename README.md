@@ -74,23 +74,41 @@ flowchart TB
 
 ## Quick Start
 
+### One-Click Install (Recommended)
+
+```bash
+# Remote install (auto-installs Node >= 24, pnpm, herdr, and famlr/famlr-mcp shims)
+curl -fsSL https://raw.githubusercontent.com/hehanlin1996/famlr/master/scripts/install.sh | bash
+
+# Or from a local checkout
+./scripts/install.sh
+
+# Verify runtime dependencies and workspace status
+famlr doctor
+```
+
+### Manual / From Source
+
 ```bash
 # 1. Install dependencies and build dist/cli/main.js & dist/mcp/bin.js
 pnpm install
 pnpm build
 
-# 2. Initialize ~/.famlr (or pass --home <dir>)
+# 2. Verify dependencies
+node dist/cli/main.js doctor
+
+# 3. Initialize ~/.famlr (or pass --home <dir>)
 node dist/cli/main.js init --owner-open-id <ou_xxx>
 # With Feishu enabled:
 # node dist/cli/main.js init --owner-open-id <ou_xxx> --enable-feishu [--lark-profile <profile>]
 
-# 3. Start the background daemon
+# 4. Start the background daemon
 node dist/cli/main.js daemon start
 
-# 4. Send a message
+# 5. Send a message
 node dist/cli/main.js send "Remember that I prefer concise conclusions first." --thread chat-1
 
-# 5. Inspect tickets, traces, or attach to a live agent pane
+# 6. Inspect tickets, traces, or attach to a live agent pane
 node dist/cli/main.js tickets list
 node dist/cli/main.js trace
 node dist/cli/main.js attach main
@@ -103,6 +121,7 @@ node dist/cli/main.js attach main
 | Command                                                                              | Description                                                   |
 | ------------------------------------------------------------------------------------ | ------------------------------------------------------------- |
 | `famlr init [--owner-open-id <ou_xxx>] [--enable-feishu] [--lark-profile <profile>]` | Initialize home directory, Git-backed `wiki/`, and `state.db` |
+| `famlr doctor [--json]`                                                              | Check core runtime dependencies, agent drivers, and daemon    |
 | `famlr daemon <start [--foreground] \| stop \| restart \| status>`                   | Manage the `famlr` daemon process                             |
 | `famlr send "<message>" [--thread <id>] [--wait \| --no-wait] [--timeout <ms>]`      | Send a local trigger and optionally wait for replies          |
 | `famlr tickets [list \| show <id> \| stop <id> \| retry <id>]`                       | Inspect or control background tickets                         |

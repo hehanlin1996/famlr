@@ -1,4 +1,6 @@
 export { resolveFamlrHome, resolveSocketPath } from '../../shared/runtime.ts'
+export { formatDoctorReport, runDoctor, runDoctorCommand } from './doctor.ts'
+export type { DoctorCheckResult, DoctorEnvironment, DoctorReport } from './doctor.ts'
 export { runInternalCommand } from './internal.ts'
 export {
   attachAgent,

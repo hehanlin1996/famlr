@@ -26,6 +26,7 @@ Preconditions:
 - **Run L1 smoke.** Execute `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l1 --env "$VERIFY_ENV_FILE"`. Exit code is `0` and stdout prints `SMOKE_L1_OK`.
 - **Verify daemon restart and attachment pruning.** Inspect `$EVIDENCE_DIR/l1/daemon-status-after-restart.json` (`"running": true` and live PID) and confirm `attachments/2000-01-01` was pruned while today's attachment remains.
 - **Verify MCP handshake and tool list.** Inspect `$EVIDENCE_DIR/l1/mcp-tools.jsonl`. Both `"id":1` (`initialize`) and `"id":3` (`tools/list` containing `famlr_route` and `famlr_goal`) are present.
+- **Verify bare-OS installer (Docker).** Run `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-docker-install` to confirm `scripts/install.sh` bootstraps Node 24, `pnpm`, `herdr`, and `famlr` shims on a clean `ubuntu:24.04` image (`DOCKER_INSTALL_VERIFY_OK`).
 - **Capture snapshot.** Run `.agents/skills/verify-famlr/scripts/verify-famlr.sh capture-evidence --env "$VERIFY_ENV_FILE"`. `$EVIDENCE_DIR/snapshot/state-summary.json` confirms `versions >= 1`, `sources >= 3`, and `goals >= 0`.
 
 ## Gotchas
