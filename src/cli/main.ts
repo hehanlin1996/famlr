@@ -17,6 +17,7 @@ import {
   policyRollback,
   policyShow,
   resolveFamlrHome,
+  runDoctorCommand,
   runInternalCommand,
   runLogsCommand,
   runSendCommand,
@@ -40,6 +41,7 @@ Usage:
 
 Commands:
   init [--owner-open-id <ou_xxx>] [--enable-feishu] [--lark-profile <profile>]
+  doctor [--json]
   daemon <start [--foreground] | stop | restart | status>
   send "<message>" [--thread <id>] [--wait | --no-wait] [--timeout <ms>]
   tickets [list | show <id> | stop <id> | retry <id>]
@@ -331,6 +333,10 @@ type CommandHandler = (famlrHome: string, sub: string | undefined, tail: string[
 
 const COMMAND_HANDLERS: Record<string, CommandHandler> = {
   init: handleInitCommand,
+  doctor: async (famlrHome, sub, tail) => {
+    const arguments_ = [sub, ...tail].filter((x): x is string => Boolean(x))
+    return runDoctorCommand({ famlrHome, json: arguments_.includes('--json') })
+  },
   daemon: handleDaemonCommand,
   send: handleSendCommand,
   tickets: handleTicketsCommand,

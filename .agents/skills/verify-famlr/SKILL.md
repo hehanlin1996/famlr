@@ -83,6 +83,12 @@ Read [`features/README.md`](./features/README.md) first, then follow the matchin
   ```
   Creates a `Goal` via `famlr-mcp` (`famlr_goal`), seeds `SILENT` and hitting `probeCommand` cron jobs, runs `famlr internal source-cron`, verifies 0-token suppression vs `[Probe output]` trigger, and tests `famlr goals close --cancel` cascade.
 
+- **Docker Full-Isolation Install Smoke (bare `ubuntu:24.04`):**
+  ```bash
+  .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-docker-install
+  ```
+  Builds a clean `ubuntu:24.04` container with zero pre-installed `node`, `pnpm`, `herdr`, or `git`, runs `scripts/install.sh --from-local /src --non-interactive`, and verifies `famlr doctor --json`, `init`, `daemon start/status/stop`, CLI commands, and `famlr-mcp` stdio JSON-RPC in a fresh login shell (`DOCKER_INSTALL_VERIFY_OK`).
+
 - **L3b — Manual Real Feishu Bot (on-demand only):**
   Used only when changing real Feishu OpenAPI / `lark-cli` integration; see [`features/sources-cron-and-feishu.md`](./features/sources-cron-and-feishu.md).
 
@@ -119,5 +125,6 @@ Always run `cleanup` after verification (including after any failed attempt):
 | `smoke-l1 --env <file>` | Run 0-token L1 CLI, policy, sources, goals list, 7-day attachment pruning, and `famlr-mcp` stdio JSON-RPC suite |
 | `smoke-l3a-feishu --env <file>` | Run automated `source-feishu` text, `<20MB`/`>=20MB` media, & self-echo filter smoke with mock `lark-cli` |
 | `smoke-v05-goals --env <file>` | Run 0-token `famlr_goal` MCP create, `probeCommand` silent/hit gate, & `famlr goals close` cascade smoke |
+| `smoke-docker-install` | Run bare `ubuntu:24.04` Docker full-isolation install & login-shell verification (`scripts/verify-docker-install.sh --cleanup`) |
 | `capture-evidence --env <file>` | Snapshot logs, trace, CLI views, and `state.db` summary to `$EVIDENCE_DIR/snapshot/` |
 | `cleanup --env <file>` | Stop isolated daemon & Herdr session, delete scratch dirs, preserve `$EVIDENCE_DIR` |
