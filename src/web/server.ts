@@ -49,18 +49,19 @@ interface RouteContext {
   herdrSession?: string
 }
 
-const STATIC_ASSETS: Record<string, { file: string, contentType: string }> = {
-  '/': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
-  '/index.html': { file: 'index.html', contentType: 'text/html; charset=utf-8' },
-  '/styles.css': { file: 'styles.css', contentType: 'text/css; charset=utf-8' },
-  '/i18n.js': { file: 'i18n.js', contentType: 'application/javascript; charset=utf-8' },
-  '/app.js': { file: 'app.js', contentType: 'application/javascript; charset=utf-8' },
+const STATIC_MIME_TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
 }
 
 export function findWebAssetDirectory(): string | undefined {
   let directory = import.meta.dirname
   for (let index = 0; index < 5; index += 1) {
-    const candidate = path.join(directory, 'web')
+    const candidate = path.join(directory, 'dist', 'web')
     if (fs.existsSync(path.join(candidate, 'index.html'))) {
       return candidate
     }
@@ -70,7 +71,7 @@ export function findWebAssetDirectory(): string | undefined {
     }
     directory = parent
   }
-  const cwdCandidate = path.resolve(process.cwd(), 'web')
+  const cwdCandidate = path.resolve(process.cwd(), 'dist', 'web')
   return fs.existsSync(path.join(cwdCandidate, 'index.html')) ? cwdCandidate : undefined
 }
 
@@ -79,18 +80,22 @@ function isStaticAssetServed(
   pathname: string,
   response: http.ServerResponse,
 ): boolean {
-  const asset = Object.hasOwn(STATIC_ASSETS, pathname) ? STATIC_ASSETS[pathname] : undefined
-  if (!asset) {
+  const relativePath = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '')
+  if (relativePath === '') {
     return false
   }
-  const filePath = path.join(webDirectory, asset.file)
-  if (!fs.existsSync(filePath)) {
-    sendJson(response, 404, { error: { code: 'notFound', message: `Missing asset: ${asset.file}` } })
-    return true
+  const resolvedRoot = path.resolve(webDirectory)
+  const filePath = path.resolve(resolvedRoot, relativePath)
+  if (!filePath.startsWith(`${resolvedRoot}${path.sep}`)) {
+    return false
+  }
+  const contentType = STATIC_MIME_TYPES[path.extname(filePath)]
+  if (!contentType || !fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+    return false
   }
   const content = fs.readFileSync(filePath)
   response.writeHead(200, {
-    'content-type': asset.contentType,
+    'content-type': contentType,
     'content-length': content.length,
     'cache-control': 'no-cache',
   })

@@ -28,7 +28,17 @@ describe('famlr web server', () => {
     await daemon.start()
     cleanups.push(async () => daemon.stop())
 
-    const web = await startWebServer({ famlrHome: temporaryDirectory, host: '127.0.0.1', port: 0 })
+    const webDirectory = path.join(temporaryDirectory, 'web-dist')
+    fs.mkdirSync(path.join(webDirectory, 'assets'), { recursive: true })
+    fs.writeFileSync(
+      path.join(webDirectory, 'index.html'),
+      '<!doctype html><html><head><link rel="stylesheet" href="/assets/index-test.css" /></head><body><div id="root">famlr</div><script type="module" src="/assets/index-test.js"></script></body></html>',
+      'utf8',
+    )
+    fs.writeFileSync(path.join(webDirectory, 'assets', 'index-test.js'), 'console.log("famlr-react");\n', 'utf8')
+    fs.writeFileSync(path.join(webDirectory, 'assets', 'index-test.css'), 'body { margin: 0; }\n', 'utf8')
+
+    const web = await startWebServer({ famlrHome: temporaryDirectory, host: '127.0.0.1', port: 0, webDir: webDirectory })
     cleanups.push(async () => web.close())
 
     // 1. Static assets
@@ -38,11 +48,17 @@ describe('famlr web server', () => {
     const htmlBody = await htmlResponse.text()
     expect(htmlBody).toContain('famlr')
 
-    const i18nResponse = await fetch(`${web.url}/i18n.js`)
-    expect(i18nResponse.status).toBe(200)
-    expect(i18nResponse.headers.get('content-type')).toContain('application/javascript')
-    const i18nBody = await i18nResponse.text()
-    expect(i18nBody).toContain('zh-CN')
+    const jsResponse = await fetch(`${web.url}/assets/index-test.js`)
+    expect(jsResponse.status).toBe(200)
+    expect(jsResponse.headers.get('content-type')).toContain('application/javascript')
+    expect(await jsResponse.text()).toContain('famlr-react')
+
+    const cssResponse = await fetch(`${web.url}/assets/index-test.css`)
+    expect(cssResponse.status).toBe(200)
+    expect(cssResponse.headers.get('content-type')).toContain('text/css')
+
+    const missingResponse = await fetch(`${web.url}/nope-missing`)
+    expect(missingResponse.status).toBe(404)
 
     // 2. GET /api/overview
     const overviewResponse = await fetch(`${web.url}/api/overview`)
