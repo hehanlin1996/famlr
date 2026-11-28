@@ -1249,4 +1249,122 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       }
     }
   })
+
+  it('queues follow-up input when pane state is unknown during an active turn and flushes on stop', async () => {
+    const { engine, manager } = createHarness()
+    const trig1 = makeTrigger('trg_unknown_active', 'Initial task')
+    engine.receive(trig1)
+    const dec = engine.decide(trig1.id, {
+      kind: 'accept',
+      title: 'Unknown state task',
+      scope: 'Do work',
+    })
+    const ticketId = dec.ticketId!
+    await effects.drain()
+
+    const workerName = `worker-${ticketId}`
+    expect(host.submittedPrompts.filter(p => p.agentName === workerName)).toHaveLength(1)
+
+    host.setAgentState(workerName, 'unknown')
+
+    const followUpTrigger = makeTrigger('trg_unknown_followup', 'Focus on flow.event.gateway', {
+      threadId: 'oc_thread_trg_unknown_active',
+    })
+    engine.receive(followUpTrigger)
+    await effects.drain()
+
+    // Should be queued while active turn is in progress, not submitted into the active turn
+    expect(host.submittedPrompts.filter(p => p.agentName === workerName)).toHaveLength(1)
+
+    host.setAgentState(workerName, 'idle')
+    await manager.onHookEvent({ agentName: workerName, event: 'stop' })
+
+    const workerPrompts = host.submittedPrompts.filter(p => p.agentName === workerName)
+    expect(workerPrompts).toHaveLength(2)
+    expect(workerPrompts[1]?.text).toContain('Focus on flow.event.gateway')
+  })
+
+  it('recycles idle famlr-main pane immediately when defaultMainModel changes', async () => {
+    policy = PolicyConfigSchema.parse({
+      ...policy,
+      defaultMainDriver: 'agy',
+      defaultMainModel: 'gemini-3.8-flash-medium',
+    })
+    const { engine, manager } = createHarness()
+
+    const trg1 = makeTrigger('trg_main_recycle_1', 'First message')
+    engine.receive(trg1)
+    nowMs += 100
+    engine.evaluateDue()
+    await effects.drain()
+
+    const firstPaneId = host.panes.get('famlr-main')?.paneId
+    expect(firstPaneId).toBeDefined()
+    expect(host.specs.get('famlr-main')?.args).toContain('gemini-3.8-flash-medium')
+
+    host.setAgentState('famlr-main', 'idle')
+    await manager.onHookEvent({ agentName: 'famlr-main', event: 'stop' })
+
+    policy = PolicyConfigSchema.parse({
+      ...policy,
+      defaultMainDriver: 'agy',
+      defaultMainModel: 'gemini-4-hydrogen-medium',
+    })
+    await manager.syncMainPolicy()
+
+    expect(host.closedPanes).toContain(firstPaneId)
+    expect(host.panes.get('famlr-main')).toBeUndefined()
+
+    const trg2 = makeTrigger('trg_main_recycle_2', 'Second message')
+    engine.receive(trg2)
+    nowMs += 100
+    engine.evaluateDue()
+    await effects.drain()
+
+    expect(host.specs.get('famlr-main')?.args).toContain('gemini-4-hydrogen-medium')
+    expect(host.panes.get('famlr-main')?.paneId).not.toBe(firstPaneId)
+  })
+
+  it('defers recycling working famlr-main pane until turn ends and respawns with new model', async () => {
+    policy = PolicyConfigSchema.parse({
+      ...policy,
+      defaultMainDriver: 'agy',
+      defaultMainModel: 'gemini-3.8-flash-medium',
+    })
+    const { engine, manager } = createHarness()
+
+    const trg1 = makeTrigger('trg_main_defer_1', 'Switch yourself to hydrogen')
+    engine.receive(trg1)
+    nowMs += 100
+    engine.evaluateDue()
+    await effects.drain()
+
+    const firstPaneId = host.panes.get('famlr-main')?.paneId
+    expect(firstPaneId).toBeDefined()
+    expect(host.panes.get('famlr-main')?.state).toBe('working')
+
+    policy = PolicyConfigSchema.parse({
+      ...policy,
+      defaultMainDriver: 'agy',
+      defaultMainModel: 'gemini-4-hydrogen-medium',
+    })
+    await manager.syncMainPolicy()
+
+    // Must not kill the active turn while working
+    expect(host.closedPanes).not.toContain(firstPaneId)
+
+    host.setAgentState('famlr-main', 'idle')
+    await manager.onHookEvent({ agentName: 'famlr-main', event: 'stop' })
+
+    expect(host.closedPanes).toContain(firstPaneId)
+    expect(host.panes.get('famlr-main')).toBeUndefined()
+
+    const trg2 = makeTrigger('trg_main_defer_2', 'Next message after switch')
+    engine.receive(trg2)
+    nowMs += 100
+    engine.evaluateDue()
+    await effects.drain()
+
+    expect(host.specs.get('famlr-main')?.args).toContain('gemini-4-hydrogen-medium')
+  })
 })

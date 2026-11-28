@@ -40,6 +40,6 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 - [Init, Daemon, and MCP](./init-daemon-mcp.md) covers isolated `init`, `daemon` lifecycle, `famlr-mcp` stdio JSON-RPC, and `trace`/`logs`.
 - [Direct Chat and Wiki](./direct-chat-and-wiki.md) covers `famlr send` direct replies, `wiki/USER.md` persistence, and zero-ticket guarantee.
-- [Ticket, Worker, and Drivers](./ticket-worker-and-drivers.md) covers background `Ticket` creation, non-blocking concurrent chat, worker isolation, and `v0.4` driver routing/observability.
+- [Ticket, Worker, and Drivers](./ticket-worker-and-drivers.md) covers background `Ticket` creation, mid-turn follow-up queueing and delivery, non-blocking concurrent chat, worker isolation, and `v0.4` driver routing/observability.
 - [Restart Recovery and Policy Gates](./restart-recovery-and-policy-gates.md) covers `daemon restart` reconciliation and `policy pause/resume/rollback` gating.
 - [Sources, Cron, and Feishu](./sources-cron-and-feishu.md) covers `sources` management, `cron` / custom probe triggers, L3a automated `source-feishu` smoke, and L3b manual checklist.

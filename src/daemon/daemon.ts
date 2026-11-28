@@ -361,6 +361,7 @@ export class FamlrDaemon {
         logStderr('daemon', 'policy.reload', { revision: store.policyVersions.revision() })
         engineReference.policyChanged()
         supervisor.sync()
+        void sessionManager.syncMainPolicy().catch(() => {})
         this.scheduleImmediatePass()
       },
       onHookEvent: async (event) => {
@@ -402,6 +403,7 @@ export class FamlrDaemon {
   }): Promise<void> {
     this.runCrashRecoverySweep(arguments_.store)
     await arguments_.sessionManager.reconcileInterruptedAssignments()
+    await arguments_.sessionManager.syncMainPolicy()
 
     await arguments_.busServer.listen(this.socketPath)
     arguments_.supervisor.start()
