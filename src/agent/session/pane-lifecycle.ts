@@ -134,6 +134,15 @@ export class PaneLifecycle {
     this.persistAgentSessionId(ticketId, infoSessionId)
   }
 
+  syncObservedSessionId(ticketId: string, infoSessionId: string | undefined): void {
+    if (infoSessionId === undefined || infoSessionId === '') {
+      return
+    }
+    const ticket = this.opts.store.tickets.get(ticketId)
+    const latest = ticket ? latestAssignment(ticket) : undefined
+    this.maybePersistInfoSession(ticketId, infoSessionId, latest?.sessionId)
+  }
+
   async closeMainPaneIfIdle(info: PaneInfo): Promise<boolean> {
     if (info.state === 'working' || info.state === 'blocked') {
       this.mainRecyclePending = true
@@ -195,7 +204,7 @@ export class PaneLifecycle {
     fs.mkdirSync(this.opts.wikiDir, { recursive: true })
     const policy = this.opts.getPolicy()
     const driver = this.getDriver(policy.defaultMainDriver)
-    const sessionId = randomUUID()
+    const sessionId = policy.defaultMainDriver === 'claude' ? randomUUID() : undefined
     const famlrHome = this.getFamlrHome()
     const launch = driver.prepareLaunch({
       agentName: 'famlr-main',
@@ -249,7 +258,8 @@ export class PaneLifecycle {
     const famlrHome = this.getFamlrHome()
     const cwd = assignment.cwd ?? path.join(famlrHome, 'work', `${ticket.id}-${ticket.slug}`)
     fs.mkdirSync(cwd, { recursive: true })
-    const sessionId = resumeSessionId !== undefined && resumeSessionId !== '' ? undefined : randomUUID()
+    const shouldPreassignSessionId = driverName === 'claude' && (resumeSessionId === undefined || resumeSessionId === '')
+    const sessionId = shouldPreassignSessionId ? randomUUID() : undefined
 
     const launch = driver.prepareLaunch({
       agentName,

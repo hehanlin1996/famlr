@@ -1644,4 +1644,106 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(store.tickets.get(ticketId1)!.assignments[0].sessionId).toBe(expectedSessionId)
     expect(manager.slots.snapshot().normal).not.toContain(ticketId1)
   })
+
+  it('does not fabricate randomUUID for agy when launch sessionId is missing, and persists real Herdr sessionId on close for --resume', async () => {
+    policy = PolicyConfigSchema.parse({
+      ...policy,
+      defaultExecutorDriver: 'agy',
+    })
+    const { engine } = createHarness()
+
+    const originalEnsure = host.ensureAgentPane.bind(host)
+    let shouldClearInitialSession = true
+    host.ensureAgentPane = async (spec) => {
+      const pane = await originalEnsure(spec)
+      if (shouldClearInitialSession && spec.agentName.startsWith('worker-')) {
+        shouldClearInitialSession = false
+        pane.sessionId = undefined
+      }
+      return pane
+    }
+
+    const trig1 = makeTrigger('trg_agy_sid_1', 'Investigate with agy', { threadId: 'oc_agy_sid_thread' })
+    engine.receive(trig1)
+    const dec = engine.decide(trig1.id, {
+      kind: 'accept',
+      driver: 'agy',
+      title: 'Agy session test',
+      scope: 'Run agy task',
+    })
+    const ticketId = dec.ticketId!
+    const workerName = `worker-${ticketId}`
+    await effects.drain()
+
+    // Launch did not fabricate a fake randomUUID when Herdr had no sessionId yet
+    expect(store.tickets.get(ticketId)!.assignments[0].sessionId).toBeUndefined()
+
+    // Herdr later discovers the real agy conversation ID before worker closes
+    host.panes.get(workerName)!.sessionId = 'agy-real-conv-id'
+    engine.report(ticketId, {
+      state: 'ready',
+      summary: 'Done',
+      at: new Date(nowMs).toISOString(),
+    })
+    await effects.drain()
+
+    expect(store.tickets.get(ticketId)!.assignments[0].sessionId).toBe('agy-real-conv-id')
+
+    // Follow-up resumes with the real agy conversation ID
+    const followup = makeTrigger('trg_agy_sid_2', 'Follow up on agy', { threadId: 'oc_agy_sid_thread' })
+    engine.receive(followup)
+    await effects.drain()
+
+    const resumedSpec = host.specs.get(workerName)!
+    expect(resumedSpec.kind).toBe('agy')
+    expect(resumedSpec.args).toContain('--resume')
+    expect(resumedSpec.args).toContain('agy-real-conv-id')
+  })
+
+  it('captures codex real sessionId during polling so crash recovery resumes with codex resume <id>', async () => {
+    policy = PolicyConfigSchema.parse({
+      ...policy,
+      defaultExecutorDriver: 'codex',
+    })
+    const { engine, manager } = createHarness()
+
+    const originalEnsure = host.ensureAgentPane.bind(host)
+    let shouldClearInitialSession = true
+    host.ensureAgentPane = async (spec) => {
+      const pane = await originalEnsure(spec)
+      if (shouldClearInitialSession && spec.agentName.startsWith('worker-')) {
+        shouldClearInitialSession = false
+        pane.sessionId = undefined
+      }
+      return pane
+    }
+
+    const trig = makeTrigger('trg_codex_sid_1', 'Run codex task', { threadId: 'oc_codex_sid_thread' })
+    engine.receive(trig)
+    const dec = engine.decide(trig.id, {
+      kind: 'accept',
+      driver: 'codex',
+      title: 'Codex session test',
+      scope: 'Run codex task',
+    })
+    const ticketId = dec.ticketId!
+    const workerName = `worker-${ticketId}`
+    await effects.drain()
+
+    expect(store.tickets.get(ticketId)!.assignments[0].sessionId).toBeUndefined()
+
+    // While still working, Herdr exposes the real codex thread ID; poll persists it before any crash
+    host.panes.get(workerName)!.sessionId = 'codex-real-thread-id'
+    await manager.pollAgents()
+    expect(store.tickets.get(ticketId)!.assignments[0].sessionId).toBe('codex-real-thread-id')
+
+    // Simulate pane crash before closeWorkerPane or stop hook
+    host.panes.delete(workerName)
+    await manager.pollAgents()
+    await effects.drain()
+
+    const resumedSpec = host.specs.get(workerName)!
+    expect(resumedSpec.kind).toBe('codex')
+    expect(resumedSpec.args.slice(0, 2)).toEqual(['resume', 'codex-real-thread-id'])
+  })
 })
