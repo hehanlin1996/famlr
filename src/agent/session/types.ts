@@ -34,6 +34,14 @@ export interface SessionManagerOptions {
   detectInstalledDrivers?: () => ReadonlySet<DriverKind>
 }
 
+export interface ReportReplyFallback {
+  idempotencyKey: string
+  ticketId: string
+  purpose: 'result' | 'attention'
+  text: string
+  reportedAt: string
+}
+
 export interface PendingDelivery {
   role: 'main' | 'executor'
   text: string
@@ -42,6 +50,7 @@ export interface PendingDelivery {
   ticketId?: string
   assignmentId?: string
   inputIds?: string[]
+  reportFallback?: ReportReplyFallback
 }
 
 export interface StartPayload {

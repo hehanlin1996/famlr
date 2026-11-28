@@ -3,6 +3,7 @@ import type { DriverKind } from '../driver.ts'
 import type {
   DeliverPayload,
   HookEvent,
+  ReportReplyFallback,
   SessionManagerOptions,
   StartPayload,
   StopPayload,
@@ -296,12 +297,13 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   /**
    * Delivers a notice or relay message to the `famlr-main` coordinator pane.
    */
-  async deliverMainNotice(text: string): Promise<void> {
+  async deliverMainNotice(text: string, reportFallback?: ReportReplyFallback): Promise<void> {
     await this.withAgentLock('famlr-main', async () => {
       await this.panes.ensureMainPane()
       await this.delivery.deliverOrQueue('famlr-main', {
         role: 'main',
         text,
+        ...(reportFallback && { reportFallback }),
       })
     })
   }

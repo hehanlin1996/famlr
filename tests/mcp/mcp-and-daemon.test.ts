@@ -99,6 +99,13 @@ class FakeTerminalHost implements TerminalHost {
   attachCommand(agentName: string): string[] {
     return ['herdr', '--session', 'famlr', 'pane', 'attach', agentName]
   }
+
+  setAgentState(agentName: string, state: AgentPaneState): void {
+    const pane = this.panes.get(agentName)
+    if (pane) {
+      pane.state = state
+    }
+  }
 }
 
 async function waitFor(isReady: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
@@ -1274,5 +1281,164 @@ describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
     })
     expect(hookResult.ok).toBe(true)
     await expect(executorClient.rpc({ method: 'daemonStatus' })).rejects.toThrow(/not authorized/)
+  })
+
+  it('enqueues deterministic fallback outbox reply when famlr-main finishes report turn without calling famlr_reply', async () => {
+    const host = new FakeTerminalHost()
+    daemon = new FamlrDaemon({
+      famlrHome: temporaryDirectory,
+      host,
+      evalWindowMs: 10,
+      passIntervalMs: 5000,
+    })
+    await daemon.start()
+
+    const client = new BusClient(daemon.socketPath)
+    daemon.store.policyVersions.save(PolicyConfigSchema.parse({ ownerOpenId: 'ou_owner' }), 'test')
+    await client.rpc({
+      method: 'configure',
+      target: 'source',
+      source: {
+        id: 'feishu',
+        title: 'Feishu',
+        kind: 'daemon',
+        command: '',
+        mode: 'auto',
+        config: {},
+        enabled: true,
+      },
+    })
+    const submitted = await client.submitTrigger({
+      source: 'feishu',
+      threads: [{ source: 'feishu', id: 'oc_fallback_1:om_1' }],
+      channel: { source: 'feishu', thread: { source: 'feishu', id: 'oc_fallback_1:om_1' }, replyTo: 'om_1' },
+      actor: { source: 'feishu', id: 'ou_owner' },
+      isOwner: true,
+      addressed: 'direct',
+      strength: 'explicit',
+      text: 'Check fallback',
+    })
+    await waitFor(() => host.submittedPrompts.some(p => p.agentName === 'famlr-main'))
+    const decided = await client.rpc<{ ticketId?: string }>({
+      method: 'route',
+      triggerId: submitted.id,
+      outcome: { kind: 'accept', title: 'Fallback test', scope: 'Check fallback', slug: 'fallback-test' },
+    })
+    const ticketId = decided.ticketId!
+    await daemon.runPass()
+
+    // Clear main turn from route/candidate if any, then report ready
+    host.setAgentState('famlr-main', 'idle')
+    await client.rpc({ method: 'hookEvent', event: { agentName: 'famlr-main', event: 'stop' } })
+
+    const mainPromptsBefore = host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length
+    await client.rpc({
+      method: 'report',
+      ticketId,
+      report: {
+        state: 'ready',
+        summary: 'Worker completed fallback summary',
+        at: new Date().toISOString(),
+      },
+    })
+    await waitFor(
+      () => host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length > mainPromptsBefore,
+    )
+
+    // Simulate famlr-main finishing its turn WITHOUT calling famlr_reply
+    host.setAgentState('famlr-main', 'idle')
+    await client.rpc({ method: 'hookEvent', event: { agentName: 'famlr-main', event: 'stop' } })
+
+    const outbox = await client.rpc<{ items: Array<{ ticketId?: string, kind: string, message: { text: string } }> }>({
+      method: 'query',
+      target: 'outbox',
+    })
+    const outboxItems = outbox.items.filter(item => item.ticketId === ticketId && item.kind === 'result')
+    expect(outboxItems).toHaveLength(1)
+    expect(outboxItems[0].message.text).toBe('Worker completed fallback summary')
+  })
+
+  it('does not enqueue duplicate fallback reply when famlr-main already called famlr_reply', async () => {
+    const host = new FakeTerminalHost()
+    daemon = new FamlrDaemon({
+      famlrHome: temporaryDirectory,
+      host,
+      evalWindowMs: 10,
+      passIntervalMs: 5000,
+    })
+    await daemon.start()
+
+    const client = new BusClient(daemon.socketPath)
+    daemon.store.policyVersions.save(PolicyConfigSchema.parse({ ownerOpenId: 'ou_owner' }), 'test')
+    await client.rpc({
+      method: 'configure',
+      target: 'source',
+      source: {
+        id: 'feishu',
+        title: 'Feishu',
+        kind: 'daemon',
+        command: '',
+        mode: 'auto',
+        config: {},
+        enabled: true,
+      },
+    })
+    const submitted = await client.submitTrigger({
+      source: 'feishu',
+      threads: [{ source: 'feishu', id: 'oc_fallback_2:om_2' }],
+      channel: { source: 'feishu', thread: { source: 'feishu', id: 'oc_fallback_2:om_2' }, replyTo: 'om_2' },
+      actor: { source: 'feishu', id: 'ou_owner' },
+      isOwner: true,
+      addressed: 'direct',
+      strength: 'explicit',
+      text: 'Check no duplicate',
+    })
+    await waitFor(() => host.submittedPrompts.some(p => p.agentName === 'famlr-main'))
+    const decided = await client.rpc<{ ticketId?: string }>({
+      method: 'route',
+      triggerId: submitted.id,
+      outcome: { kind: 'accept', title: 'No dup test', scope: 'Check no dup', slug: 'no-dup-test' },
+    })
+    const ticketId = decided.ticketId!
+    await daemon.runPass()
+
+    host.setAgentState('famlr-main', 'idle')
+    await client.rpc({ method: 'hookEvent', event: { agentName: 'famlr-main', event: 'stop' } })
+
+    const mainPromptsBefore = host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length
+    const reportedAt = new Date().toISOString()
+    await client.rpc({
+      method: 'report',
+      ticketId,
+      report: {
+        state: 'ready',
+        summary: 'Raw worker summary',
+        at: reportedAt,
+      },
+    })
+    await waitFor(
+      () => host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length > mainPromptsBefore,
+    )
+
+    // famlr-main DOES call famlr_reply during its turn
+    const mainMcp = createMcpTools({ client, role: 'main' })
+    const replyTool = mainMcp.find(t => t.name === 'famlr_reply')!
+    await replyTool.handler({
+      ticketId,
+      purpose: 'result',
+      text: 'Main polished reply',
+    })
+
+    // Then famlr-main finishes its turn
+    host.setAgentState('famlr-main', 'idle')
+    await client.rpc({ method: 'hookEvent', event: { agentName: 'famlr-main', event: 'stop' } })
+
+    const outbox = await client.rpc<{ items: Array<{ ticketId?: string, kind: string, message: { text: string } }> }>({
+      method: 'query',
+      target: 'outbox',
+    })
+    const outboxItems = outbox.items.filter(item => item.ticketId === ticketId && item.kind === 'result')
+    expect(outboxItems).toHaveLength(1)
+    expect(outboxItems[0].message.text).toBe('Main polished reply')
   })
 })
