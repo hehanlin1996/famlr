@@ -555,4 +555,54 @@ describe('sQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
       rmSync(legacy.directory, { recursive: true, force: true })
     }
   })
+
+  it('logs structured error on dead effects (with onDead callback) and failed outbox rows', async () => {
+    const stderrWrites: string[] = []
+    const originalWrite = process.stderr.write.bind(process.stderr)
+    process.stderr.write = (chunk: string | Uint8Array) => {
+      stderrWrites.push(typeof chunk === 'string' ? chunk : new TextDecoder().decode(chunk))
+      return true
+    }
+
+    try {
+      const deadEvents: Array<{ id: number, kind: string, key: string, attempts: number, error: string }> = []
+      const effects = new EffectsQueue(store, {
+        onDead: (event) => {
+          deadEvents.push(event)
+        },
+      })
+      effects.handle('boom.effect', () => {
+        throw new Error('permanent boom')
+      }, { maxAttempts: 1 })
+      effects.enqueue('boom.effect', 'k-dead', {})
+      await effects.drain()
+
+      expect(deadEvents).toHaveLength(1)
+      expect(deadEvents[0]).toMatchObject({ kind: 'boom.effect', key: 'k-dead', attempts: 1, error: 'permanent boom' })
+      expect(stderrWrites.some(line => line.includes('[effects] effect.dead'))).toBe(true)
+
+      const outbox = new DurableOutbox(store)
+      outbox.send({
+        idempotencyKey: 'out-fail-1',
+        channel: { source: 'feishu', thread: { source: 'feishu', id: 'oc_1' } },
+        kind: 'result',
+        text: 'hello',
+        at: '2026-11-28T10:00:00.000Z',
+      })
+      for (let index = 0; index < 3; index += 1) {
+        const claimed = outbox.claim('feishu', 1)
+        if (claimed.length === 0) {
+          store.db.prepare('UPDATE outbox SET next_attempt_at = 0 WHERE id = ?').run('out-fail-1')
+          outbox.claim('feishu', 1)
+        }
+        outbox.settle('out-fail-1', { status: 'retry', error: 'send failed' })
+      }
+
+      expect(outbox.status('out-fail-1')?.status).toBe('failed')
+      expect(stderrWrites.some(line => line.includes('[outbox] outbox.failed') && line.includes('out-fail-1'))).toBe(true)
+    }
+    finally {
+      process.stderr.write = originalWrite
+    }
+  })
 })

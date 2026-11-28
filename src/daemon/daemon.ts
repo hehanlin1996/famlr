@@ -1,7 +1,7 @@
 import type { DriverKind } from '../agent/driver.ts'
 import type { HookEvent } from '../agent/session-manager.ts'
 import type { TerminalHost } from '../agent/terminal-host.ts'
-import type { DomainEvent } from '../core/index.ts'
+import type { ChannelReference, DomainEvent } from '../core/index.ts'
 import type { PolicyConfig, SourceRecord, SqliteStore } from '../store/index.ts'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -43,6 +43,7 @@ export interface FamlrDaemonOptions {
   mcpArgs?: string[]
   famlrBin?: string
   detectInstalledDrivers?: () => ReadonlySet<DriverKind>
+  blockedAlertChannel?: () => ChannelReference | undefined
   onDomainEvent?: (event: DomainEvent) => void
 }
 
@@ -310,6 +311,22 @@ export class FamlrDaemon {
       mcpArgs: this.opts.mcpArgs ?? defaults.mcpArgs,
       famlrBin: this.opts.famlrBin ?? defaults.famlrBin,
       detectInstalledDrivers: this.opts.detectInstalledDrivers,
+      blockedAlertChannel: this.opts.blockedAlertChannel ?? (() => {
+        const feishuSource = arguments_.store.sources.get('feishu')
+        if (!feishuSource || !feishuSource.enabled) {
+          return
+        }
+        const configOwner = typeof feishuSource.config?.ownerOpenId === 'string' ? feishuSource.config.ownerOpenId : ''
+        const ownerOpenId = configOwner === '' ? arguments_.getPolicy().ownerOpenId : configOwner
+        if (ownerOpenId === '') {
+          return
+        }
+        return {
+          source: 'feishu',
+          thread: { source: 'feishu', id: ownerOpenId },
+          meta: { ownerOpenId },
+        }
+      }),
     })
   }
 
@@ -371,7 +388,7 @@ export class FamlrDaemon {
       store,
       outbox,
       engine: engineReference,
-      wikiDir: path.join(this.famlrHome, 'wiki'),
+      wikiDir: this.opts.wikiDir ?? path.join(this.famlrHome, 'wiki'),
       policyView: getPolicyView,
       detectInstalledDrivers: this.opts.detectInstalledDrivers,
       unlinkStaleSocket: true,
@@ -379,7 +396,11 @@ export class FamlrDaemon {
         logStderr('daemon', 'policy.reload', { revision: store.policyVersions.revision() })
         engineReference.policyChanged()
         supervisor.sync()
-        void sessionManager.syncMainPolicy().catch(() => {})
+        void sessionManager.syncMainPolicy().catch((error) => {
+          logStderr('daemon', 'policy.sync_main_failed', {
+            error: error instanceof Error ? error.message : String(error),
+          })
+        })
         this.scheduleImmediatePass()
       },
       onHookEvent: async (event) => {
@@ -509,6 +530,19 @@ export class FamlrDaemon {
     releaseLockFile(this.lockPath)
   }
 
+  private createEffectsQueue(store: SqliteStore): EffectsQueue {
+    const effects = new EffectsQueue(store, {
+      onDead: (event) => {
+        if (event.kind !== 'main.notice') {
+          effects.enqueue('main.notice', `dead-effect:${event.id}`, {
+            text: `Effect ${event.kind} (${event.key}) permanently failed after ${event.attempts} attempts: ${event.error}`,
+          })
+        }
+      },
+    })
+    return effects
+  }
+
   private async initializeSubsystems(store: SqliteStore): Promise<{
     sessionManager: SessionManager
     busServer: BusServer
@@ -516,7 +550,7 @@ export class FamlrDaemon {
   }> {
     const outbox = new DurableOutbox(store)
     this._outbox = outbox
-    const effects = new EffectsQueue(store)
+    const effects = this.createEffectsQueue(store)
     this._effects = effects
 
     const getPolicy = (): PolicyConfig =>
