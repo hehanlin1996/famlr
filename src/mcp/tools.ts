@@ -1,5 +1,5 @@
 import type { BusClient } from '../bus/client.ts'
-import type { Ticket } from '../core/index.ts'
+import type { GoalStatus, Ticket } from '../core/index.ts'
 import { z } from 'zod'
 import {
   ChannelRefSchema as ChannelReferenceSchema,
@@ -90,6 +90,23 @@ const ConfigureArgumentsSchema = z.object({
   actor: z.string().optional(),
   reason: z.string().optional(),
 })
+
+const GoalArgumentsSchema = z.object({
+  action: z.enum(['create', 'list', 'get', 'pause', 'resume', 'achieve', 'cancel']),
+  id: z.string().min(1).optional(),
+  slug: z.string().min(1).optional(),
+  title: z.string().min(1).optional(),
+  status: z.enum(['active', 'paused', 'achieved', 'cancelled']).optional(),
+  channel: ChannelReferenceSchema.optional(),
+  reason: z.string().optional(),
+})
+
+const GOAL_STATUS_BY_ACTION: Readonly<Record<'pause' | 'resume' | 'achieve' | 'cancel', GoalStatus>> = {
+  pause: 'paused',
+  resume: 'active',
+  achieve: 'achieved',
+  cancel: 'cancelled',
+}
 
 function defineTool<TArguments>(definition: {
   name: string
@@ -252,8 +269,40 @@ function createManagementTools(
   ] as McpToolDefinition[]
 }
 
+function createGoalTool(client: BusClient): McpToolDefinition {
+  return defineTool({
+    name: 'famlr_goal',
+    description: 'Create, inspect, pause, resume, achieve, or cancel a long-running Goal (with atomic cascade).',
+    schema: GoalArgumentsSchema,
+    handler: async (arguments_) => {
+      const nextStatus = Object.hasOwn(GOAL_STATUS_BY_ACTION, arguments_.action)
+        ? GOAL_STATUS_BY_ACTION[arguments_.action as keyof typeof GOAL_STATUS_BY_ACTION]
+        : undefined
+      if (nextStatus !== undefined) {
+        return client.rpc({
+          method: 'goals',
+          action: 'updateStatus',
+          id: arguments_.id,
+          slug: arguments_.slug,
+          status: nextStatus,
+          reason: arguments_.reason,
+        })
+      }
+      return client.rpc({
+        method: 'goals',
+        action: arguments_.action as 'create' | 'list' | 'get',
+        id: arguments_.id,
+        slug: arguments_.slug,
+        title: arguments_.title,
+        status: arguments_.status,
+        channel: arguments_.channel,
+      })
+    },
+  }) as McpToolDefinition
+}
+
 /**
- * Builds the exact 7 famlr_* MCP tools forwarding RPCs over BusClient.
+ * Builds the 8 famlr_* MCP tools forwarding RPCs over BusClient.
  */
 export function createMcpTools(options: CreateMcpToolsOptions): McpToolDefinition[] {
   const { client } = options
@@ -263,5 +312,6 @@ export function createMcpTools(options: CreateMcpToolsOptions): McpToolDefinitio
   return [
     ...createTicketActionTools(client, defaultTicketId),
     ...createManagementTools(client, defaultTicketId, defaultActor),
+    createGoalTool(client),
   ]
 }

@@ -16,6 +16,7 @@ import { PassThrough } from 'node:stream'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BusClient, BusError } from '../../src/bus/client.ts'
 import { BusServer } from '../../src/bus/server.ts'
+import { goalsList, goalsShow, goalsUpdateStatus } from '../../src/cli/commands.ts'
 import { Engine } from '../../src/core/index.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
 import { McpServer } from '../../src/mcp/server.ts'
@@ -206,6 +207,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     expect(toolNames).toEqual([
       'famlr_ack',
       'famlr_configure',
+      'famlr_goal',
       'famlr_query',
       'famlr_reply',
       'famlr_report',
@@ -442,7 +444,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     const parsed = JSON.parse(lines[0]) as { jsonrpc: string, id: number, result: { tools: Array<{ name: string }> } }
     expect(parsed.jsonrpc).toBe('2.0')
     expect(parsed.id).toBe(1)
-    expect(parsed.result.tools).toHaveLength(7)
+    expect(parsed.result.tools).toHaveLength(8)
 
     child.stdin.end()
     await new Promise<void>(resolve => child.once('exit', () => resolve()))
@@ -883,3 +885,148 @@ async function assertInvalidDriverCases(client: BusClient, store: ReturnType<typ
   })
   expect(store.tickets.get(accepted.ticketId)?.assignments[0].driver).toBe('codex')
 }
+
+describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
+  let temporaryDirectory: string
+  let daemon: FamlrDaemon | undefined
+
+  beforeEach(() => {
+    temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-goals-test-'))
+  })
+
+  afterEach(async () => {
+    if (daemon) {
+      await daemon.stop()
+      daemon = undefined
+    }
+    fs.rmSync(temporaryDirectory, { recursive: true, force: true })
+  })
+
+  it('creates wiki/goals/<slug>.md, cascades cancel to linked cron/source/tickets, and supports CLI goals', async () => {
+    const host = new FakeTerminalHost()
+    daemon = new FamlrDaemon({
+      famlrHome: temporaryDirectory,
+      host,
+      evalWindowMs: 10,
+      passIntervalMs: 5000,
+    })
+    await daemon.start()
+
+    const mcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
+    await mcp.call('initialize', { protocolVersion: '2024-11-05' })
+    mcp.notify('notifications/initialized')
+
+    const created = await mcp.callTool('famlr_goal', {
+      action: 'create',
+      title: 'Monitor Release Pipeline',
+      slug: 'monitor-release',
+    }) as { id: string, slug: string, status: string, wikiPath: string }
+
+    expect(created.slug).toBe('monitor-release')
+    expect(created.status).toBe('active')
+    expect(created.wikiPath).toBe('wiki/goals/monitor-release.md')
+    expect(fs.existsSync(path.join(temporaryDirectory, 'wiki', 'wiki', 'goals', 'monitor-release.md'))).toBe(true)
+
+    const cron = daemon.store.sources.get('cron') ?? {
+      id: 'cron',
+      title: 'Built-in Cron & Heartbeat',
+      kind: 'interval',
+      command: 'famlr internal source-cron',
+      schedule: '60000',
+      mode: 'auto' as const,
+      config: {
+        jobs: [
+          {
+            id: 'memory-upkeep',
+            kind: 'cron',
+            enabled: true,
+            expr: '0 2 * * *',
+            prompt: 'upkeep',
+            meta: { upkeep: true },
+          },
+        ],
+      },
+      enabled: true,
+    }
+    daemon.store.sources.save({
+      ...cron,
+      config: {
+        ...cron.config,
+        jobs: [
+          ...(Array.isArray(cron.config.jobs) ? (cron.config.jobs as unknown[]) : []),
+          {
+            id: 'goal-probe-1',
+            kind: 'cron',
+            enabled: true,
+            expr: '*/5 * * * *',
+            prompt: 'check release',
+            meta: { goalId: created.id },
+          },
+        ],
+      },
+    })
+    daemon.store.sources.save({
+      id: 'custom-goal-source',
+      title: 'Custom Goal Source',
+      kind: 'interval',
+      command: 'echo ok',
+      schedule: '60000',
+      mode: 'auto',
+      config: { goalId: created.id },
+      enabled: true,
+    })
+    daemon.store.tickets.save({
+      id: 'tick-child-1',
+      slug: 'child-1',
+      title: 'Child Task',
+      scope: 'local',
+      goalId: created.id,
+      origin: { triggerId: 'trig-1', triggerIds: ['trig-1'] },
+      channels: [{ source: 'local', thread: { source: 'local', id: 't1' } }],
+      inputs: [],
+      undelivered: [],
+      assignments: [],
+      createdAt: '2026-11-28T10:00:00.000Z',
+      updatedAt: '2026-11-28T10:00:00.000Z',
+    })
+
+    const listed = await goalsList(temporaryDirectory)
+    expect(listed.items.map(g => g.id)).toContain(created.id)
+    const shown = await goalsShow(temporaryDirectory, 'monitor-release')
+    expect(shown.id).toBe(created.id)
+
+    const cascade = await mcp.callTool('famlr_goal', {
+      action: 'cancel',
+      id: created.id,
+      reason: 'no longer needed',
+    }) as {
+      goal: { status: string, closedAt?: string }
+      disabledCronJobs: string[]
+      disabledSources: string[]
+      stoppedTicketIds: string[]
+    }
+
+    expect(cascade.goal.status).toBe('cancelled')
+    expect(cascade.goal.closedAt).toBeDefined()
+    expect(cascade.disabledCronJobs).toEqual(['goal-probe-1'])
+    expect(cascade.disabledSources).toEqual(['custom-goal-source'])
+    expect(cascade.stoppedTicketIds).toEqual(['tick-child-1'])
+
+    const updatedCron = daemon.store.sources.get('cron')!
+    const jobs = updatedCron.config.jobs as Array<{ id: string, enabled: boolean }>
+    expect(jobs.find(job => job.id === 'goal-probe-1')?.enabled).toBe(false)
+    expect(jobs.find(job => job.id === 'memory-upkeep')?.enabled).toBe(true)
+    expect(daemon.store.sources.get('custom-goal-source')?.enabled).toBe(false)
+    expect(daemon.store.tickets.get('tick-child-1')?.ended?.reason).toBe('stopped')
+
+    const resumed = await goalsUpdateStatus(temporaryDirectory, created.id, 'active')
+    expect(resumed.goal.status).toBe('active')
+    const activeDaemon = daemon
+    daemon = undefined
+    await activeDaemon.stop()
+    const closedOffline = await goalsUpdateStatus(temporaryDirectory, created.id, 'achieved', 'done offline')
+    expect(closedOffline.goal.status).toBe('achieved')
+
+    mcp.close()
+  })
+})

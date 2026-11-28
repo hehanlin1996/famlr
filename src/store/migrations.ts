@@ -1,3 +1,4 @@
+import type { DatabaseSync } from 'node:sqlite'
 import type { SourceRepo } from './store.ts'
 
 export const PREVIOUS_MEMORY_UPKEEP_PROMPTS: readonly string[] = [
@@ -60,5 +61,30 @@ export function migrateMemoryUpkeepPrompt(sources: SourceRepo): { migrated: bool
       jobs: nextJobs,
     },
   })
+  return { migrated: true }
+}
+
+/**
+ * Idempotently migrates existing SQLite databases to include the `goals` table and indexes.
+ */
+export function migrateGoalsSchema(database: DatabaseSync): { migrated: boolean } {
+  const existing = database
+    .prepare('SELECT name FROM sqlite_master WHERE type = \'table\' AND name = \'goals\'')
+    .get() as { name: string } | undefined
+  if (existing) {
+    return { migrated: false }
+  }
+  database.exec(`
+CREATE TABLE IF NOT EXISTS goals (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL,
+  status TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  payload TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_goals_slug ON goals (slug);
+CREATE INDEX IF NOT EXISTS idx_goals_status_updated ON goals (status, updated_at DESC);
+`)
   return { migrated: true }
 }

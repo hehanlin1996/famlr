@@ -1,21 +1,21 @@
-import type { Decision, OutboundMessage, Thread, Ticket, Trigger } from '../../src/core/index.ts'
+import type { Decision, Goal, OutboundMessage, Thread, Ticket, Trigger } from '../../src/core/index.ts'
 import type { PolicyConfig, SourceRecord, SqliteStore } from '../../src/store/index.ts'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { renderWikiIndex } from '../../src/agent/prompt-composer.ts'
 import { DomainError, key, threadKey } from '../../src/core/index.ts'
 import {
   buildPolicyView,
   DurableOutbox,
   EffectsQueue,
   Later,
+  migrateGoalsSchema,
   openSqliteStore,
-
   PolicyConfigSchema,
-
   SourceRecordSchema,
-
 } from '../../src/store/index.ts'
 
 function makeTemporaryDatabase(): { directory: string, dbPath: string } {
@@ -508,5 +508,51 @@ describe('sQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
     await effects.tick()
     await effects.drain()
     expect(seen.at(-1)).toEqual({ key: 'doc:1', rev: 2, attempts: 1 })
+  })
+
+  it('migrates legacy DBs for goals table, supports GoalRepo CRUD, and includes wiki/goals in renderWikiIndex', () => {
+    const legacy = makeTemporaryDatabase()
+    try {
+      const legacyDatabase = new DatabaseSync(legacy.dbPath)
+      legacyDatabase.exec('CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY)')
+      expect(migrateGoalsSchema(legacyDatabase)).toEqual({ migrated: true })
+      expect(migrateGoalsSchema(legacyDatabase)).toEqual({ migrated: false })
+      legacyDatabase.close()
+
+      const goal: Goal = {
+        id: 'goal-1',
+        slug: 'weekly-release',
+        title: 'Weekly Release',
+        status: 'active',
+        wikiPath: 'wiki/goals/weekly-release.md',
+        channel: { source: 'local', thread: { source: 'local', id: 'goal:weekly-release' } },
+        consecutiveFailures: 0,
+        createdAt: '2026-11-28T10:00:00.000Z',
+        updatedAt: '2026-11-28T10:00:00.000Z',
+      }
+      store.goals.create(goal)
+      expect(store.goals.get('goal-1')).toEqual(goal)
+      expect(store.goals.getBySlug('weekly-release')).toEqual(goal)
+      expect(store.goals.list({ status: 'active' })).toEqual([goal])
+
+      const paused: Goal = { ...goal, status: 'paused', updatedAt: '2026-11-28T11:00:00.000Z' }
+      store.goals.update(paused)
+      expect(store.goals.list({ status: 'active' })).toEqual([])
+      expect(store.goals.list({ status: 'paused' })).toEqual([paused])
+
+      const wikiDirectory = path.join(legacy.directory, 'wiki')
+      mkdirSync(path.join(wikiDirectory, 'wiki', 'projects'), { recursive: true })
+      mkdirSync(path.join(wikiDirectory, 'wiki', 'goals'), { recursive: true })
+      writeFileSync(path.join(wikiDirectory, 'wiki', 'projects', 'famlr.md'), '# Famlr\n', 'utf8')
+      writeFileSync(path.join(wikiDirectory, 'wiki', 'goals', 'weekly-release.md'), '# Weekly Release\n', 'utf8')
+      writeFileSync(path.join(wikiDirectory, 'wiki', 'goals', '.gitkeep'), '', 'utf8')
+
+      expect(renderWikiIndex(wikiDirectory)).toBe(
+        ['## Wiki Index', '- projects: famlr', '- goals: weekly-release'].join('\n'),
+      )
+    }
+    finally {
+      rmSync(legacy.directory, { recursive: true, force: true })
+    }
   })
 })

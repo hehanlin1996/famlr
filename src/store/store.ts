@@ -1,6 +1,8 @@
 import type {
   Decision,
   DecisionRepo,
+  Goal,
+  GoalStatus,
   Repositories,
   Thread,
   ThreadRepo,
@@ -13,7 +15,7 @@ import type {
 import type { PolicyConfig, SourceHealth, SourceRecord } from './policy.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
-import { migrateMemoryUpkeepPrompt } from './migrations.ts'
+import { migrateGoalsSchema, migrateMemoryUpkeepPrompt } from './migrations.ts'
 import { PolicyConfigSchema, SourceRecordSchema } from './policy.ts'
 import { initializeSchema } from './schema.ts'
 import { Versions } from './versions.ts'
@@ -30,6 +32,14 @@ export interface SourceRepo {
   delete: (id: string) => boolean
   updateCursor: (id: string, cursor: unknown) => void
   updateHealth: (id: string, health: SourceHealth) => void
+}
+
+export interface GoalRepo {
+  create: (goal: Goal) => Goal
+  get: (id: string) => Goal | undefined
+  getBySlug: (slug: string) => Goal | undefined
+  list: (options?: { status?: GoalStatus }) => Goal[]
+  update: (goal: Goal) => Goal
 }
 
 export interface StoreQueries {
@@ -53,12 +63,14 @@ export class SqliteStore implements Repositories {
   readonly tickets: TicketRepo
   readonly decisions: DecisionRepo
   readonly sources: SourceRepo
+  readonly goals: GoalRepo
   readonly policyVersions: Versions<PolicyConfig>
   readonly sourceVersions: Versions<SourceRecord[]>
   readonly query: StoreQueries
 
   constructor(databasePath: string) {
     this.db = new DatabaseSync(databasePath)
+    migrateGoalsSchema(this.db)
     initializeSchema(this.db)
 
     this.triggers = this.buildTriggersRepo()
@@ -66,6 +78,7 @@ export class SqliteStore implements Repositories {
     this.tickets = this.buildTicketsRepo()
     this.decisions = this.buildDecisionsRepo()
     this.sources = this.buildSourcesRepo()
+    this.goals = this.buildGoalsRepo()
 
     this.policyVersions = new Versions<PolicyConfig>(this.db, 'policy', {
       atomic: function_ => this.atomic(function_),
@@ -277,6 +290,55 @@ export class SqliteStore implements Repositories {
           }
           this.sources.save({ ...existing, health })
         })
+      },
+    }
+  }
+
+  private buildGoalsRepo(): GoalRepo {
+    return {
+      create: (goal) => {
+        this.db
+          .prepare(
+            `INSERT INTO goals (id, slug, status, created_at, updated_at, payload)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+          )
+          .run(goal.id, goal.slug, goal.status, goal.createdAt, goal.updatedAt, JSON.stringify(goal))
+        return goal
+      },
+      get: (id) => {
+        const row = this.db
+          .prepare('SELECT payload FROM goals WHERE id = ?')
+          .get(id) as { payload: string } | undefined
+        return row ? (JSON.parse(row.payload) as Goal) : undefined
+      },
+      getBySlug: (slug) => {
+        const row = this.db
+          .prepare('SELECT payload FROM goals WHERE slug = ? ORDER BY created_at DESC LIMIT 1')
+          .get(slug) as { payload: string } | undefined
+        return row ? (JSON.parse(row.payload) as Goal) : undefined
+      },
+      list: (options) => {
+        const rows = options?.status === undefined
+          ? (this.db
+              .prepare('SELECT payload FROM goals ORDER BY updated_at DESC')
+              .all() as unknown as Array<{ payload: string }>)
+          : (this.db
+              .prepare('SELECT payload FROM goals WHERE status = ? ORDER BY updated_at DESC')
+              .all(options.status) as unknown as Array<{ payload: string }>)
+        return rows.map(r => JSON.parse(r.payload) as Goal)
+      },
+      update: (goal) => {
+        const result = this.db
+          .prepare(
+            `UPDATE goals
+             SET slug = ?, status = ?, updated_at = ?, payload = ?
+             WHERE id = ?`,
+          )
+          .run(goal.slug, goal.status, goal.updatedAt, JSON.stringify(goal), goal.id)
+        if (result.changes === 0) {
+          throw new Error(`Unknown goal: ${goal.id}`)
+        }
+        return goal
       },
     }
   }
