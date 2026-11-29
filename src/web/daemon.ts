@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
-import { isProcessAlive, sleep } from '../shared/runtime.ts'
+import { isProcessAlive, sleep, stripAgentEnvironment } from '../shared/runtime.ts'
 import { startWebServer } from './server.ts'
 
 export interface WebLockData {
@@ -211,7 +211,7 @@ export async function webStartBackground(
       {
         detached: true,
         stdio: ['ignore', logFd, logFd],
-        env: { ...process.env, FAMLR_HOME: famlrHome },
+        env: { ...stripAgentEnvironment(process.env), FAMLR_HOME: famlrHome },
       },
     )
     child.unref()

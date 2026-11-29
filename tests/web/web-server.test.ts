@@ -257,4 +257,51 @@ describe('famlr web server', () => {
     expect(history.messages.some(m => m.role === 'user' && m.text === 'hello async mobile')).toBe(true)
     expect(history.messages.some(m => m.role === 'assistant' && m.text === 'Async SSE reply ok')).toBe(true)
   }, 15_000)
+
+  it('ignores inherited executor FAMLR_BUS_TOKEN and authenticates via runtime/bus.token', async () => {
+    const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-web-exec-env-'))
+    cleanups.push(() => fs.rmSync(temporaryDirectory, { recursive: true, force: true }))
+
+    await initFamlrHome(temporaryDirectory)
+    const daemon = new FamlrDaemon({
+      famlrHome: temporaryDirectory,
+      detectInstalledDrivers: () => new Set(),
+    })
+    await daemon.start()
+    cleanups.push(async () => daemon.stop())
+
+    const webDirectory = path.join(temporaryDirectory, 'web-dist')
+    fs.mkdirSync(webDirectory, { recursive: true })
+    fs.writeFileSync(path.join(webDirectory, 'index.html'), '<html><body>ok</body></html>', 'utf8')
+
+    const busAuth = JSON.parse(
+      fs.readFileSync(path.join(temporaryDirectory, 'runtime', 'bus-auth.json'), 'utf8'),
+    ) as { executor: string }
+    const previousBusToken = process.env.FAMLR_BUS_TOKEN
+    process.env.FAMLR_BUS_TOKEN = busAuth.executor
+    cleanups.push(() => {
+      if (previousBusToken === undefined) {
+        delete process.env.FAMLR_BUS_TOKEN
+      }
+      else {
+        process.env.FAMLR_BUS_TOKEN = previousBusToken
+      }
+    })
+
+    const web = await startWebServer({ famlrHome: temporaryDirectory, host: '127.0.0.1', port: 0, webDir: webDirectory })
+    cleanups.push(async () => web.close())
+
+    const overviewResponse = await fetch(`${web.url}/api/overview`)
+    expect(overviewResponse.status).toBe(200)
+
+    const chatMessagesResponse = await fetch(`${web.url}/api/chat/messages`)
+    expect(chatMessagesResponse.status).toBe(200)
+
+    const sendResponse = await fetch(`${web.url}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'hello with executor env', wait: false }),
+    })
+    expect(sendResponse.status).toBe(200)
+  })
 })

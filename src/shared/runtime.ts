@@ -13,6 +13,20 @@ export interface PruneExpiredAttachmentsOptions {
 }
 
 /**
+ * Returns a copy of `environment` with agent-scoped variables removed so spawned
+ * daemon/web processes never inherit an executor bus token or worker identity.
+ */
+export function stripAgentEnvironment(
+  environment: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = { ...environment }
+  delete sanitized.FAMLR_BUS_TOKEN
+  delete sanitized.FAMLR_ROLE
+  delete sanitized.FAMLR_TICKET_ID
+  return sanitized
+}
+
+/**
  * Resolves the active Herdr session name from an explicit override, `FAMLR_HERDR_SESSION`, or `'famlr'`.
  */
 export function resolveHerdrSessionName(

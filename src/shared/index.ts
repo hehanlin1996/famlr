@@ -13,5 +13,6 @@ export {
   resolveHerdrSessionName,
   resolveSocketPath,
   sleep,
+  stripAgentEnvironment,
 } from './runtime.ts'
 export * from './web-contract.ts'
