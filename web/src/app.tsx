@@ -49,11 +49,12 @@ function ActiveViewContent(properties: Readonly<{
   t: (key: TranslationKey, parameters?: Record<string, string | number>) => string
   onOpenTicket: (ticketId: string) => void
   onAppendChatMessage: (message: ChatMessage) => void
+  onRemoveChatMessage: (messageId: string) => void
   onRefreshChat: () => Promise<void>
   onRefresh: () => Promise<void>
   onToast: (message: string) => void
 }>): ReactElement {
-  const { view, overview, chatMessages, isChatLoaded, terminalAgentTarget, t, onOpenTicket, onAppendChatMessage, onRefreshChat, onRefresh, onToast } = properties
+  const { view, overview, chatMessages, isChatLoaded, terminalAgentTarget, t, onOpenTicket, onAppendChatMessage, onRemoveChatMessage, onRefreshChat, onRefresh, onToast } = properties
   switch (view) {
     case 'board': {
       return <BoardView overview={overview} t={t} onOpenTicket={onOpenTicket} />
@@ -72,6 +73,7 @@ function ActiveViewContent(properties: Readonly<{
           overview={overview}
           t={t}
           onAppendMessage={onAppendChatMessage}
+          onRemoveMessage={onRemoveChatMessage}
           onRefreshChat={onRefreshChat}
           onOpenTicket={onOpenTicket}
           onRefresh={onRefresh}
@@ -235,7 +237,7 @@ export function App(): ReactElement {
             <h1 className="page-title" id="page-title">{t(`title.${view}`)}</h1>
           </div>
         </header>
-        <ActiveViewContent view={view} overview={overview} chatMessages={chatMessages} isChatLoaded={isChatLoaded} terminalAgentTarget={terminalAgentTarget} t={t} onOpenTicket={setModalTicketId} onAppendChatMessage={message => setChatMessages(previous => [...previous, message])} onRefreshChat={refreshChat} onRefresh={refreshOverview} onToast={showToast} />
+        <ActiveViewContent view={view} overview={overview} chatMessages={chatMessages} isChatLoaded={isChatLoaded} terminalAgentTarget={terminalAgentTarget} t={t} onOpenTicket={setModalTicketId} onAppendChatMessage={message => setChatMessages(previous => [...previous, message])} onRemoveChatMessage={id => setChatMessages(previous => previous.filter(item => item.id !== id))} onRefreshChat={refreshChat} onRefresh={refreshOverview} onToast={showToast} />
       </main>
       <TicketModal ticketId={modalTicketId} overview={overview} t={t} onClose={() => setModalTicketId(null)} onOpenTerminal={openTerminalForAgent} onRefresh={refreshOverview} onToast={showToast} />
       <div className={toastMessage !== null && toastMessage !== '' ? 'toast show' : 'toast'} id="toast">{toastMessage ?? ''}</div>

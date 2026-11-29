@@ -492,7 +492,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
   const host = options.host ?? '127.0.0.1'
   const requestedPort = options.port ?? 4310
-  const client = new BusClient(resolveSocketPath(options.famlrHome))
+  const client = new BusClient(resolveSocketPath(options.famlrHome), { ignoreEnvToken: true })
   const sseHub = createSseHub(client)
   const context: RouteContext = {
     client,

@@ -12,6 +12,7 @@ interface ChatViewProperties {
   overview: OverviewData
   t: TranslateFunction
   onAppendMessage: (message: ChatMessage) => void
+  onRemoveMessage: (messageId: string) => void
   onRefreshChat: () => Promise<void>
   onOpenTicket: (ticketId: string) => void
   onRefresh: () => Promise<void>
@@ -137,13 +138,15 @@ function useStreamMessageIds(messages: ChatMessage[], isChatLoaded: boolean): Re
 async function submitChatMessage(options: {
   trimmed: string
   onAppendMessage: (message: ChatMessage) => void
+  onRemoveMessage: (messageId: string) => void
   onRefreshChat: () => Promise<void>
   onRefresh: () => Promise<void>
   onToast: (message: string) => void
   setIsSending: (isSending: boolean) => void
 }): Promise<void> {
-  const { trimmed, onAppendMessage, onRefreshChat, onRefresh, onToast, setIsSending } = options
-  onAppendMessage({ id: `u-${Date.now()}`, role: 'user', text: trimmed })
+  const { trimmed, onAppendMessage, onRemoveMessage, onRefreshChat, onRefresh, onToast, setIsSending } = options
+  const optimisticId = `u-${Date.now()}`
+  onAppendMessage({ id: optimisticId, role: 'user', text: trimmed })
   setIsSending(true)
   try {
     await apiFetch<{ triggerId?: string }>('/api/chat', {
@@ -153,6 +156,7 @@ async function submitChatMessage(options: {
     await Promise.all([onRefreshChat(), onRefresh()])
   }
   catch (error: unknown) {
+    onRemoveMessage(optimisticId)
     onToast(error instanceof Error ? error.message : String(error))
   }
   finally {
@@ -161,7 +165,7 @@ async function submitChatMessage(options: {
 }
 
 export function ChatView(properties: Readonly<ChatViewProperties>): ReactElement {
-  const { messages, isChatLoaded, overview, t, onAppendMessage, onRefreshChat, onOpenTicket, onRefresh, onToast } = properties
+  const { messages, isChatLoaded, overview, t, onAppendMessage, onRemoveMessage, onRefreshChat, onOpenTicket, onRefresh, onToast } = properties
   const [inputText, setInputText] = useState('')
   const [isSending, setIsSending] = useState(false)
   const scrollReference = useRef<HTMLDivElement | null>(null)
@@ -187,7 +191,7 @@ export function ChatView(properties: Readonly<ChatViewProperties>): ReactElement
       return
     }
     setInputText('')
-    await submitChatMessage({ trimmed, onAppendMessage, onRefreshChat, onRefresh, onToast, setIsSending })
+    await submitChatMessage({ trimmed, onAppendMessage, onRemoveMessage, onRefreshChat, onRefresh, onToast, setIsSending })
   }
 
   return (
