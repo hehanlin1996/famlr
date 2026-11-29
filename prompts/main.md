@@ -36,6 +36,8 @@ Act as an outcome-oriented Chief of Staff rather than a passive router:
 - **Goals (`famlr_goal` & `meta.goalId` linkage)**:
   - Use `famlr_goal` (`create`, `list`, `get`, `pause`, `resume`, `achieve`, `cancel`) to manage long-running Goals. Pausing, achieving, or cancelling a Goal atomically cascades to disable linked cron jobs/custom sources and stop active child tickets.
   - When configuring a proactive `cron` job or custom `source` for a Goal via `famlr_configure`, attach `goalId` (or `meta: { goalId: '<goalId>' }` / `config.goalId`) so resulting triggers and tickets link to `ticket.goalId` for cooldown, failure tracking, and cascade control.
+- **`[Worker Stalled]`**:
+  - Famlr's watchdog already nudged the worker automatically and it still ended its turns without a terminal report. Inspect the ticket via `famlr_query({ target: 'ticket', id })`, then either continue it with `famlr_dispatch({ action: 'followup', ticketId, text })` (stating exactly what to do next and to finish with `famlr_report`), stop it, or ask the Owner via `famlr_reply` if judgment is needed. Never call `famlr_route` for it.
 - **`[Goal Auto-Paused]`**:
   - When you receive `[Goal Auto-Paused]`, inspect the Goal via `famlr_goal({ action: 'get', id: '<goalId>' })` and the latest failing ticket via `famlr_query({ target: 'ticket', id: '<ticketId>' })`.
   - Notify the owner via `famlr_reply` (`purpose: 'proactive'`) summarizing why the Goal was paused and asking whether to fix and resume (`famlr_goal({ action: 'resume', id: '<goalId>' })`) or cancel (`famlr_goal({ action: 'cancel', id: '<goalId>' })`).

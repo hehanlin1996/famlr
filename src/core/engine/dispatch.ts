@@ -1,4 +1,4 @@
-import type { Assignment, ChannelReference, Ticket } from '../domain/model.ts'
+import type { Assignment, ChannelReference, Ticket, TicketInput } from '../domain/model.ts'
 import type { PartDependencies } from './part.ts'
 import type { Tickets } from './tickets.ts'
 import { isoTime, key } from '../../shared/ids.ts'
@@ -150,7 +150,7 @@ function reopenReadyTicket(existing: Ticket): void {
 function ensureQueuedAssignment(
   dependencies: PartDependencies,
   ticket: Ticket,
-  options: DispatchFollowupOptions,
+  options: Pick<DispatchFollowupOptions, 'ticketId' | 'driver' | 'model'>,
 ): void {
   if (latestAssignment(ticket)?.state === 'queued') {
     return
@@ -173,6 +173,41 @@ function ensureQueuedAssignment(
   dependencies.executor.resumeTicket(options.ticketId, assignment.id)
 }
 
+export interface ResumeInputOptions {
+  ticketId: string
+  text: string
+  kind: TicketInput['kind']
+  inputId?: string
+  driver?: string
+  model?: string
+}
+
+/**
+ * Adds a non-owner input to a live Ticket and either delivers it to the running worker or queues a resumed assignment.
+ */
+export function deliverOrResumeInput(
+  dependencies: PartDependencies,
+  tickets: Tickets,
+  options: ResumeInputOptions,
+): Ticket {
+  const now = isoTime(dependencies.now())
+  const { ticket: updated, input } = tickets.addInput(options.ticketId, {
+    id: options.inputId ?? key('input', options.ticketId, now),
+    kind: options.kind,
+    text: options.text,
+    at: now,
+    isOwner: false,
+  })
+
+  if (runningAssignment(updated)) {
+    dependencies.executor.deliverInputs(options.ticketId, [input.id])
+    return tickets.require(options.ticketId)
+  }
+
+  ensureQueuedAssignment(dependencies, updated, options)
+  return tickets.require(options.ticketId)
+}
+
 /**
  * Sends an autonomous follow-up instruction to an open or `ready`-ended Ticket.
  */
@@ -190,19 +225,11 @@ export function dispatchFollowupTicket(
   existing.updatedAt = now
   dependencies.repo.tickets.save(existing)
 
-  const { ticket: updated, input } = tickets.addInput(options.ticketId, {
-    id: key('input', options.ticketId, now),
-    kind: 'note',
+  return deliverOrResumeInput(dependencies, tickets, {
+    ticketId: options.ticketId,
     text: options.text,
-    at: now,
-    isOwner: false,
+    kind: 'note',
+    driver: options.driver,
+    model: options.model,
   })
-
-  if (runningAssignment(updated)) {
-    dependencies.executor.deliverInputs(options.ticketId, [input.id])
-    return tickets.require(options.ticketId)
-  }
-
-  ensureQueuedAssignment(dependencies, updated, options)
-  return tickets.require(options.ticketId)
 }
