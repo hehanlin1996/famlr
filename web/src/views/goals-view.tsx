@@ -153,10 +153,10 @@ function GoalDetailPane(properties: Readonly<{
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
           {goal.status === 'active'
-            ? <button className="btn btn-sm" type="button" onClick={() => onUpdateStatus(goal.id, 'paused')}>{t('goals.pause')}</button>
-            : <button className="btn btn-terra btn-sm" type="button" onClick={() => onUpdateStatus(goal.id, 'active')}>{t('goals.resume')}</button>}
-          <button className="btn btn-sm" type="button" onClick={() => onUpdateStatus(goal.id, 'achieved')}>{t('goals.achieve')}</button>
-          <button className="btn btn-sm" type="button" onClick={() => onUpdateStatus(goal.id, 'cancelled')}>{t('goals.cancel')}</button>
+            ? <button className="btn btn-sm" data-action="pause" type="button" onClick={() => onUpdateStatus(goal.id, 'paused')}>{t('goals.pause')}</button>
+            : <button className="btn btn-terra btn-sm" data-action="resume" type="button" onClick={() => onUpdateStatus(goal.id, 'active')}>{t('goals.resume')}</button>}
+          <button className="btn btn-sm" data-action="achieve" type="button" onClick={() => onUpdateStatus(goal.id, 'achieved')}>{t('goals.achieve')}</button>
+          <button className="btn btn-sm" data-action="cancel" type="button" onClick={() => onUpdateStatus(goal.id, 'cancelled')}>{t('goals.cancel')}</button>
         </div>
       </div>
       <GoalProbesLayer probes={probes} t={t} />
@@ -186,7 +186,7 @@ function GoalsListPane(properties: Readonly<{
       <div style={{ display: 'flex', justifyContent: SPACE_BETWEEN, alignItems: 'center', marginBottom: 4, gap: 8, flexWrap: 'wrap' }}>
         <div className="pills">
           {GOAL_FILTERS.map(filter => (
-            <button key={filter} className={statusFilter === filter ? 'pill active' : 'pill'} type="button" onClick={() => properties.onSelectFilter(filter)}>
+            <button key={filter} className={statusFilter === filter ? 'pill active' : 'pill'} data-filter={filter} type="button" onClick={() => properties.onSelectFilter(filter)}>
               {t(`goals.${filter}`)}
             </button>
           ))}
@@ -238,16 +238,17 @@ export function GoalsView(properties: Readonly<GoalsViewProperties>): ReactEleme
         setShowNewForm(false)
         setNewTitle('')
         setSelectedGoalId(created.id)
-        onToast(t('toast.goalCreated', { id: created.id }))
+        onToast(t('toast.goalCreated', { id: created.title }))
         await onRefresh()
       })
       .catch((error: unknown) => onToast(error instanceof Error ? error.message : String(error)))
   }
 
   const handleUpdateStatus = (goalId: string, status: string): void => {
+    const goalTitle = overview.goals.find(item => item.id === goalId)?.title ?? goalId
     void apiFetch(`/api/goals/${encodeURIComponent(goalId)}/status`, { method: 'POST', body: JSON.stringify({ status }) })
       .then(async () => {
-        onToast(t('toast.goalUpdated', { id: goalId, status }))
+        onToast(t('toast.goalUpdated', { id: goalTitle, status }))
         await onRefresh()
       })
       .catch((error: unknown) => onToast(error instanceof Error ? error.message : String(error)))

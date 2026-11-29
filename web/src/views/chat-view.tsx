@@ -30,12 +30,13 @@ function ChatMessageList(properties: Readonly<{
   messages: ChatMessage[]
   overview: OverviewData
   isWaitingReply: boolean
+  isPolicyPaused: boolean
   streamIds: ReadonlySet<string>
   t: TranslateFunction
   onOpenTicket: (ticketId: string) => void
   onStreamProgress: () => void
 }>): ReactElement {
-  const { messages, overview, isWaitingReply, streamIds, t, onOpenTicket, onStreamProgress } = properties
+  const { messages, overview, isWaitingReply, isPolicyPaused, streamIds, t, onOpenTicket, onStreamProgress } = properties
   return (
     <div className="chat-inner" id="chat-log">
       {messages.length === 0 && (
@@ -73,7 +74,9 @@ function ChatMessageList(properties: Readonly<{
         )
       })}
       {isWaitingReply && (
-        <div className="msg-a msg-waiting" id="chat-waiting-indicator">{t('chat.waitingReply')}</div>
+        <div className="msg-a msg-waiting" id="chat-waiting-indicator">
+          {t(isPolicyPaused ? 'chat.waitingPaused' : 'chat.waitingReply')}
+        </div>
       )}
     </div>
   )
@@ -241,6 +244,7 @@ export function ChatView(properties: Readonly<ChatViewProperties>): ReactElement
         <ChatMessageList
           messages={messages}
           overview={overview}
+          isPolicyPaused={overview.policy?.value?.paused === true}
           isWaitingReply={isWaitingReply}
           streamIds={streamIds}
           t={t}

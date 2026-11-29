@@ -4,9 +4,11 @@ import path from 'node:path'
 
 const SKILLS_DIR_NAME = 'skills'
 const SKILL_MANIFEST = 'SKILL.md'
-const AGENTS_SKILLS_REL = path.join('.agents', SKILLS_DIR_NAME)
+const AGENTS_DIR_NAME = '.agents'
+const AGENTS_SKILLS_REL = path.join(AGENTS_DIR_NAME, SKILLS_DIR_NAME)
+const AGENTS_SKILLS_JSON_REL = path.join(AGENTS_DIR_NAME, 'skills.json')
 const CLAUDE_SKILLS_REL = path.join('.claude', SKILLS_DIR_NAME)
-const EXCLUDE_ENTRIES = ['.agents/skills/', '.claude/skills/', '.agents/plugins/famlr/']
+const EXCLUDE_ENTRIES = ['.agents/skills/', '.agents/skills.json', '.claude/skills/', '.agents/plugins/famlr/']
 
 function findBundledSkillsDirectory(): string | undefined {
   let current = path.dirname(new URL(import.meta.url).pathname)
@@ -108,10 +110,48 @@ function pruneBrokenSymlinks(directory: string): void {
   }
 }
 
+function writeAgentsSkillsJson(cwd: string, roots: string[]): void {
+  const agentsDirectory = path.join(cwd, AGENTS_DIR_NAME)
+  fs.mkdirSync(agentsDirectory, { recursive: true })
+  const payload = {
+    entries: roots.map(entryPath => ({ path: entryPath })),
+  }
+  fs.writeFileSync(path.join(cwd, AGENTS_SKILLS_JSON_REL), `${JSON.stringify(payload, null, 2)}\n`, 'utf8')
+}
+
+function resolveRealRoot(directory: string | undefined): string | undefined {
+  if (directory === undefined || directory === '' || !fs.existsSync(directory)) {
+    return undefined
+  }
+  return fs.realpathSync(directory)
+}
+
+function collectRuntimeSkillState(options: {
+  famlrHome?: string
+  bundledSkillsDir?: string
+}): { skills: Map<string, string>, skillRoots: string[] } {
+  const skills = new Map<string, string>()
+  const skillRoots: string[] = []
+  const bundledRoot = resolveRealRoot(options.bundledSkillsDir ?? findBundledSkillsDirectory())
+  if (bundledRoot !== undefined) {
+    skillRoots.push(bundledRoot)
+    collectSkillsFromRoot(bundledRoot, skills)
+  }
+  const homeDirectory = options.famlrHome !== undefined && options.famlrHome !== ''
+    ? path.join(options.famlrHome, SKILLS_DIR_NAME)
+    : undefined
+  const homeRoot = resolveRealRoot(homeDirectory)
+  if (homeRoot !== undefined && !skillRoots.includes(homeRoot)) {
+    skillRoots.push(homeRoot)
+    collectSkillsFromRoot(homeRoot, skills)
+  }
+  return { skills, skillRoots }
+}
+
 /**
  * Projects bundled and `<famlrHome>/skills/` skill directories into the agent's
- * native skill discovery directories under `cwd` via symlinks and excludes them
- * from Git status via `.git/info/exclude`.
+ * native skill discovery directories under `cwd` via symlinks (and `.agents/skills.json`
+ * for `agy`) and excludes them from Git status via `.git/info/exclude`.
  */
 export function projectRuntimeSkills(options: {
   cwd: string
@@ -119,16 +159,15 @@ export function projectRuntimeSkills(options: {
   driverKind?: DriverKind
   bundledSkillsDir?: string
 }): void {
-  const skills = new Map<string, string>()
-  collectSkillsFromRoot(options.bundledSkillsDir ?? findBundledSkillsDirectory(), skills)
-  if (options.famlrHome !== undefined && options.famlrHome !== '') {
-    collectSkillsFromRoot(path.join(options.famlrHome, SKILLS_DIR_NAME), skills)
-  }
+  const { skills, skillRoots } = collectRuntimeSkillState(options)
   if (skills.size === 0) {
     return
   }
 
   ensureGitInfoExclude(options.cwd)
+  if (options.driverKind === undefined || options.driverKind === 'agy') {
+    writeAgentsSkillsJson(options.cwd, skillRoots)
+  }
   const targetRoots = [path.join(options.cwd, AGENTS_SKILLS_REL)]
   if (options.driverKind === undefined || options.driverKind === 'claude') {
     targetRoots.push(path.join(options.cwd, CLAUDE_SKILLS_REL))

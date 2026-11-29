@@ -21,7 +21,7 @@ import { FamlrDaemon } from '../../src/daemon/daemon.ts'
 import { threadKey } from '../../src/shared/ids.ts'
 import { sleep } from '../../src/shared/runtime.ts'
 import { listChatMessages } from '../../src/web/api-chat.ts'
-import { defaultHerdrBridge } from '../../src/web/herdr-socket.ts'
+import { defaultHerdrBridge } from '../../src/web/host-herdr.ts'
 import { execCommand, readJsonBody, sendError } from '../../src/web/http-utilities.ts'
 import {
   readWebLock,
@@ -793,7 +793,7 @@ process.exit(0);
       ['DELETE', '/api/policy'],
       ['DELETE', '/api/sources'],
       ['GET', '/api/unknown'],
-      ['DELETE', '/api/herdr/panes'],
+      ['DELETE', '/api/hosts/sessions'],
     ] as const) {
       expect(await fetchStatusCode(`${base}${endpoint}`, { method })).toBe(404)
     }
@@ -895,36 +895,36 @@ process.exit(0);
     })).toBe(200)
     expect(await fetchStatusCode(`${base}/api/chat`, { method: 'POST', body: '{bad-json' })).toBe(400)
 
-    expect(await fetchStatusCode(`${base}/api/herdr/panes`)).toBe(200)
-    expect(await fetchStatusCode(`${base}/api/herdr/panes/w1:p1/input`, {
+    expect(await fetchStatusCode(`${base}/api/hosts/sessions`)).toBe(200)
+    expect(await fetchStatusCode(`${base}/api/hosts/sessions/w1:p1/input`, {
       method: 'POST',
       body: JSON.stringify({ text: 'echo hi', keys: ['Enter'] }),
     })).toBe(200)
-    expect(await fetchStatusCode(`${base}/api/herdr/panes/w1:p1/input`, {
+    expect(await fetchStatusCode(`${base}/api/hosts/sessions/w1:p1/input`, {
       method: 'POST',
       body: JSON.stringify({ keys: ['Enter'] }),
     })).toBe(200)
-    expect(await fetchStatusCode(`${base}/api/herdr/panes/w1:p1/input`, {
+    expect(await fetchStatusCode(`${base}/api/hosts/sessions/w1:p1/input`, {
       method: 'POST',
       body: JSON.stringify({ text: 'fail-send' }),
     })).toBe(502)
-    expect(await fetchStatusCode(`${base}/api/herdr/panes/w1:p1/input`, {
+    expect(await fetchStatusCode(`${base}/api/hosts/sessions/w1:p1/input`, {
       method: 'POST',
       body: JSON.stringify({ keys: ['FailKey'] }),
     })).toBe(502)
-    expect(await fetchStatusCode(`${base}/api/herdr/panes/w1:p1/input`, {
+    expect(await fetchStatusCode(`${base}/api/hosts/sessions/w1:p1/input`, {
       method: 'POST',
       body: JSON.stringify({}),
     })).toBe(400)
 
     writeConfigWithTerminalInput(famlrHome, false)
-    expect(await fetchStatusCode(`${base}/api/herdr/panes/w1:p1/input`, {
+    expect(await fetchStatusCode(`${base}/api/hosts/sessions/w1:p1/input`, {
       method: 'POST',
       body: JSON.stringify({ text: 'blocked' }),
     })).toBe(403)
 
     const herdrSse = await readSseUntil(
-      `${base}/api/herdr/panes/w1:p1/stream`,
+      `${base}/api/hosts/sessions/w1:p1/stream`,
       text => text.includes('event: delta') && text.lastIndexOf('event: snapshot') > text.indexOf('event: delta'),
       6000,
     )
@@ -1099,8 +1099,8 @@ process.exit(0);
     expect(await fetchStatusCode(`${base}/api/wiki`, { method: 'POST' })).toBe(404)
     expect(await fetchStatusCode(`${base}/api/logs`, { method: 'POST' })).toBe(404)
     expect(await fetchStatusCode(`${base}/api/chat`, { method: 'GET' })).toBe(404)
-    expect(await fetchStatusCode(`${base}/api/herdr/panes`, { method: 'POST' })).toBe(404)
-    expect(await fetchStatusCode(`${base}/api/herdr/panes/p1/input`, { method: 'GET' })).toBe(404)
+    expect(await fetchStatusCode(`${base}/api/hosts/sessions`, { method: 'POST' })).toBe(404)
+    expect(await fetchStatusCode(`${base}/api/hosts/sessions/p1/input`, { method: 'GET' })).toBe(404)
     expect(await fetchStatusCode(`${base}/api/overview`)).toBe(200)
 
     await client.rpc({
@@ -1121,7 +1121,7 @@ process.exit(0);
       '/api/policy',
       '/api/sources',
       '/api/wiki',
-      '/api/herdr/panes',
+      '/api/hosts/sessions',
     ]) {
       const fakeResponse = createFakeResponse()
       if (fakeUrl === '/api/events') {
@@ -1184,7 +1184,7 @@ process.exit(0);
 
     // Herdr pane stream when readPaneAnsi returns null
     const controller = new AbortController()
-    const streamResponse = await fetch(`${base}/api/herdr/panes/p1/stream`, { signal: controller.signal })
+    const streamResponse = await fetch(`${base}/api/hosts/sessions/p1/stream`, { signal: controller.signal })
     expect(streamResponse.status).toBe(200)
     await sleep(100)
     controller.abort()

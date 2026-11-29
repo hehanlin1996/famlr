@@ -82,7 +82,7 @@ Read [`features/README.md`](./features/README.md) first, then follow the matchin
   ```bash
   .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web-browser --env /tmp/famlr-verify-<runId>/verify.env
   ```
-  Seeds realistic `active` / `attention` tickets and a `paused` goal into `$FAMLR_HOME/state.db`, starts `famlr --home "$FAMLR_HOME" web start --host 127.0.0.1 --port <port>`, and drives headless `/usr/bin/google-chrome` via Playwright (`scripts/verify-web-browser.py`) across `zh-CN`/`en` i18n persistence, all 8 views (`Board`, `Inbox`, `Goals`, `Chat`, `Terminals` with default Read-Only Lock, `Wiki`, `Control` with plugin panels, `Logs`), and the 3-layer Ticket Modal, failing on any `pageerror` or `console.error` (`SMOKE_WEB_BROWSER_OK`) and saving screenshots to `$EVIDENCE_DIR/web-browser/`.
+  Seeds realistic `active` / `attention` tickets and a `paused` goal into `$FAMLR_HOME/state.db`, starts `famlr --home "$FAMLR_HOME" web start --host 127.0.0.1 --port <port>`, and drives headless `/usr/bin/google-chrome` via Playwright (`scripts/verify-web-browser.py`) across `zh-CN`/`en` i18n persistence, all 8 views (`Board`, `Inbox`, `Goals` with filter pills & reload Wiki persistence, `Chat`, `Terminals` with Read-Only Lock toggle, theme switching & copy button, `Wiki` with file switching & reload persistence, `Control` with plugin panels & rollback, `Logs`), the 3-layer Ticket Modal (including Live Terminal navigation), and mobile drawer/overflow checks, failing on any `pageerror` or `console.error` (`SMOKE_WEB_BROWSER_OK`) and saving screenshots to `$EVIDENCE_DIR/web-browser/`.
 
 - **Mobile Web Poteto-Mode E2E (375x812 touch Chrome + deterministic reply stub, 0 tokens):**
   ```bash
@@ -106,7 +106,7 @@ Read [`features/README.md`](./features/README.md) first, then follow the matchin
   ```bash
   .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-v06 --env /tmp/famlr-verify-<runId>/verify.env
   ```
-  Verifies `famlr.config.json`, seeded `telemetry` and `cron` (`proactive-heartbeat`) sources, `famlr internal source-telemetry`, tiered `sourceCrudApproval` enforcement via `famlr-mcp`, and Web endpoints `/api/plugins/panels` and `/api/herdr/panes` (`SMOKE_V06_OK`).
+  Verifies `famlr.config.json`, seeded `telemetry` and `cron` (`proactive-heartbeat`) sources, `famlr internal source-telemetry`, tiered `sourceCrudApproval` enforcement via `famlr-mcp`, and Web endpoints `/api/plugins/panels` and `/api/hosts/sessions` (`SMOKE_V06_OK`).
 
 - **Docker Full-Isolation Install Smoke (bare `ubuntu:24.04`):**
   ```bash
@@ -153,7 +153,7 @@ Always run `cleanup` after verification (including after any failed attempt):
 | `smoke-web-mobile --env <file>` | Run 375x812 touch Chrome E2E, card sanitization/height bounds, & async mobile chat SSE reply (`$EVIDENCE_DIR/web-mobile/`) |
 | `smoke-l3a-feishu --env <file>` | Run automated `source-feishu` text, `<20MB`/`>=20MB` media, & self-echo filter smoke with mock `lark-cli` |
 | `smoke-v05-goals --env <file>` | Run 0-token `famlr_goal` MCP create, `probeCommand` silent/hit gate, & `famlr goals close` cascade smoke |
-| `smoke-v06 --env <file>` | Run 0-token `famlr.config.json`, `telemetry` & `proactive-heartbeat`, `sourceCrudApproval`, & `/api/plugins/panels` + `/api/herdr/panes` smoke |
+| `smoke-v06 --env <file>` | Run 0-token `famlr.config.json`, `telemetry` & `proactive-heartbeat`, `sourceCrudApproval`, & `/api/plugins/panels` + `/api/hosts/sessions` smoke |
 | `smoke-docker-install` | Run bare `ubuntu:24.04` Docker full-isolation install & login-shell verification (`scripts/verify-docker-install.sh --cleanup`) |
 | `capture-evidence --env <file>` | Snapshot logs, trace, CLI views, and `state.db` summary to `$EVIDENCE_DIR/snapshot/` |
 | `cleanup --env <file>` | Stop isolated daemon & Herdr session, delete scratch dirs, preserve `$EVIDENCE_DIR` |

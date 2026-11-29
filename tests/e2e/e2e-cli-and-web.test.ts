@@ -275,12 +275,12 @@ describe('e2e CLI & Web Dashboard full coverage', () => {
     expect(await fetchStatus(`${base}/api/sources/cron/toggle`, { method: 'POST', body: JSON.stringify({ enabled: true }) })).toBe(200)
     expect(await fetchStatus(`${base}/api/plugins/panels`)).toBe(200)
 
-    expect(await fetchStatus(`${base}/api/herdr/panes`)).toBe(200)
-    expect(await fetchStatus(`${base}/api/herdr/panes/w1:p1/input`, { method: 'POST', body: JSON.stringify({ text: 'echo hi' }) })).toBe(502)
-    expect(await fetchStatus(`${base}/api/herdr/panes/w1:p1/input`, { method: 'POST', body: JSON.stringify({ keys: ['Enter'] }) })).toBe(502)
+    expect(await fetchStatus(`${base}/api/hosts/sessions`)).toBe(200)
+    expect(await fetchStatus(`${base}/api/hosts/sessions/w1:p1/input`, { method: 'POST', body: JSON.stringify({ text: 'echo hi' }) })).toBe(502)
+    expect(await fetchStatus(`${base}/api/hosts/sessions/w1:p1/input`, { method: 'POST', body: JSON.stringify({ keys: ['Enter'] }) })).toBe(502)
 
     const streamController = new AbortController()
-    const streamResponse = await fetch(`${base}/api/herdr/panes/w1:p1/stream`, { signal: streamController.signal })
+    const streamResponse = await fetch(`${base}/api/hosts/sessions/w1:p1/stream`, { signal: streamController.signal })
     expect(streamResponse.status).toBe(200)
     streamController.abort()
 

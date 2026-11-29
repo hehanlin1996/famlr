@@ -88,7 +88,7 @@ function useHostSessionStream(sessionId: string | undefined): string {
 
 function PaneListSidebar(properties: Readonly<{
   panes: HostSessionDto[]
-  backend: HostBackendKind
+  backend: HostBackendKind | undefined
   available: boolean
   activePaneId?: string
   t: TranslateFunction
@@ -101,10 +101,10 @@ function PaneListSidebar(properties: Readonly<{
       <div style={{ ...HEADER_ROW_STYLE, marginBottom: 8, gap: 6 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <strong style={{ fontSize: 13 }}>{t('terminals.panesTitle')}</strong>
-          <span className="status-chip">{backend.toUpperCase()}</span>
+          {backend !== undefined && <span className="status-chip">{backend.toUpperCase()}</span>}
         </div>
         <button className="btn btn-sm" id="terminals-refresh-btn" type="button" onClick={onRefresh}>
-          {t('logs.refresh')}
+          {t('terminals.refresh')}
         </button>
       </div>
       {!available && <div className="empty-note">{t('terminals.unavailable')}</div>}
@@ -115,7 +115,7 @@ function PaneListSidebar(properties: Readonly<{
           className={pane.paneId === activePaneId ? 'split-item selected' : 'split-item'}
           onClick={() => onSelectPane(pane.paneId)}
         >
-          <div style={{ fontWeight: 600, fontSize: 13 }}>{pane.agentName ?? pane.title ?? pane.paneId}</div>
+          <div style={{ fontWeight: 600, fontSize: 13, overflowWrap: 'anywhere' }}>{pane.agentName ?? pane.title ?? pane.paneId}</div>
           <div style={{ fontSize: '11.5px', color: INK_3_VAR }}>
             {`${pane.paneId} · ${pane.state ?? 'unknown'}`}
           </div>
@@ -170,7 +170,7 @@ function resolveNextSelectedPaneId(
 
 function useHostSessionsState(initialAgentName?: string): {
   panes: HostSessionDto[]
-  backend: HostBackendKind
+  backend: HostBackendKind | undefined
   available: boolean
   allowInputConfig: boolean
   selectedPaneId?: string
@@ -178,7 +178,7 @@ function useHostSessionsState(initialAgentName?: string): {
   loadPanes: () => Promise<void>
 } {
   const [panes, setPanes] = useState<HostSessionDto[]>([])
-  const [backend, setBackend] = useState<HostBackendKind>('herdr')
+  const [backend, setBackend] = useState<HostBackendKind | undefined>(undefined)
   const [available, setAvailable] = useState(true)
   const [allowInputConfig, setAllowInputConfig] = useState(true)
   const [selectedPaneId, setSelectedPaneId] = useState<string | undefined>(undefined)
@@ -193,7 +193,7 @@ function useHostSessionsState(initialAgentName?: string): {
         panes?: HostSessionDto[]
       }>('/api/hosts/sessions')
       const nextPanes = data.sessions ?? data.panes ?? []
-      setBackend(data.backend ?? 'herdr')
+      setBackend(data.backend)
       setAvailable(data.available !== false)
       setAllowInputConfig(data.allowTerminalInput !== false)
       setPanes(nextPanes)
@@ -226,9 +226,9 @@ function TerminalPaneHeader(properties: Readonly<{
   const { title, cwd, theme, allowInputConfig, isUnlocked, t, onSelectTheme, onCopy, onToggleLock } = properties
   return (
     <div style={{ ...HEADER_ROW_STYLE, marginBottom: 10, gap: 10, flexWrap: 'wrap' }}>
-      <div>
-        <strong>{title}</strong>
-        {cwd !== undefined && <div style={{ fontSize: 12, color: INK_3_VAR }}>{cwd}</div>}
+      <div style={{ minWidth: 0 }}>
+        <strong style={{ overflowWrap: 'anywhere' }}>{title}</strong>
+        {cwd !== undefined && <div style={{ fontSize: 12, color: INK_3_VAR, overflowWrap: 'anywhere' }}>{cwd}</div>}
       </div>
       <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
         <select
@@ -280,6 +280,22 @@ function resolveActivePaneTitle(activePane: HostSessionDto | undefined, t: Trans
   return activePane.agentName ?? activePane.title ?? activePane.paneId
 }
 
+function isRequestedAgentMissing(initialAgentName: string | undefined, panes: HostSessionDto[]): boolean {
+  if (initialAgentName === undefined || initialAgentName === '' || panes.length === 0) {
+    return false
+  }
+  return panes.every(pane => pane.agentName !== initialAgentName && pane.title !== initialAgentName)
+}
+
+function persistTerminalTheme(nextTheme: TerminalThemeId): void {
+  try {
+    globalThis.localStorage?.setItem(THEME_STORAGE_KEY, nextTheme)
+  }
+  catch {
+    // Ignore storage errors.
+  }
+}
+
 export function TerminalsView(properties: Readonly<TerminalsViewProperties>): ReactElement {
   const { initialAgentName, t, onToast } = properties
   const { panes, backend, available, allowInputConfig, selectedPaneId, setSelectedPaneId, loadPanes } = useHostSessionsState(initialAgentName)
@@ -292,19 +308,12 @@ export function TerminalsView(properties: Readonly<TerminalsViewProperties>): Re
 
   const handleSelectTheme = (nextTheme: TerminalThemeId): void => {
     setTheme(nextTheme)
-    try {
-      globalThis.localStorage?.setItem(THEME_STORAGE_KEY, nextTheme)
-    }
-    catch {
-      // Ignore storage errors.
-    }
+    persistTerminalTheme(nextTheme)
   }
 
   const handleCopyOutput = (): void => {
     const plain = stripAnsiSequences(terminalText)
-    void navigator.clipboard?.writeText(plain).then(() => {
-      onToast(t('terminals.copied'))
-    }).catch(() => {})
+    void navigator.clipboard?.writeText(plain).then(() => onToast(t('terminals.copied'))).catch(() => {})
   }
 
   const sendInputPayload = (payload: { text?: string, keys?: string[] }): void => {
@@ -322,12 +331,18 @@ export function TerminalsView(properties: Readonly<TerminalsViewProperties>): Re
 
   const activeTitle = resolveActivePaneTitle(activePane, t)
   const shouldShowInputBar = Boolean(allowInputConfig && isUnlocked && activePane)
+  const isMissingRequested = isRequestedAgentMissing(initialAgentName, panes)
 
   return (
     <section className="view active" id="view-terminals">
       <div className="split-layout">
         <PaneListSidebar panes={panes} backend={backend} available={available} activePaneId={activePane?.paneId} t={t} onSelectPane={setSelectedPaneId} onRefresh={() => void loadPanes()} />
-        <div className="panel" style={{ maxWidth: 'none', margin: 0 }}>
+        <div className="panel" style={{ maxWidth: 'none', margin: 0, minWidth: 0 }}>
+          {isMissingRequested && initialAgentName !== undefined && (
+            <div className="empty-note" style={{ marginBottom: 8, padding: '6px 10px' }}>
+              {t('terminals.notFoundForAgent', { agent: initialAgentName })}
+            </div>
+          )}
           <TerminalPaneHeader
             title={activeTitle}
             cwd={activePane?.cwd}

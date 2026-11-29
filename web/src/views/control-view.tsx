@@ -83,14 +83,16 @@ function SourcesPanel(properties: Readonly<{
           </button>
         </div>
       ))}
-      <div className="setting-row">
-        <span>
-          <strong>local</strong>
-          {' '}
-          <span style={MUTED_TEXT_STYLE}>(CLI &amp; Web)</span>
-        </span>
-        <span style={{ color: 'var(--sage)' }}>{t('control.builtin')}</span>
-      </div>
+      {sources.every(source => source.id !== 'local') && (
+        <div className="setting-row">
+          <span>
+            <strong>local</strong>
+            {' '}
+            <span style={MUTED_TEXT_STYLE}>(CLI &amp; Web)</span>
+          </span>
+          <span style={{ color: 'var(--sage)' }}>{t('control.builtin')}</span>
+        </div>
+      )}
     </div>
   )
 }

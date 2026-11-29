@@ -1,8 +1,8 @@
 import type { HostBackendKind, HostCapabilitiesDto, HostSessionDto } from '../shared/web-contract.ts'
-import type { HerdrBridge } from './herdr-socket.ts'
+import type { HerdrBridge } from './host-herdr.ts'
 import { loadFamlrConfig } from '../config/index.ts'
 import { TerminalHostKind } from '../shared/constants.ts'
-import { defaultHerdrBridge } from './herdr-socket.ts'
+import { defaultHerdrBridge } from './host-herdr.ts'
 import { execCommand } from './http-utilities.ts'
 
 export interface HostSessionBridge {
