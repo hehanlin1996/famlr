@@ -1,6 +1,6 @@
 # famlr
 
-English | [简体中文](./README.zh-CN.md)
+English | [简体中文](./README.zh-CN.md) | [Documentation Wiki](https://hehanlin1996.github.io/famlr/) | [中文文档](https://hehanlin1996.github.io/famlr/zh/)
 
 `famlr` (short for _Familiar_) is a single-user, self-hosted (BYOC) **Always-on Personal Agent & Task Orchestrator**.
 

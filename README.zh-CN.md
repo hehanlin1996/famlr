@@ -1,6 +1,6 @@
 # famlr
 
-[English](./README.md) | 简体中文
+[English](./README.md) | 简体中文 | [中文文档 Wiki](https://hehanlin1996.github.io/famlr/zh/) | [English Wiki](https://hehanlin1996.github.io/famlr/)
 
 `famlr`（取意 _Familiar_，随身伙伴）是一款面向个人开发者的 **单用户自托管（BYOC）Always-on Personal Agent 与任务编排系统**。
 
