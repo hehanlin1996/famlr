@@ -43,6 +43,7 @@ export default withMermaid(
                 items: [
                   { text: 'Getting Started', link: '/guide/getting-started' },
                   { text: 'Core Concepts', link: '/guide/concepts' },
+                  { text: 'Comparison', link: '/guide/comparison' },
                   { text: 'CLI Usage', link: '/guide/cli' },
                   { text: 'Web Console & Mobile', link: '/guide/web-console' },
                   { text: 'Sources & Triggers', link: '/guide/sources' },
@@ -122,6 +123,7 @@ export default withMermaid(
                 items: [
                   { text: '快速开始', link: '/zh/guide/getting-started' },
                   { text: '核心概念', link: '/zh/guide/concepts' },
+                  { text: '竞品与生态对比', link: '/zh/guide/comparison' },
                   { text: 'CLI 使用手册', link: '/zh/guide/cli' },
                   { text: 'Web 控制台与移动端', link: '/zh/guide/web-console' },
                   { text: '触发源与渠道接入', link: '/zh/guide/sources' },

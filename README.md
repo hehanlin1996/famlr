@@ -230,17 +230,30 @@ Key environment variables: `FAMLR_HOME` (data directory, default `~/.famlr`), `F
 
 ---
 
+## How `famlr` Compares
+
+| Tool        | Layer & Positioning                          | Deployment & Data                                       | Primary Interface                              |
+| :---------- | :------------------------------------------- | :------------------------------------------------------ | :--------------------------------------------- |
+| **`famlr`** | Always-on personal agent & task orchestrator | **100% local BYOC** (SQLite + Git Wiki)                 | **Feishu (DM/Group/Cards)** + Web/Mobile + CLI |
+| **Herdr**   | Agent-native Rust terminal multiplexer       | Local binary (used as `famlr`'s default `TerminalHost`) | Terminal TUI + CLI / Socket API                |
+| **Orca**    | Multi-agent coding IDE & fleet orchestrator  | Local desktop/mobile app + worktrees                    | Desktop GUI + Mobile companion                 |
+| **Muse**    | Cloud always-on consumer personal agent      | Cloud **Muse Secure VM** (Meta Spark)                   | WhatsApp + Consumer Mobile/Desktop Apps        |
+
+See the full [Ecosystem & Comparison](https://hehanlin1996.github.io/famlr/guide/comparison) guide for a detailed breakdown.
+
+---
+
 ## Documentation Wiki
 
 Full bilingual documentation is hosted on GitHub Pages at **[hehanlin1996.github.io/famlr](https://hehanlin1996.github.io/famlr/)** ([中文版](https://hehanlin1996.github.io/famlr/zh/)):
 
-| Section          | Topics                                                                                                                                                      | Link                                                                         |
-| :--------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------- |
-| **User Guide**   | Getting Started, Core Concepts, CLI, Web Console, Sources, [Feishu Scenarios](https://hehanlin1996.github.io/famlr/guide/feishu), Configuration, Operations | [Guide](https://hehanlin1996.github.io/famlr/guide/getting-started)          |
-| **Architecture** | System Overview, Data Flow, Security & Isolation, Drivers & Terminals                                                                                       | [Architecture](https://hehanlin1996.github.io/famlr/architecture/overview)   |
-| **Modules**      | `core/` & `store/`, `daemon/` & `bus/` & `mcp/`, `agent/` & `sources/`, `web/` & `config/` & `plugins/`                                                     | [Modules](https://hehanlin1996.github.io/famlr/modules/)                     |
-| **Development**  | Contributing, Plugin SDK, Testing & Verification, Self-Iteration Workflow                                                                                   | [Development](https://hehanlin1996.github.io/famlr/development/contributing) |
-| **Reference**    | CLI Commands & Environment Variables, `famlr-mcp` Tools & Web HTTP/SSE API                                                                                  | [Reference](https://hehanlin1996.github.io/famlr/reference/cli-and-env)      |
+| Section          | Topics                                                                                                                                                                                                                           | Link                                                                         |
+| :--------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------- |
+| **User Guide**   | Getting Started, Core Concepts, [Comparison](https://hehanlin1996.github.io/famlr/guide/comparison), CLI, Web Console, Sources, [Feishu Scenarios](https://hehanlin1996.github.io/famlr/guide/feishu), Configuration, Operations | [Guide](https://hehanlin1996.github.io/famlr/guide/getting-started)          |
+| **Architecture** | System Overview, Data Flow, Security & Isolation, Drivers & Terminals                                                                                                                                                            | [Architecture](https://hehanlin1996.github.io/famlr/architecture/overview)   |
+| **Modules**      | `core/` & `store/`, `daemon/` & `bus/` & `mcp/`, `agent/` & `sources/`, `web/` & `config/` & `plugins/`                                                                                                                          | [Modules](https://hehanlin1996.github.io/famlr/modules/)                     |
+| **Development**  | Contributing, Plugin SDK, Testing & Verification, Self-Iteration Workflow                                                                                                                                                        | [Development](https://hehanlin1996.github.io/famlr/development/contributing) |
+| **Reference**    | CLI Commands & Environment Variables, `famlr-mcp` Tools & Web HTTP/SSE API                                                                                                                                                       | [Reference](https://hehanlin1996.github.io/famlr/reference/cli-and-env)      |
 
 ---
 
