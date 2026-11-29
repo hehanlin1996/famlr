@@ -6,9 +6,9 @@ Goals and proactive tracking lets `famlr-main` and the operator track multi-week
 
 - `goals-mcp-and-wiki` creates, lists, queries, pauses, resumes, achieves, and cancels goals via `famlr_goal` (exposed to `main`/`cli`, hidden/blocked for `executor` role/token) and scaffolds `<wikiDir>/wiki/goals/<slug>.md` (delegated from Bus RPC to daemon helper).
 - `goals-cli-and-cascade` inspects and transitions goals via `famlr goals` (with optional `--reason`) and atomically disables linked `cron` jobs/custom sources and stops open child tickets on pause/close.
-- `cron-probe-gate` executes `CronJobSpec.probeCommand` before emitting triggers (suppressing on non-zero exit, empty stdout, or `SILENT`, and attaching `[Probe output]` on change), with `famlr --home "$FAMLR_HOME" internal source-cron` exiting `0`.
-- `silent-report-and-wakeup` supports `famlr_report(..., silent: true)` to suppress `main.notice` delivery and `scheduleWaitingWakeup` to schedule `at` wakeups for `waiting` tickets.
-- `cooldown-and-auto-pause` filters proactive triggers during `cooldownUntil` and auto-pauses a goal after 3 consecutive `failed` worker reports (`goal.auto_paused`, `[Goal Auto-Paused]` notice).
+- `cron-probe-gate` executes `CronJobSpec.probeCommand` before emitting triggers (suppressing on non-zero exit, empty stdout, or `SILENT`, and attaching `[Probe output]` on every non-silent hit), with `famlr --home "$FAMLR_HOME" internal source-cron` exiting `0`.
+- `silent-report-and-wakeup` supports `famlr_report(..., silent: true)` to suppress `main.notice` delivery and exports `scheduleWaitingWakeup` in `src/sources/cron/` to schedule `at` wakeups for `waiting` tickets.
+- `cooldown-and-auto-pause` filters proactive triggers during `cooldownUntil` at intake (no CLI/MCP setter yet) and auto-pauses a goal after 3 consecutive `failed` worker reports (`goal.auto_paused`, `[Goal Auto-Paused]` notice).
 
 ## How to get to it (user POV)
 

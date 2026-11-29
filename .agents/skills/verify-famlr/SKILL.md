@@ -148,8 +148,12 @@ Always run `cleanup` after verification (including after any failed attempt):
 | `doctor --env <file>` | Read-only health & isolation check |
 | `configure-agy --env <file>` | Insert new policy revision for `VERIFY_DRIVER` (default `agy`) + `VERIFY_MODEL` (default `gemini-4-hydrogen-medium`) |
 | `smoke-l1 --env <file>` | Run 0-token L1 CLI, policy, sources, goals list, 7-day attachment pruning, and `famlr-mcp` stdio JSON-RPC suite |
+| `smoke-web --env <file>` | Run 0-token HTTP/SSE API, wiki Git, policy rollback, source toggle, & paused chat smoke |
+| `smoke-web-browser --env <file>` | Run Chrome + Playwright E2E across `zh-CN`/`en`, all 8 views, & Ticket Modal (`$EVIDENCE_DIR/web-browser/`) |
+| `smoke-web-mobile --env <file>` | Run 375x812 touch Chrome E2E, card sanitization/height bounds, & async mobile chat SSE reply (`$EVIDENCE_DIR/web-mobile/`) |
 | `smoke-l3a-feishu --env <file>` | Run automated `source-feishu` text, `<20MB`/`>=20MB` media, & self-echo filter smoke with mock `lark-cli` |
 | `smoke-v05-goals --env <file>` | Run 0-token `famlr_goal` MCP create, `probeCommand` silent/hit gate, & `famlr goals close` cascade smoke |
+| `smoke-v06 --env <file>` | Run 0-token `famlr.config.json`, `telemetry` & `proactive-heartbeat`, `sourceCrudApproval`, & `/api/plugins/panels` + `/api/herdr/panes` smoke |
 | `smoke-docker-install` | Run bare `ubuntu:24.04` Docker full-isolation install & login-shell verification (`scripts/verify-docker-install.sh --cleanup`) |
 | `capture-evidence --env <file>` | Snapshot logs, trace, CLI views, and `state.db` summary to `$EVIDENCE_DIR/snapshot/` |
 | `cleanup --env <file>` | Stop isolated daemon & Herdr session, delete scratch dirs, preserve `$EVIDENCE_DIR` |
