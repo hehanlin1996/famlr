@@ -13,6 +13,8 @@ Runs `famlr internal source-feishu` as a managed daemon subprocess backed by `la
 - **Threaded replies & reactions**: Adds `OnIt` on inbound triggers, replies in-thread via `DurableOutbox`, and marks `DONE` upon completion.
 - **Group chat admission**: Configurable `groupChatMode` (`mention_only` by default), plus owner-only interactive card actions.
 
+For an illustrated walkthrough of 1-on-1 DMs, rich media attachments, group chat admission, interactive approval cards, and troubleshooting, see [Feishu Integration & Usage Scenarios](/guide/feishu).
+
 ### 2. Cron & Proactive Heartbeat (`cron`)
 
 Runs `famlr internal source-cron` on an interval:

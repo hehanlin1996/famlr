@@ -234,13 +234,13 @@ node dist/cli/main.js attach main
 
 完整中英双语文档已托管至 GitHub Pages：**[hehanlin1996.github.io/famlr/zh/](https://hehanlin1996.github.io/famlr/zh/)**（[English](https://hehanlin1996.github.io/famlr/)）：
 
-| 栏目         | 涵盖内容                                                                                                  | 直达链接                                                                     |
-| :----------- | :-------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------- |
-| **使用指南** | 快速开始、核心概念、CLI、Web 控制台、事件源、配置项、运维排障                                             | [使用指南](https://hehanlin1996.github.io/famlr/zh/guide/getting-started)    |
-| **架构设计** | 系统总览、数据流与状态机、安全与隔离、Driver 与终端宿主                                                   | [架构设计](https://hehanlin1996.github.io/famlr/zh/architecture/overview)    |
-| **模块拆解** | `core/` 与 `store/`、`daemon/` / `bus/` / `mcp/`、`agent/` 与 `sources/`、`web/` / `config/` / `plugins/` | [模块拆解](https://hehanlin1996.github.io/famlr/zh/modules/)                 |
-| **开发文档** | 参与贡献、插件开发 SDK、测试与验证、自迭代工作流                                                          | [开发文档](https://hehanlin1996.github.io/famlr/zh/development/contributing) |
-| **接口参考** | CLI 命令与环境变量、`famlr-mcp` 工具集与 Web HTTP/SSE API                                                 | [接口参考](https://hehanlin1996.github.io/famlr/zh/reference/cli-and-env)    |
+| 栏目         | 涵盖内容                                                                                                                                | 直达链接                                                                     |
+| :----------- | :-------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------- |
+| **使用指南** | 快速开始、核心概念、CLI、Web 控制台、事件源、[飞书使用场景详解](https://hehanlin1996.github.io/famlr/zh/guide/feishu)、配置项、运维排障 | [使用指南](https://hehanlin1996.github.io/famlr/zh/guide/getting-started)    |
+| **架构设计** | 系统总览、数据流与状态机、安全与隔离、Driver 与终端宿主                                                                                 | [架构设计](https://hehanlin1996.github.io/famlr/zh/architecture/overview)    |
+| **模块拆解** | `core/` 与 `store/`、`daemon/` / `bus/` / `mcp/`、`agent/` 与 `sources/`、`web/` / `config/` / `plugins/`                               | [模块拆解](https://hehanlin1996.github.io/famlr/zh/modules/)                 |
+| **开发文档** | 参与贡献、插件开发 SDK、测试与验证、自迭代工作流                                                                                        | [开发文档](https://hehanlin1996.github.io/famlr/zh/development/contributing) |
+| **接口参考** | CLI 命令与环境变量、`famlr-mcp` 工具集与 Web HTTP/SSE API                                                                               | [接口参考](https://hehanlin1996.github.io/famlr/zh/reference/cli-and-env)    |
 
 ---
 

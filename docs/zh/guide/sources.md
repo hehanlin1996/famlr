@@ -13,6 +13,8 @@
 - **线程回复与表情**：收到消息自动贴 `OnIt` 表情，通过 `DurableOutbox` 线程内回复，完成后更新为 `DONE`。
 - **群聊与权限控制**：默认 `groupChatMode: "mention_only"`，交互卡片按钮仅限 Owner 操作。
 
+关于飞书私聊、富媒体附件、群聊准入矩阵、交互卡片审批及排障的图文详解，请参阅 [飞书使用场景详解](/zh/guide/feishu)。
+
 ### 2. 定时任务与主动心跳（`cron`）
 
 通过 `famlr internal source-cron` 调度 `sources/cron.json` 中的定时任务：
