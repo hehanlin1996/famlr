@@ -42,8 +42,20 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
 
-      - name: Build, Typecheck, and Lint with Coverage
-        run: pnpm build && pnpm typecheck && pnpm lint
+      - name: Build
+        run: pnpm build
+
+      - name: Expose famlr-mcp and herdr stub on PATH
+        run: |
+          mkdir -p /tmp/ci-bin
+          ln -sf "$GITHUB_WORKSPACE/dist/cli/main.js" /tmp/ci-bin/famlr
+          ln -sf "$GITHUB_WORKSPACE/dist/mcp/bin.js" /tmp/ci-bin/famlr-mcp
+          printf '#!/usr/bin/env sh\necho "herdr 0.9.5"\n' > /tmp/ci-bin/herdr
+          chmod +x /tmp/ci-bin/herdr
+          echo "/tmp/ci-bin" >> "$GITHUB_PATH"
+
+      - name: Typecheck and Lint with Coverage
+        run: pnpm typecheck && pnpm lint
 
   dependency-review:
     if: github.event_name == 'pull_request'
