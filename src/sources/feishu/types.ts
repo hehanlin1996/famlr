@@ -50,6 +50,7 @@ export interface LarkExecOptions {
 }
 
 export interface LarkRunner {
+  readonly larkCliProfile?: string
   exec: (arguments_: string[], options?: LarkExecOptions) => Promise<LarkCommandResult>
   spawnConsume: (eventKey: string, arguments_: string[]) => LarkConsumeHandle
 }
@@ -106,6 +107,7 @@ export interface DownloadMessageResourceOptions {
   famlrHome: string
   at?: string
   usedFileNames?: Set<string>
+  larkCliProfile?: string
 }
 
 /**

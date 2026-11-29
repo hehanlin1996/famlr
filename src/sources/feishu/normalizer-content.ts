@@ -1,6 +1,6 @@
 import type { TriggerAttachment } from '../../core/index.ts'
 import { asRecord, asString, parseJsonRecord } from '../../shared/json.ts'
-import { buildFeishuAttachment, extractFeishuAttachmentMeta } from './lark-cli.ts'
+import { buildFeishuAttachment, extractFeishuAttachmentMeta } from './attachment-meta.ts'
 
 function extractPostElementText(element: unknown): string {
   const rec = asRecord(element)
@@ -65,20 +65,60 @@ function parseMessageContentRecord(message: Record<string, unknown>): Record<str
   return asRecord(rawContent)
 }
 
-function parsePostImageElement(element: unknown, messageId: string): TriggerAttachment | undefined {
-  const rec = asRecord(element)
-  const imageKey = rec?.tag === 'img' ? asString(rec.image_key) : undefined
+function parsePostImageElement(
+  rec: Record<string, unknown>,
+  messageId: string,
+  larkCliProfile?: string,
+): TriggerAttachment | undefined {
+  const imageKey = asString(rec.image_key)
   if (imageKey === undefined) {
     return undefined
   }
-  const sizeBytes = parsePositiveInt(rec?.file_size ?? rec?.size)
   return buildFeishuAttachment({
     messageId,
     fileKey: imageKey,
     resourceType: 'image',
-    fileName: asString(rec?.file_name) ?? `${imageKey}.png`,
-    sizeBytes,
+    fileName: asString(rec.file_name) ?? `${imageKey}.png`,
+    sizeBytes: parsePositiveInt(rec.file_size ?? rec.size),
+    larkCliProfile,
   })
+}
+
+function parsePostFileMediaElement(
+  rec: Record<string, unknown>,
+  messageId: string,
+  larkCliProfile?: string,
+): TriggerAttachment | undefined {
+  const fileKey = asString(rec.file_key)
+  if (fileKey === undefined) {
+    return undefined
+  }
+  return buildFeishuAttachment({
+    messageId,
+    fileKey,
+    resourceType: 'file',
+    fileName: asString(rec.file_name),
+    sizeBytes: parsePositiveInt(rec.file_size ?? rec.size),
+    larkCliProfile,
+  })
+}
+
+function parsePostMediaElement(
+  element: unknown,
+  messageId: string,
+  larkCliProfile?: string,
+): TriggerAttachment | undefined {
+  const rec = asRecord(element)
+  if (!rec) {
+    return undefined
+  }
+  if (rec.tag === 'img') {
+    return parsePostImageElement(rec, messageId, larkCliProfile)
+  }
+  if (rec.tag === 'media') {
+    return parsePostFileMediaElement(rec, messageId, larkCliProfile)
+  }
+  return undefined
 }
 
 function collectPostLineAttachments(options: {
@@ -86,17 +126,18 @@ function collectPostLineAttachments(options: {
   messageId: string
   seen: Set<string>
   attachments: TriggerAttachment[]
+  larkCliProfile?: string
 }): void {
   if (!Array.isArray(options.line)) {
     return
   }
   for (const element of options.line) {
-    const attachment = parsePostImageElement(element, options.messageId)
+    const attachment = parsePostMediaElement(element, options.messageId, options.larkCliProfile)
     if (!attachment) {
       continue
     }
     const meta = extractFeishuAttachmentMeta(attachment)
-    const dedupeKey = `image:${meta?.fileKey ?? attachment.fileName ?? ''}`
+    const dedupeKey = `${meta?.resourceType ?? 'image'}:${meta?.fileKey ?? attachment.fileName ?? ''}`
     if (options.seen.has(dedupeKey)) {
       continue
     }
@@ -105,7 +146,11 @@ function collectPostLineAttachments(options: {
   }
 }
 
-function extractPostAttachments(postObject: Record<string, unknown>, messageId: string): TriggerAttachment[] {
+function extractPostAttachments(
+  postObject: Record<string, unknown>,
+  messageId: string,
+  larkCliProfile?: string,
+): TriggerAttachment[] {
   const localeObject
     = asRecord(postObject.zh_cn) ?? asRecord(postObject.en_us) ?? asRecord(postObject.ja_jp) ?? postObject
   const content = localeObject.content
@@ -115,7 +160,7 @@ function extractPostAttachments(postObject: Record<string, unknown>, messageId: 
   const attachments: TriggerAttachment[] = []
   const seen = new Set<string>()
   for (const line of content) {
-    collectPostLineAttachments({ line, messageId, seen, attachments })
+    collectPostLineAttachments({ line, messageId, seen, attachments, larkCliProfile })
   }
   return attachments
 }
@@ -127,50 +172,86 @@ function isPostRecord(record: Record<string, unknown>, messageType?: string): bo
     || record.content !== undefined
 }
 
+function extractSingleImageAttachment(
+  contentRecord: Record<string, unknown>,
+  messageId: string,
+  options?: { messageType?: string, larkCliProfile?: string },
+): TriggerAttachment | undefined {
+  const messageType = options?.messageType
+  if (messageType === 'post' || messageType === 'media') {
+    return undefined
+  }
+  const imageKey = asString(contentRecord.image_key)
+  if (imageKey === undefined) {
+    return undefined
+  }
+  return buildFeishuAttachment({
+    messageId,
+    fileKey: imageKey,
+    resourceType: 'image',
+    fileName: asString(contentRecord.file_name) ?? `${imageKey}.png`,
+    sizeBytes: parsePositiveInt(contentRecord.file_size ?? contentRecord.size),
+    larkCliProfile: options?.larkCliProfile,
+  })
+}
+
 function extractSingleAttachment(
   contentRecord: Record<string, unknown>,
   messageId: string,
-  messageType?: string,
+  options?: { messageType?: string, larkCliProfile?: string },
 ): TriggerAttachment | undefined {
-  const sizeBytes = parsePositiveInt(contentRecord.file_size ?? contentRecord.size)
-  const imageKey = asString(contentRecord.image_key)
-  if (imageKey !== undefined && messageType !== 'post') {
-    return buildFeishuAttachment({
-      messageId,
-      fileKey: imageKey,
-      resourceType: 'image',
-      fileName: asString(contentRecord.file_name) ?? `${imageKey}.png`,
-      sizeBytes,
-    })
+  const imageAttachment = extractSingleImageAttachment(contentRecord, messageId, options)
+  if (imageAttachment) {
+    return imageAttachment
   }
   const fileKey = asString(contentRecord.file_key)
   if (fileKey === undefined) {
     return undefined
   }
-  const fileName = asString(contentRecord.file_name)
   return buildFeishuAttachment({
     messageId,
     fileKey,
     resourceType: 'file',
-    fileName,
-    sizeBytes,
+    fileName: asString(contentRecord.file_name),
+    sizeBytes: parsePositiveInt(contentRecord.file_size ?? contentRecord.size),
+    larkCliProfile: options?.larkCliProfile,
   })
 }
 
 export function extractMessageAttachments(
   message: Record<string, unknown>,
   messageId: string,
-  messageType?: string,
+  options?: { messageType?: string, larkCliProfile?: string },
 ): TriggerAttachment[] {
   const contentRecord = parseMessageContentRecord(message)
   if (!contentRecord) {
     return []
   }
-  const single = extractSingleAttachment(contentRecord, messageId, messageType)
+  const single = extractSingleAttachment(contentRecord, messageId, options)
   if (single) {
     return [single]
   }
-  return isPostRecord(contentRecord, messageType) ? extractPostAttachments(contentRecord, messageId) : []
+  return isPostRecord(contentRecord, options?.messageType)
+    ? extractPostAttachments(contentRecord, messageId, options?.larkCliProfile)
+    : []
+}
+
+const MEDIA_MESSAGE_TYPES = new Set(['image', 'file', 'media', 'audio', 'video'])
+const PRE_RENDERED_ATTACHMENT_RE = /!\[[^\]]*\]\([^)]+\)|<(?:file|image|img|media|audio|video)\b/i
+
+export function shouldLookupRawAttachments(options: {
+  message: Record<string, unknown>
+  messageType?: string
+  rawText: string
+  attachments: readonly TriggerAttachment[]
+}): boolean {
+  if (options.attachments.length > 0 || parseMessageContentRecord(options.message) !== undefined) {
+    return false
+  }
+  if (options.messageType !== undefined && MEDIA_MESSAGE_TYPES.has(options.messageType)) {
+    return true
+  }
+  return options.messageType === 'post' && PRE_RENDERED_ATTACHMENT_RE.test(options.rawText)
 }
 
 function extractMediaPlaceholderText(

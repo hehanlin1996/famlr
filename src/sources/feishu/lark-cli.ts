@@ -17,7 +17,23 @@ import readline from 'node:readline'
 import { PassThrough } from 'node:stream'
 import { logStderr } from '../../core/index.ts'
 import { asRecord, asString, parseJsonRecord } from '../../shared/json.ts'
+import {
+  buildFeishuAttachment,
+  buildFeishuDownloadHint,
+  extractFeishuAttachmentMeta,
+  extractFeishuAttachmentMetaFromRecord,
+  sanitizeAttachmentFileName,
+} from './attachment-meta.ts'
+import { extractMessageAttachments } from './normalizer-content.ts'
 import { FEISHU_MEDIA_PRE_DOWNLOAD_LIMIT_BYTES } from './types.ts'
+
+export {
+  buildFeishuAttachment,
+  buildFeishuDownloadHint,
+  extractFeishuAttachmentMeta,
+  extractFeishuAttachmentMetaFromRecord,
+  sanitizeAttachmentFileName,
+} from './attachment-meta.ts'
 
 export function pickFirstString(...values: unknown[]): string | undefined {
   for (const value of values) {
@@ -51,10 +67,10 @@ function resolveCommandPath(command: string): string {
  */
 export function createDefaultLarkRunner(larkCliBin = 'lark-cli', larkCliProfile?: string): LarkRunner {
   const resolvedBin = resolveCommandPath(larkCliBin)
-  const profilePrefix = larkCliProfile !== undefined && larkCliProfile !== ''
-    ? ['--profile', larkCliProfile]
-    : []
+  const hasProfile = larkCliProfile !== undefined && larkCliProfile !== ''
+  const profilePrefix = hasProfile ? ['--profile', larkCliProfile] : []
   return {
+    ...(hasProfile && { larkCliProfile }),
     async exec(arguments_: string[], options?: LarkExecOptions): Promise<LarkCommandResult> {
       return new Promise((resolve, reject) => {
         const child = spawn(resolvedBin, [...profilePrefix, ...arguments_], {
@@ -136,71 +152,7 @@ export function checkWithdrawnReplyError(result: LarkCommandResult): { withdrawn
   return { withdrawn: isWithdrawn, message: parsed.message }
 }
 
-export function sanitizeAttachmentFileName(fileName: string | undefined, fallback: string): string {
-  const base = path.basename(fileName ?? '').replaceAll(/[^\w.-]/g, '_')
-  if (['', '.', '..'].includes(base)) {
-    return fallback
-  }
-  return base
-}
-
-export function buildFeishuDownloadHint(options: {
-  messageId: string
-  fileKey: string
-  resourceType: 'image' | 'file'
-  fileName?: string
-}): string {
-  const fallbackName = options.resourceType === 'image' ? `${options.fileKey}.png` : options.fileKey
-  const outputName = sanitizeAttachmentFileName(options.fileName, fallbackName)
-  return `lark-cli im +messages-resources-download --as bot --message-id ${options.messageId} --file-key ${options.fileKey} --type ${options.resourceType} --output ${outputName}`
-}
-
-export function buildFeishuAttachment(options: {
-  messageId: string
-  fileKey: string
-  resourceType: 'image' | 'file'
-  fileName?: string
-  sizeBytes?: number
-}): TriggerAttachment {
-  return {
-    kind: options.resourceType,
-    ...(options.fileName !== undefined && { fileName: options.fileName }),
-    ...(options.sizeBytes !== undefined && { sizeBytes: options.sizeBytes }),
-    downloadHint: buildFeishuDownloadHint(options),
-    sourceMeta: {
-      messageId: options.messageId,
-      fileKey: options.fileKey,
-      resourceType: options.resourceType,
-    },
-  }
-}
-
-function pickFeishuResourceType(rawType: unknown): 'image' | 'file' | undefined {
-  return rawType === 'image' || rawType === 'file' ? rawType : undefined
-}
-
-export function extractFeishuAttachmentMetaFromRecord(rec: Record<string, unknown>): {
-  messageId: string
-  fileKey: string
-  resourceType: 'image' | 'file'
-} | undefined {
-  const sourceMeta = asRecord(rec.sourceMeta) ?? {}
-  const messageId = pickFirstString(sourceMeta.messageId, rec.messageId)
-  const fileKey = pickFirstString(sourceMeta.fileKey, rec.fileKey)
-  const resourceType = pickFeishuResourceType(sourceMeta.resourceType ?? rec.resourceType ?? rec.kind)
-  if (messageId === undefined || fileKey === undefined || resourceType === undefined) {
-    return undefined
-  }
-  return { messageId, fileKey, resourceType }
-}
-
-export function extractFeishuAttachmentMeta(attachment: TriggerAttachment): {
-  messageId: string
-  fileKey: string
-  resourceType: 'image' | 'file'
-} | undefined {
-  return extractFeishuAttachmentMetaFromRecord(attachment as unknown as Record<string, unknown>)
-}
+// pure attachment metadata helpers moved to ./attachment-meta.ts
 
 function resolveAttachmentDateDirectory(atIso: string): string {
   if (/^\d{4}-\d{2}-\d{2}/.test(atIso)) {
@@ -261,6 +213,17 @@ async function execFeishuResourceDownload(options: {
   }
 }
 
+function resolveAttachmentDownloadHint(
+  attachment: TriggerAttachment,
+  meta: { messageId: string, fileKey: string, resourceType: 'image' | 'file' },
+  effectiveProfile?: string,
+): string {
+  if (effectiveProfile !== undefined && effectiveProfile !== '') {
+    return buildFeishuDownloadHint({ ...meta, fileName: attachment.fileName, larkCliProfile: effectiveProfile })
+  }
+  return attachment.downloadHint ?? buildFeishuDownloadHint({ ...meta, fileName: attachment.fileName })
+}
+
 /**
  * Downloads a Feishu message attachment (`< 20MB` or unknown size) into
  * `<famlrHome>/attachments/YYYY-MM-DD/<messageId>/` with `cwd` set to the target directory.
@@ -269,12 +232,12 @@ async function execFeishuResourceDownload(options: {
 export async function downloadMessageResource(
   options: DownloadMessageResourceOptions,
 ): Promise<TriggerAttachment> {
-  const { runner, attachment, famlrHome, at, usedFileNames } = options
+  const { runner, attachment, famlrHome, at, usedFileNames, larkCliProfile } = options
   const meta = extractFeishuAttachmentMeta(attachment)
   if (!meta) {
     return { ...attachment, pendingDownload: true, downloadError: 'missing_feishu_attachment_metadata' }
   }
-  const downloadHint = attachment.downloadHint ?? buildFeishuDownloadHint({ ...meta, fileName: attachment.fileName })
+  const downloadHint = resolveAttachmentDownloadHint(attachment, meta, larkCliProfile ?? runner.larkCliProfile)
   const sourceMeta = attachment.sourceMeta ?? meta
   if (attachment.sizeBytes !== undefined && attachment.sizeBytes >= FEISHU_MEDIA_PRE_DOWNLOAD_LIMIT_BYTES) {
     return { ...attachment, pendingDownload: true, downloadHint, sourceMeta }
@@ -301,7 +264,7 @@ export async function downloadMessageResource(
   return { ...attachment, pendingDownload: true, downloadHint, downloadError: outcome.error, sourceMeta }
 }
 
-function parseTriggerAttachmentItem(item: unknown): TriggerAttachment | undefined {
+function parseTriggerAttachmentItem(item: unknown, larkCliProfile?: string): TriggerAttachment | undefined {
   const rec = asRecord(item)
   const meta = rec ? extractFeishuAttachmentMetaFromRecord(rec) : undefined
   if (!rec || !meta) {
@@ -311,7 +274,77 @@ function parseTriggerAttachmentItem(item: unknown): TriggerAttachment | undefine
     ...meta,
     fileName: asString(rec.fileName),
     sizeBytes: typeof rec.sizeBytes === 'number' ? rec.sizeBytes : undefined,
+    larkCliProfile,
   })
+}
+
+const RAW_FETCH_FAILED_EVENT = 'attachment.raw_fetch_failed'
+
+function extractRawMessageRecord(stdout: string): Record<string, unknown> | undefined {
+  const parsed = parseJsonRecord(stdout)
+  const dataRecord = asRecord(parsed?.data)
+  const items = Array.isArray(dataRecord?.items) ? dataRecord.items : parsed?.items
+  if (!Array.isArray(items) || items.length === 0) {
+    return undefined
+  }
+  return asRecord(items[0])
+}
+
+async function fetchRawMessageAttachments(runner: LarkRunner, messageId: string): Promise<TriggerAttachment[]> {
+  try {
+    const result = await runner.exec([
+      'api',
+      'GET',
+      `/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`,
+      '--as',
+      'bot',
+    ])
+    if (result.exitCode !== 0) {
+      logStderr('feishu', RAW_FETCH_FAILED_EVENT, {
+        messageId,
+        error: result.stderr.trim() || result.stdout.trim() || `exit_code_${result.exitCode}`,
+      })
+      return []
+    }
+    const rawMessage = extractRawMessageRecord(result.stdout)
+    if (!rawMessage) {
+      logStderr('feishu', RAW_FETCH_FAILED_EVENT, { messageId, error: 'empty_message_items' })
+      return []
+    }
+    const messageType = pickFirstString(rawMessage.msg_type, rawMessage.message_type)
+    return extractMessageAttachments(rawMessage, messageId, {
+      messageType,
+      larkCliProfile: runner.larkCliProfile,
+    })
+  }
+  catch (error) {
+    logStderr('feishu', RAW_FETCH_FAILED_EVENT, {
+      messageId,
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return []
+  }
+}
+
+async function downloadAttachmentList(options: {
+  runner: LarkRunner
+  famlrHome: string
+  at?: string
+  attachments: TriggerAttachment[]
+}): Promise<TriggerAttachment[]> {
+  const usedFileNames = new Set<string>()
+  const resolved: TriggerAttachment[] = []
+  for (const attachment of options.attachments) {
+    resolved.push(await downloadMessageResource({
+      runner: options.runner,
+      attachment,
+      famlrHome: options.famlrHome,
+      at: options.at,
+      usedFileNames,
+      larkCliProfile: options.runner.larkCliProfile,
+    }))
+  }
+  return resolved
 }
 
 export async function enrichTriggerAttachments(
@@ -319,32 +352,25 @@ export async function enrichTriggerAttachments(
   famlrHome: string,
   trigger: Trigger,
 ): Promise<Trigger> {
-  const rawAttachments = trigger.meta.attachments
-  if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) {
+  const { _rawAttachmentLookup: rawLookupFlag, ...cleanMeta } = trigger.meta
+  const rawAttachments = cleanMeta.attachments
+  if (Array.isArray(rawAttachments) && rawAttachments.length > 0) {
+    const parsed = rawAttachments
+      .map(item => parseTriggerAttachmentItem(item, runner.larkCliProfile))
+      .filter((item): item is TriggerAttachment => item !== undefined)
+    const resolved = await downloadAttachmentList({ runner, famlrHome, at: trigger.at, attachments: parsed })
+    return { ...trigger, meta: { ...cleanMeta, attachments: resolved } }
+  }
+  const messageId = asString(cleanMeta.messageId)
+  if (rawLookupFlag !== true || messageId === undefined) {
     return trigger
   }
-  const usedFileNames = new Set<string>()
-  const resolved: TriggerAttachment[] = []
-  for (const item of rawAttachments) {
-    const attachment = parseTriggerAttachmentItem(item)
-    if (!attachment) {
-      continue
-    }
-    resolved.push(await downloadMessageResource({
-      runner,
-      attachment,
-      famlrHome,
-      at: trigger.at,
-      usedFileNames,
-    }))
+  const fetched = await fetchRawMessageAttachments(runner, messageId)
+  if (fetched.length === 0) {
+    return { ...trigger, meta: cleanMeta }
   }
-  return {
-    ...trigger,
-    meta: {
-      ...trigger.meta,
-      attachments: resolved,
-    },
-  }
+  const resolved = await downloadAttachmentList({ runner, famlrHome, at: trigger.at, attachments: fetched })
+  return { ...trigger, meta: { ...cleanMeta, attachments: resolved } }
 }
 
 export async function enrichTriggersAttachments(

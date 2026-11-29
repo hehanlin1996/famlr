@@ -1867,4 +1867,222 @@ describe('feishu source', () => {
     }, config)
     expect(postTrigger?.text).toBe('@Alice please check')
   })
+
+  it('fetches raw message JSON for pre-rendered lark-cli attachments, downloads them, and includes --profile in downloadHint', async () => {
+    const environment = makeTestEnvironment()
+    const server = new BusServer({
+      engine: environment.engine,
+      store: environment.store,
+      outbox: environment.outbox,
+      policyView: environment.getPolicyView,
+    })
+    await server.listen(environment.socketPath)
+    cleanups.push(async () => {
+      await server.close()
+      environment.store.close()
+      fs.rmSync(environment.directory, { recursive: true, force: true })
+    })
+
+    const rawApiCalls: string[][] = []
+    const downloadCalls: string[][] = []
+    const mockRawMessageLookup = (urlPath: string): LarkCommandResult => {
+      if (urlPath.endsWith('om_prerendered_post')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              items: [{
+                message_id: 'om_prerendered_post',
+                msg_type: 'post',
+                body: {
+                  content: JSON.stringify({
+                    title: '',
+                    content: [
+                      [{ tag: 'img', image_key: 'img_v3_from_raw' }],
+                      [{ tag: 'media', file_key: 'file_v3_media', file_name: 'clip.mp4', file_size: 1024 }],
+                      [{ tag: 'text', text: 'check this image' }],
+                    ],
+                  }),
+                },
+              }],
+            },
+          }),
+          stderr: '',
+        }
+      }
+      if (urlPath.endsWith('om_prerendered_image')) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            data: {
+              items: [{
+                message_id: 'om_prerendered_image',
+                msg_type: 'image',
+                body: { content: JSON.stringify({ image_key: 'img_v3_single_raw' }) },
+              }],
+            },
+          }),
+          stderr: '',
+        }
+      }
+      if (urlPath.endsWith('om_raw_fail')) {
+        return { exitCode: 1, stdout: '', stderr: 'permission denied' }
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ data: { items: [] } }), stderr: '' }
+    }
+
+    const runner: LarkRunner = {
+      larkCliProfile: 'cli_bot_profile',
+      async exec(arguments_: string[], options?: { cwd?: string }): Promise<LarkCommandResult> {
+        if (arguments_[0] === 'api' && arguments_[1] === 'GET' && arguments_[2].startsWith('/open-apis/im/v1/messages/')) {
+          rawApiCalls.push(arguments_)
+          return mockRawMessageLookup(arguments_[2])
+        }
+        if (arguments_[0] === 'im' && arguments_[1] === '+messages-resources-download' && options?.cwd !== undefined) {
+          downloadCalls.push(arguments_)
+          const outIndex = arguments_.indexOf('--output')
+          if (outIndex !== -1) {
+            fs.writeFileSync(path.join(options.cwd, arguments_[outIndex + 1]), 'raw-img-bytes')
+          }
+        }
+        return { exitCode: 0, stdout: JSON.stringify({ messages: [] }), stderr: '' }
+      },
+      spawnConsume(eventKey: string): LarkConsumeHandle {
+        const handle = new FakeConsumeHandle()
+        queueMicrotask(() => handle.emitReady(eventKey))
+        return handle
+      },
+    }
+
+    const daemon = new FeishuSourceDaemon({
+      client: new BusClient(environment.socketPath),
+      config: FeishuSourceConfigSchema.parse({
+        ownerOpenId: 'ou_owner',
+        larkCliProfile: 'cli_bot_profile',
+        topicPollIntervalMs: 0,
+      }),
+      famlrHome: environment.directory,
+      runner,
+      outboxPollMs: 50,
+    })
+    await daemon.start()
+    cleanups.push(async () => {
+      await daemon.stop()
+    })
+
+    // Access private WS consumers via spy? Instead test through normalizeFeishuMessageEvent + enrichTriggerAttachments
+    // and also verify WS stream via spawnConsume capture.
+    const config = FeishuSourceConfigSchema.parse({
+      ownerOpenId: 'ou_owner',
+      larkCliProfile: 'cli_bot_profile',
+    })
+    const nowMs = String(Date.now())
+
+    const postNorm = normalizeFeishuMessageEvent({
+      chat_id: 'oc_dm_1',
+      chat_type: 'p2p',
+      message_id: 'om_prerendered_post',
+      message_type: 'post',
+      content: '![Image](img_v3_from_raw)\ncheck this image',
+      create_time: nowMs,
+      sender_id: 'ou_owner',
+      sender_type: 'user',
+    }, config)!
+    expect(postNorm.meta._rawAttachmentLookup).toBe(true)
+
+    const { enrichTriggerAttachments } = await import('../../src/sources/feishu/lark-cli.ts')
+    const enrichedPost = await enrichTriggerAttachments(runner, environment.directory, postNorm)
+    expect(enrichedPost.meta._rawAttachmentLookup).toBeUndefined()
+    const postAttachments = enrichedPost.meta.attachments as Array<{ kind?: string, fileName?: string, localPath?: string }>
+    expect(postAttachments).toHaveLength(2)
+    expect(postAttachments[0]?.kind).toBe('image')
+    expect(postAttachments[0]?.localPath).toContain('img_v3_from_raw.png')
+    expect(fs.existsSync(postAttachments[0].localPath!)).toBe(true)
+    expect(postAttachments[1]?.kind).toBe('file')
+    expect(postAttachments[1]?.fileName).toBe('clip.mp4')
+    expect(downloadCalls).toHaveLength(2)
+
+    const imgNorm = normalizeFeishuMessageEvent({
+      chat_id: 'oc_dm_1',
+      chat_type: 'p2p',
+      message_id: 'om_prerendered_image',
+      message_type: 'image',
+      content: '![Image](img_v3_single_raw)',
+      create_time: nowMs,
+      sender_id: 'ou_owner',
+      sender_type: 'user',
+    }, config)!
+    const enrichedImg = await enrichTriggerAttachments(runner, environment.directory, imgNorm)
+    const imgAttachments = enrichedImg.meta.attachments as Array<{ localPath?: string }>
+    expect(imgAttachments[0]?.localPath).toContain('img_v3_single_raw.png')
+
+    // Fail-open when raw OpenAPI GET fails or returns empty items
+    const failNorm = normalizeFeishuMessageEvent({
+      chat_id: 'oc_dm_1',
+      chat_type: 'p2p',
+      message_id: 'om_raw_fail',
+      message_type: 'file',
+      content: '<file key="file_1"/>',
+      create_time: nowMs,
+      sender_id: 'ou_owner',
+      sender_type: 'user',
+    }, config)!
+    const enrichedFail = await enrichTriggerAttachments(runner, environment.directory, failNorm)
+    expect(enrichedFail.meta._rawAttachmentLookup).toBeUndefined()
+    expect(enrichedFail.meta.attachments).toBeUndefined()
+
+    const emptyNorm = normalizeFeishuMessageEvent({
+      chat_id: 'oc_dm_1',
+      chat_type: 'p2p',
+      message_id: 'om_raw_empty',
+      message_type: 'image',
+      content: '![Image](img_missing)',
+      create_time: nowMs,
+      sender_id: 'ou_owner',
+      sender_type: 'user',
+    }, config)!
+    const enrichedEmpty = await enrichTriggerAttachments(runner, environment.directory, emptyNorm)
+    expect(enrichedEmpty.meta._rawAttachmentLookup).toBeUndefined()
+    expect(enrichedEmpty.meta.attachments).toBeUndefined()
+
+    // Plain text post should NOT trigger raw OpenAPI lookup
+    const textOnlyPost = normalizeFeishuMessageEvent({
+      chat_id: 'oc_dm_1',
+      chat_type: 'p2p',
+      message_id: 'om_plain_post',
+      message_type: 'post',
+      content: 'hello world without images',
+      create_time: nowMs,
+      sender_id: 'ou_owner',
+      sender_type: 'user',
+    }, config)!
+    expect(textOnlyPost.meta._rawAttachmentLookup).toBeUndefined()
+    const enrichedPlain = await enrichTriggerAttachments(runner, environment.directory, textOnlyPost)
+    expect(enrichedPlain).toBe(textOnlyPost)
+    expect(rawApiCalls).toHaveLength(4)
+
+    // downloadHint includes --profile when larkCliProfile is set
+    const largeNorm = normalizeFeishuMessageEvent({
+      event: {
+        sender: { sender_id: { open_id: 'ou_owner' }, sender_type: 'user' },
+        message: {
+          message_id: 'om_large_with_profile',
+          chat_id: 'oc_dm_1',
+          chat_type: 'p2p',
+          message_type: 'file',
+          content: JSON.stringify({
+            file_key: 'file_big_1',
+            file_name: 'big.zip',
+            file_size: FEISHU_MEDIA_PRE_DOWNLOAD_LIMIT_BYTES + 1,
+          }),
+          create_time: nowMs,
+        },
+      },
+    }, config)!
+    const enrichedLarge = await enrichTriggerAttachments(runner, environment.directory, largeNorm)
+    const largeAttachments = enrichedLarge.meta.attachments as Array<{ downloadHint?: string }>
+    expect(largeAttachments[0]?.downloadHint).toContain('lark-cli --profile cli_bot_profile im +messages-resources-download')
+  })
 })

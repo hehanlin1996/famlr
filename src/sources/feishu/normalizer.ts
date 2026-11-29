@@ -3,7 +3,7 @@ import type { FeishuSourceConfig, NormalizedFeishuCardAction } from './types.ts'
 import { isoTime, key } from '../../core/index.ts'
 import { asRecord, asString } from '../../shared/json.ts'
 import { pickFirstString } from './lark-cli.ts'
-import { extractMessageAttachments, extractMessageText } from './normalizer-content.ts'
+import { extractMessageAttachments, extractMessageText, shouldLookupRawAttachments } from './normalizer-content.ts'
 
 export function parseNumericTimestamp(rawNumber: number): string {
   const ms = rawNumber < 1e12 ? rawNumber * 1000 : rawNumber
@@ -132,6 +132,7 @@ interface MessageTriggerParameters {
   scope: string
   isDirect: boolean
   attachments?: TriggerAttachment[]
+  requiresRawAttachmentLookup?: boolean
 }
 
 function buildMessageTriggerMeta(parameters: MessageTriggerParameters): Record<string, unknown> {
@@ -144,6 +145,7 @@ function buildMessageTriggerMeta(parameters: MessageTriggerParameters): Record<s
     ...(parameters.parentId !== undefined && { parentId: parameters.parentId }),
     ...(parameters.feishuThreadId !== undefined && { feishuThreadId: parameters.feishuThreadId }),
     ...(parameters.attachments !== undefined && parameters.attachments.length > 0 && { attachments: parameters.attachments }),
+    ...(parameters.requiresRawAttachmentLookup && { _rawAttachmentLookup: true }),
   }
 }
 
@@ -251,7 +253,11 @@ export function normalizeFeishuMessageEvent(
 
   const messageType = pickFirstString(message.message_type, message.msg_type)
   const rawText = extractMessageText(message, messageType)
-  const attachments = extractMessageAttachments(message, messageId, messageType)
+  const attachments = extractMessageAttachments(message, messageId, {
+    messageType,
+    larkCliProfile: config.larkCliProfile,
+  })
+  const requiresRawAttachmentLookup = shouldLookupRawAttachments({ message, messageType, rawText, attachments })
   const { text, isBotMentioned } = normalizeMentions(message, rawText, config)
   const isOwner = resolvedSender.isHuman
     && config.ownerOpenId !== ''
@@ -274,6 +280,7 @@ export function normalizeFeishuMessageEvent(
     scope: chatScope.scope,
     isDirect: chatScope.isDirect,
     attachments,
+    requiresRawAttachmentLookup,
   })
 }
 
