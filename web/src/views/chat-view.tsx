@@ -1,4 +1,4 @@
-import type { ReactElement, SyntheticEvent } from 'react'
+import type { KeyboardEvent, ReactElement, SyntheticEvent } from 'react'
 import type { TranslateFunction } from '../i18n.ts'
 import type { ChatMessage, OverviewData } from '../types.ts'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -79,6 +79,35 @@ function ChatMessageList(properties: Readonly<{
   )
 }
 
+function insertNewlineAtCursor(target: HTMLTextAreaElement, onChangeInput: (value: string) => void): void {
+  const start = target.selectionStart ?? target.value.length
+  const end = target.selectionEnd ?? target.value.length
+  const nextValue = `${target.value.slice(0, start)}\n${target.value.slice(end)}`
+  onChangeInput(nextValue)
+  requestAnimationFrame(() => {
+    target.selectionStart = start + 1
+    target.selectionEnd = start + 1
+  })
+}
+
+function handleChatInputKeyDown(
+  event: KeyboardEvent<HTMLTextAreaElement>,
+  onChangeInput: (value: string) => void,
+): void {
+  if (event.key !== 'Enter' || event.nativeEvent.isComposing) {
+    return
+  }
+  if (event.shiftKey) {
+    return
+  }
+  event.preventDefault()
+  if (event.metaKey || event.ctrlKey) {
+    insertNewlineAtCursor(event.currentTarget, onChangeInput)
+    return
+  }
+  event.currentTarget.form?.requestSubmit()
+}
+
 function ChatDock(properties: Readonly<{
   inputText: string
   isSending: boolean
@@ -87,16 +116,28 @@ function ChatDock(properties: Readonly<{
   onSubmit: (event: SyntheticEvent<HTMLFormElement>) => void
 }>): ReactElement {
   const { inputText, isSending, t, onChangeInput, onSubmit } = properties
+  const textareaReference = useRef<HTMLTextAreaElement | null>(null)
+
+  useEffect(() => {
+    const element = textareaReference.current
+    if (!element) {
+      return
+    }
+    element.style.height = 'auto'
+    element.style.height = `${Math.min(element.scrollHeight, 140)}px`
+  }, [inputText])
+
   return (
     <div className="chat-dock">
       <form className="chat-form" id="chat-form" onSubmit={onSubmit}>
-        <input
+        <textarea
+          ref={textareaReference}
           id="chat-input"
-          type="text"
-          autoComplete="off"
+          rows={1}
           placeholder={t('chat.placeholder')}
           value={inputText}
           onChange={event => onChangeInput(event.target.value)}
+          onKeyDown={event => handleChatInputKeyDown(event, onChangeInput)}
         />
         <button className="btn btn-terra btn-sm" id="chat-send-btn" type="submit" disabled={isSending}>
           {t(isSending ? 'chat.sending' : 'chat.send')}
