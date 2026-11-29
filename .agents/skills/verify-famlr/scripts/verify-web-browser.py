@@ -210,12 +210,22 @@ def verify_chat(page: Page, out_dir: Path) -> None:
     chat.wait_for(state="visible", timeout=8000)
     assert_text(page.locator("#page-title"), "与 Famlr 对话")
 
-    md_msg = "Hello **bold** `code` [Example](https://example.com) from Playwright E2E"
-    page.locator("#chat-input").fill(md_msg)
-    page.locator("#chat-send-btn").click()
+    chat_input = page.locator("#chat-input")
+    chat_input.click()
+    chat_input.type("Line 1")
+    chat_input.press("Shift+Enter")
+    chat_input.type("Line 2")
+    chat_input.press("Control+Enter")
+    chat_input.type("Hello **bold** `code` [Example](https://example.com) from Playwright E2E")
+    draft_value = chat_input.input_value()
+    if draft_value.count("\n") != 2:
+        raise AssertionError(f"Expected 2 newlines in #chat-input before submit, got {draft_value!r}")
+    chat_input.press("Enter")
 
     user_bubble = chat.locator(".msg-u").last
     user_bubble.wait_for(state="visible", timeout=5000)
+    if user_bubble.locator("br").count() < 2:
+        raise AssertionError("Expected multiline <br> elements in .msg-u")
     user_bubble.locator("strong", has_text="bold").wait_for(state="visible", timeout=5000)
     user_bubble.locator("code", has_text="code").wait_for(state="visible", timeout=5000)
     user_bubble.locator('a[href="https://example.com"]', has_text="Example").wait_for(state="visible", timeout=5000)
