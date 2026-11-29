@@ -61,8 +61,17 @@ const ReportArgumentsSchema = z.object({
   silent: z.boolean().optional(),
   notify: z.boolean().optional(),
   requestTicket: ReportTicketRequestSchema.optional(),
+  wakeAt: z.string().optional().describe('ISO time to be woken up again. Only valid with state "waiting".'),
+  wakeInSec: z.number().int().positive().max(604_800).optional().describe('Seconds until Famlr wakes you up again. Only valid with state "waiting".'),
   at: z.string().optional(),
 })
+
+function resolveReportWakeAt(arguments_: { wakeAt?: string, wakeInSec?: number }): string | undefined {
+  if (arguments_.wakeInSec !== undefined) {
+    return new Date(Date.now() + arguments_.wakeInSec * 1000).toISOString()
+  }
+  return arguments_.wakeAt
+}
 
 const SubscriptionArgumentsSchema = z.object({
   action: z.enum(['unsubscribe', 'followForContext', 'markUnrelated', 'handback']),
@@ -233,33 +242,44 @@ function createTicketActionTools(
           text: arguments_.text,
         }),
     }),
-    defineTool({
-      name: 'famlr_report',
-      description: 'Report worker assignment progress or terminal/attention state for a ticket.',
-      schema: ReportArgumentsSchema,
-      handler: async (arguments_) => {
-        const updated = await client.rpc<Ticket>({
-          method: 'report',
-          ticketId: resolveTicketId({ explicit: arguments_.ticketId, defaultTicketId, toolName: 'famlr_report', isPinned: isExecutor }),
-          report: {
-            state: arguments_.state,
-            summary: arguments_.summary,
-            question: arguments_.question,
-            ...(arguments_.silent !== undefined && { silent: arguments_.silent }),
-            ...(arguments_.notify !== undefined && { notify: arguments_.notify }),
-            ...(arguments_.requestTicket !== undefined && { requestTicket: arguments_.requestTicket }),
-            at: arguments_.at ?? new Date().toISOString(),
-          },
-        })
-        return {
-          ok: true,
-          ticketId: updated.id,
-          state: arguments_.state,
-          ...(updated.ended !== undefined && { ended: updated.ended }),
-        }
-      },
-    }),
+    createReportTool(client, defaultTicketId, isExecutor),
   ] as McpToolDefinition[]
+}
+
+function createReportTool(
+  client: BusClient,
+  defaultTicketId: string | undefined,
+  isExecutor: boolean,
+): McpToolDefinition {
+  return defineTool({
+    name: 'famlr_report',
+    description: 'Report worker assignment progress or terminal/attention state for a ticket.',
+    schema: ReportArgumentsSchema,
+    handler: async (arguments_) => {
+      const wakeAt = resolveReportWakeAt(arguments_)
+      const updated = await client.rpc<Ticket>({
+        method: 'report',
+        ticketId: resolveTicketId({ explicit: arguments_.ticketId, defaultTicketId, toolName: 'famlr_report', isPinned: isExecutor }),
+        report: {
+          state: arguments_.state,
+          summary: arguments_.summary,
+          question: arguments_.question,
+          ...(arguments_.silent !== undefined && { silent: arguments_.silent }),
+          ...(arguments_.notify !== undefined && { notify: arguments_.notify }),
+          ...(arguments_.requestTicket !== undefined && { requestTicket: arguments_.requestTicket }),
+          ...(wakeAt !== undefined && { wakeAt }),
+          at: arguments_.at ?? new Date().toISOString(),
+        },
+      })
+      return {
+        ok: true,
+        ticketId: updated.id,
+        state: arguments_.state,
+        ...(updated.wakeup?.reason === 'self' && { wakeAt: updated.wakeup.at }),
+        ...(updated.ended !== undefined && { ended: updated.ended }),
+      }
+    },
+  }) as McpToolDefinition
 }
 
 function createSubscriptionTool(options: {

@@ -60,7 +60,7 @@ export type CronCursor = z.infer<typeof CronCursorSchema>
 
 export const DEFAULT_PROACTIVE_HEARTBEAT_PROMPT = [
   'Proactive Heartbeat Check:',
-  '1. Review active Goals (`famlr_goal({ action: "list" })`) for stalled progress and open Tickets (`famlr_query({ target: "tickets" })`) for long-blocked, waiting, or recently `ready`-ended items whose Definition of Done is not yet complete.',
+  '1. Review active Goals (`famlr_goal({ action: "list" })`) for stalled progress and open Tickets (`famlr_query({ target: "tickets" })`) for long-blocked, waiting (especially `waiting` without a scheduled wakeup whose external condition may never arrive), or recently `ready`-ended items whose Definition of Done is not yet complete.',
   '2. When a stalled Goal or incomplete Ticket has a safe, clear autonomous next step (e.g., follow-up iteration, independent verification, or reminder), proactively advance it via `famlr_dispatch` (`followup` or `create` with `parentTicketId`) rather than waiting passively.',
   '3. Check whether any scheduled reminders or Wiki/Memory upkeep items need attention.',
   '4. If nothing requires action or owner attention, stay silent and decide `famlr_route({ triggerId, outcome: { kind: "ignore" } })` without messaging the Owner.',

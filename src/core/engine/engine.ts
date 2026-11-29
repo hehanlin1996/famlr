@@ -18,6 +18,7 @@ import { Evals } from './evals.ts'
 import { Intake } from './intake.ts'
 import { Replies } from './replies.ts'
 import { Tickets } from './tickets.ts'
+import { fireDueWakeups } from './watchdog.ts'
 
 export interface EngineOptions {
   repo: Repositories
@@ -77,6 +78,10 @@ export class Engine {
 
   evaluateDue(): void {
     this.deps.repo.atomic(() => this.evals.evaluateDue())
+  }
+
+  fireDueWakeups(): number {
+    return this.deps.repo.atomic(() => fireDueWakeups(this.deps, this.tickets))
   }
 
   // --- Main ---

@@ -172,6 +172,7 @@ export class FamlrDaemon {
         revalidate: (mandate, fallbackActor) => getPolicyView().revalidate(mandate, fallbackActor),
         sourceMode: source => getPolicyView().sourceMode(source),
         maxConcurrentExecutors: () => getPolicyView().maxConcurrentExecutors(),
+        stallWatchdog: () => ({ maxNudges: getPolicy().maxStallNudges, nudgeDelayMs: getPolicy().stallNudgeDelayMs }),
       },
       assessor: sessionManager,
       executor: sessionManager,
@@ -487,6 +488,7 @@ export class FamlrDaemon {
         do {
           this.rerunRequested = false
           this._engine!.evaluateDue()
+          this._engine!.fireDueWakeups()
           await this._effects!.tick()
           if (!this.started)
             break

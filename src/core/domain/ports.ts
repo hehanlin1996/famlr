@@ -55,6 +55,12 @@ export interface PolicyView {
   ) => { ok: true } | { ok: false, reason: string }
   sourceMode: (source: string) => AcceptMode
   maxConcurrentExecutors: () => number
+  stallWatchdog?: () => StallWatchdogConfig
+}
+
+export interface StallWatchdogConfig {
+  maxNudges: number
+  nudgeDelayMs: number
 }
 
 export interface Candidate {
@@ -105,6 +111,7 @@ export type DomainEvent
     | { type: 'ticket.created', ticketId: string, slug: string, driver?: string, model?: string, at: string }
     | { type: 'ticket.updated', ticketId: string, at: string }
     | { type: 'ticket.ended', ticketId: string, reason: NonNullable<Ticket['ended']>['reason'], at: string }
+    | { type: 'ticket.stalled', ticketId: string, nudges: number, at: string }
     | { type: 'assignment.started', ticketId: string, assignmentId: string, at: string }
     | {
       type: 'assignment.reported'

@@ -99,6 +99,24 @@ function noticeFromAssignmentReported(
   }
 }
 
+function noticeFromTicketStalled(
+  event: Extract<DomainEvent, { type: 'ticket.stalled' }>,
+  store: SqliteStore,
+): MainNotice {
+  const ticket = store.tickets.get(event.ticketId)
+  const label = ticket ? `${ticket.id} (${ticket.slug})` : event.ticketId
+  const lastReport = ticket ? latestAssignment(ticket)?.report?.state : undefined
+  return {
+    key: key('ticket_stalled', event.ticketId, event.at),
+    text: [
+      `[Worker Stalled] Ticket ${label} kept ending its turn without a terminal famlr_report, even after ${event.nudges} automatic watchdog nudge(s).`,
+      `Last report state: ${lastReport ?? 'none'}`,
+      `Action: Inspect it via famlr_query({ target: 'ticket', id: '${event.ticketId}' }), then continue it with famlr_dispatch({ action: 'followup', ticketId: '${event.ticketId}', text }), stop it, or ask the Owner via famlr_reply when judgment is needed.`,
+      `Detected at: ${event.at}`,
+    ].join('\n'),
+  }
+}
+
 /**
  * Translates DomainEvents into Main session notices/relays.
  */
@@ -108,6 +126,9 @@ export function noticeFromDomainEvent(
 ): MainNotice | undefined {
   if (event.type === 'assignment.reported') {
     return noticeFromAssignmentReported(event, store)
+  }
+  if (event.type === 'ticket.stalled') {
+    return noticeFromTicketStalled(event, store)
   }
   if (event.type === 'goal.auto_paused') {
     return {
