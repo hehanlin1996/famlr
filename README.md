@@ -14,6 +14,12 @@ English | [简体中文](./README.zh-CN.md) | [Documentation Wiki](https://hehan
 
 <img src="./docs/public/images/hero-architecture.jpg" alt="famlr Architecture Hero" width="860" />
 
+<p>
+  <a href="https://hehanlin1996.github.io/famlr/#product-demo-video"><strong>Watch the 1080p Product Demo Video on the Wiki</strong></a>
+  ·
+  <a href="https://hehanlin1996.github.io/famlr/videos/famlr-promo.mp4">Direct MP4 Download</a>
+</p>
+
 </div>
 
 `famlr` (short for _Familiar_) is a **true Personal Agent**—not a cloud black-box chatbox, but an always-on companion running 24/7 on your own machine that understands your habits, reuses your existing tooling, and keeps pushing tasks and long-term goals forward.

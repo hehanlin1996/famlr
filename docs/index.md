@@ -40,6 +40,12 @@ features:
     details: Deduplicated triggers, durable outbox, 0600 Unix socket bus, scoped tokens, and extensible ESM plugins across Herdr and tmux backends.
 ---
 
+## Product Demo Video
+
+<video controls playsinline preload="metadata" poster="/images/hero-architecture.jpg" style="width: 100%; border-radius: 12px; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);">
+  <source src="/videos/famlr-promo.mp4" type="video/mp4" />
+</video>
+
 ## Why famlr?
 
 Most AI tools are either **cloud black-box chatboxes** that forget everything across sessions, or **terminal loops** that block you the moment a multi-step coding task starts running. `famlr` bridges both worlds on your own machine:
