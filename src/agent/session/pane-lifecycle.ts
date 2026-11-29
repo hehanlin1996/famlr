@@ -10,6 +10,7 @@ import path from 'node:path'
 import { latestAssignment, logStderr } from '../../core/index.ts'
 import { AgentPaneStateValue } from '../../shared/constants.ts'
 import { asDriverKind, resolveExecutorModel } from '../driver.ts'
+import { projectRuntimeSkills } from '../drivers/skill-injection.ts'
 import { composeExecutorPrompt, composeMainPrompt } from '../prompt-composer.ts'
 import { workerAgentName } from './types.ts'
 
@@ -132,6 +133,11 @@ export class PaneLifecycle {
     this.persistAgentSessionId(ticketId, infoSessionId)
   }
 
+  private prepareMainWorkspace(driverKind: DriverKind, famlrHome: string): void {
+    fs.mkdirSync(this.opts.wikiDir, { recursive: true })
+    projectRuntimeSkills({ cwd: this.opts.wikiDir, famlrHome, driverKind })
+  }
+
   syncObservedSessionId(ticketId: string, infoSessionId: string | undefined): void {
     if (infoSessionId === undefined || infoSessionId === '') {
       return
@@ -183,10 +189,15 @@ export class PaneLifecycle {
   }
 
   async ensureMainPane(): Promise<void> {
+    const policy = this.opts.getPolicy()
+    const driver = this.getDriver(policy.defaultMainDriver)
+    const famlrHome = this.getFamlrHome()
+    this.prepareMainWorkspace(driver.kind, famlrHome)
+
     const info = await this.opts.host.getAgentInfo?.(MAIN_AGENT_NAME)
     if (info && info.state !== AgentPaneStateValue.Missing) {
       const saved = readMainLaunchSpec(this.opts.runtimeDir)
-      if (!isMainSpecMismatched(saved, this.opts.getPolicy(), info.paneId)) {
+      if (!isMainSpecMismatched(saved, policy, info.paneId)) {
         return
       }
       if (!(await this.closeMainPaneIfIdle(info))) {
@@ -199,11 +210,7 @@ export class PaneLifecycle {
         return
       }
     }
-    fs.mkdirSync(this.opts.wikiDir, { recursive: true })
-    const policy = this.opts.getPolicy()
-    const driver = this.getDriver(policy.defaultMainDriver)
     const sessionId = policy.defaultMainDriver === 'claude' ? randomUUID() : undefined
-    const famlrHome = this.getFamlrHome()
     const launch = driver.prepareLaunch({
       agentName: MAIN_AGENT_NAME,
       role: 'main',
