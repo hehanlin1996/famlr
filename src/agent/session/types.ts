@@ -32,6 +32,7 @@ export interface SessionManagerOptions {
   mainBusToken?: string
   executorBusToken?: string
   detectInstalledDrivers?: () => ReadonlySet<DriverKind>
+  submitGraceMs?: number
 }
 
 export interface ReportReplyFallback {

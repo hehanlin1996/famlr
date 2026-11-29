@@ -146,8 +146,10 @@ export class Tickets {
       at: now,
     })
 
-    for (const reference of trigger.threads) {
-      this.bindThread(ticketId, reference, true)
+    if (trigger.meta.bindThread !== false) {
+      for (const reference of trigger.threads) {
+        this.bindThread(ticketId, reference, true)
+      }
     }
 
     return ticket

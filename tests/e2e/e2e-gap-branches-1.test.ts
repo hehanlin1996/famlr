@@ -541,6 +541,26 @@ describe('pane-lifecycle and delivery-queue branch gaps', () => {
 
     queue.activeTurns.set('worker-no-tid', [{ role: 'executor', text: 'done' }])
     await queue.completeTurnAndFlush('worker-no-tid')
+
+    // Regression: submit grace prevents 300ms false turn-completion before 'working' is observed
+    agentStates.set('worker-grace', 'idle')
+    await queue.submitBatch('worker-grace', [{ role: 'executor', text: 'grace-check' }])
+    await queue.pollSingleAgent('worker-grace')
+    expect(queue.activeTurns.has('worker-grace')).toBe(true)
+    agentStates.set('worker-grace', 'working')
+    await queue.pollSingleAgent('worker-grace')
+    expect(queue.observedWorking.has('worker-grace')).toBe(true)
+    agentStates.set('worker-grace', 'idle')
+    await queue.pollSingleAgent('worker-grace')
+    expect(queue.activeTurns.has('worker-grace')).toBe(false)
+
+    // Regression: ensureMainPane clears stale mainRecyclePending so new pane isn't immediately killed
+    const isDeferred = await panes.closeMainPaneIfIdle({ paneId: 'pane-old', agentName: 'famlr-main', state: 'working' })
+    expect(isDeferred).toBe(false)
+    agentStates.set('famlr-main', 'missing')
+    await panes.ensureMainPane()
+    agentStates.set('famlr-main', 'idle')
+    await panes.maybeRecycleMainAfterTurn()
   })
 })
 

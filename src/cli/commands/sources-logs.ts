@@ -105,15 +105,20 @@ export async function followLogFile(
   }
 
   await new Promise<void>((resolve) => {
-    const timer = setInterval(flush, 250)
+    const timer = setInterval(flush, 50)
     let watcher: fs.FSWatcher | undefined
     const logDirectory = path.dirname(logPath)
     if (fs.existsSync(logDirectory)) {
-      watcher = fs.watch(logDirectory, (_eventType, filename) => {
-        if (filename === null || filename === path.basename(logPath)) {
-          flush()
-        }
-      })
+      try {
+        watcher = fs.watch(logDirectory, (_eventType, filename) => {
+          if (filename === null || filename === path.basename(logPath)) {
+            flush()
+          }
+        })
+      }
+      catch {
+        watcher = undefined
+      }
     }
 
     const cleanup = (): void => {

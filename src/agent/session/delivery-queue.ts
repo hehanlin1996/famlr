@@ -7,6 +7,7 @@ import { AgentPaneStateValue } from '../../shared/constants.ts'
 import { isIdleCloseableState, ticketIdFromAgentName } from './types.ts'
 
 const MAIN_AGENT_NAME = 'famlr-main'
+const DEFAULT_SUBMIT_GRACE_MS = 2500
 
 function shouldQueueForState(state: AgentPaneState, activeTurnCount: number): boolean {
   return state === 'working' || state === AgentPaneStateValue.Blocked || (state === 'unknown' && activeTurnCount > 0)
@@ -33,6 +34,8 @@ export class DeliveryQueue {
   readonly activeTurns = new Map<string, PendingDelivery[]>()
   readonly blockedAlerted = new Set<string>()
   readonly lastObservedState = new Map<string, AgentPaneState>()
+  readonly observedWorking = new Set<string>()
+  readonly lastSubmittedAt = new Map<string, number>()
 
   constructor(options: {
     opts: SessionManagerOptions
@@ -87,8 +90,34 @@ export class DeliveryQueue {
     }
   }
 
+  private isWithinSubmitGrace(agentName: string): boolean {
+    if (this.observedWorking.has(agentName)) {
+      return false
+    }
+    const submittedAt = this.lastSubmittedAt.get(agentName)
+    if (submittedAt === undefined) {
+      return false
+    }
+    const graceMs = this.opts.submitGraceMs ?? DEFAULT_SUBMIT_GRACE_MS
+    return Date.now() - submittedAt < graceMs
+  }
+
+  private logMissingAgentPane(agentName: string, ticketId: string | undefined): void {
+    const active = this.activeTurns.get(agentName) ?? []
+    const pending = this.pendingMessages.get(agentName)
+    logStderr('session', 'agent.pane_missing', {
+      agentName,
+      ...(ticketId !== undefined && ticketId !== '' && { ticketId }),
+      activeTurnCount: active.length,
+      pendingCount: pending?.length ?? 0,
+    })
+  }
+
   private async handleMissingPolledAgent(agentName: string): Promise<void> {
     const ticketId = ticketIdFromAgentName(agentName)
+    this.logMissingAgentPane(agentName, ticketId)
+    this.observedWorking.delete(agentName)
+    this.lastSubmittedAt.delete(agentName)
     if (ticketId !== undefined && ticketId !== '') {
       this.slots.release(ticketId)
       this.activeTurns.delete(agentName)
@@ -164,6 +193,8 @@ export class DeliveryQueue {
     this.pendingMessages.delete(agentName)
     this.activeTurns.delete(agentName)
     this.blockedAlerted.delete(agentName)
+    this.observedWorking.delete(agentName)
+    this.lastSubmittedAt.delete(agentName)
   }
 
   getQueuedInputIds(agentName: string): Set<string> {
@@ -232,6 +263,8 @@ export class DeliveryQueue {
     }
     const combinedText = activeBatch.map(item => item.text).join('\n\n---\n\n')
     await this.opts.host.submitPrompt(agentName, combinedText)
+    this.observedWorking.delete(agentName)
+    this.lastSubmittedAt.set(agentName, Date.now())
     this.lastObservedState.set(agentName, 'working')
     this.blockedAlerted.delete(agentName)
 
@@ -285,11 +318,18 @@ export class DeliveryQueue {
       this.panes.syncObservedSessionId(ticketId, sessionId)
     }
 
+    if (next === 'working') {
+      this.observedWorking.add(agentName)
+    }
     if (next === AgentPaneStateValue.Blocked) {
       this.emitBlockedAlert(agentName, ticketId)
       return
     }
     if (previous === 'working' && (next === 'idle' || next === 'done')) {
+      if (this.isWithinSubmitGrace(agentName)) {
+        this.lastObservedState.set(agentName, 'working')
+        return
+      }
       await this.completeTurnAndFlush(agentName)
     }
   }
@@ -298,6 +338,8 @@ export class DeliveryQueue {
     const active = this.activeTurns.get(agentName) ?? []
     this.activeTurns.delete(agentName)
     this.blockedAlerted.delete(agentName)
+    this.observedWorking.delete(agentName)
+    this.lastSubmittedAt.delete(agentName)
     this.recordCompletedTurnItems(active)
 
     if (agentName === MAIN_AGENT_NAME) {

@@ -135,6 +135,7 @@ export async function sendChat(
     waitTimeoutMs,
     actorId: 'web:owner',
     actorName: 'Owner',
+    bindThread: false,
   })
   return { ...result, thread: threadId }
 }

@@ -58,7 +58,22 @@ export function resolveSocketPath(
   socketPath?: string,
   environment: NodeJS.ProcessEnv = process.env,
 ): string {
-  return path.resolve(socketPath ?? environment.FAMLR_SOCKET ?? path.join(famlrHome, 'famlr.sock'))
+  if (socketPath !== undefined && socketPath !== '') {
+    return path.resolve(socketPath)
+  }
+  const resolvedHome = path.resolve(famlrHome)
+  const environmentSocket = environment.FAMLR_SOCKET
+  if (environmentSocket !== undefined && environmentSocket !== '') {
+    const resolvedEnvironmentSocket = path.resolve(environmentSocket)
+    const defaultEnvironmentHome = resolveFamlrHome(undefined, environment)
+    if (
+      resolvedHome === defaultEnvironmentHome
+      || resolvedEnvironmentSocket.startsWith(`${resolvedHome}${path.sep}`)
+    ) {
+      return resolvedEnvironmentSocket
+    }
+  }
+  return path.join(resolvedHome, 'famlr.sock')
 }
 
 function isExecutableFile(candidate: string): boolean {

@@ -6,7 +6,10 @@ import path from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BusClient, BusError } from '../../src/bus/client.ts'
+import { sendLocalMessage } from '../../src/bus/local-chat.ts'
 import {
+  buildPolicyView,
+  Engine,
   followupOwners,
   inheritAssignmentConfig,
   isLiveTicket,
@@ -19,10 +22,15 @@ import { key } from '../../src/shared/ids.ts'
 import { Later } from '../../src/shared/later.ts'
 import { formatLogLine } from '../../src/shared/log.ts'
 import { isInQuietHours } from '../../src/shared/policy-utilities.ts'
+import { resolveSocketPath } from '../../src/shared/runtime.ts'
 import { runCronSourceCli } from '../../src/sources/cron/runner.ts'
+import { renderFeishuPromptSummary } from '../../src/sources/feishu-policy.ts'
+import { enrichTriggerAttachments } from '../../src/sources/feishu/lark-cli.ts'
+import { extractMessageAttachments, shouldLookupRawAttachments } from '../../src/sources/feishu/normalizer-content.ts'
 import {
   EffectsQueue,
   openSqliteStore,
+  PolicyConfigSchema,
   resolveGoalOrThrow,
   stopChildTicketsInStore,
   updateGoalStatusOffline,
@@ -443,5 +451,205 @@ describe('e2e final branch closure (domain model, bus client, supervisor)', () =
     const detail = await getTicketDetail({ client: stubClient, famlrHome: directory }, 'tkt_with_cwd')
     expect(detail.worktreePath).toBe(directory)
     expect(detail.traces).toEqual([])
+
+    // Regression: resolveSocketPath isolates explicit famlrHome from inherited FAMLR_SOCKET
+    const isolatedHome = path.join(directory, 'isolated-home')
+    const liveHome = path.join(directory, 'live-home')
+    expect(resolveSocketPath(isolatedHome, path.join(directory, 'explicit.sock'), {
+      FAMLR_SOCKET: path.join(liveHome, 'famlr.sock'),
+    })).toBe(path.join(directory, 'explicit.sock'))
+    expect(resolveSocketPath(isolatedHome, undefined, {
+      FAMLR_HOME: liveHome,
+      FAMLR_SOCKET: path.join(liveHome, 'famlr.sock'),
+    })).toBe(path.join(isolatedHome, 'famlr.sock'))
+    expect(resolveSocketPath(isolatedHome, undefined, {
+      FAMLR_HOME: liveHome,
+      FAMLR_SOCKET: path.join(isolatedHome, 'custom.sock'),
+    })).toBe(path.join(isolatedHome, 'custom.sock'))
+    expect(resolveSocketPath(isolatedHome, undefined, {
+      FAMLR_HOME: isolatedHome,
+      FAMLR_SOCKET: path.join(liveHome, 'override.sock'),
+    })).toBe(path.join(liveHome, 'override.sock'))
+
+    // Regression: sendLocalMessage({ bindThread: false }) & Engine createFromTrigger keep thread unbound
+    const submittedTriggers: Array<{ meta: Record<string, unknown> }> = []
+    const localStubClient = {
+      submitTrigger: async (trigger: { meta: Record<string, unknown> }) => {
+        submittedTriggers.push(trigger)
+        return { id: 'trig_local_1', queued: true }
+      },
+    } as unknown as BusClient
+    await sendLocalMessage(localStubClient, 'hello main', {
+      threadId: 'web-main',
+      waitTimeoutMs: 0,
+      bindThread: false,
+    })
+    expect(submittedTriggers[0]?.meta).toEqual({ bindThread: false })
+
+    const repo = new MemoryRepositories()
+    const evalQueue: string[] = []
+    const engine = new Engine({
+      repo,
+      policy: buildPolicyView(
+        PolicyConfigSchema.parse({}),
+        new Map([[localSource, {
+          id: localSource,
+          title: 'Local',
+          kind: 'builtin',
+          command: '',
+          enabled: true,
+          mode: 'auto',
+          config: {},
+        }]]),
+      ),
+      assessor: {
+        enqueue: (candidate) => {
+          evalQueue.push(candidate.evalId)
+        },
+        cancel: () => {},
+        isBusy: () => false,
+      },
+      executor: { startTicket: () => {}, deliverInputs: () => {}, resumeTicket: () => {}, stopTicket: () => {} },
+      outbox: { enqueue: () => {} },
+      now: () => '2026-11-29T05:00:00.000Z',
+      config: { evalWindowMs: 0 },
+    })
+    const localReference = { source: localSource, id: 'web-main-unbound' }
+    engine.receive({
+      id: 'trig_unbound_1',
+      source: localSource,
+      threads: [localReference],
+      actor: { source: localSource, id: 'owner' },
+      isOwner: true,
+      strength: 'explicit',
+      at: '2026-11-29T05:00:00.000Z',
+      text: 'spawn worker without hijacking thread',
+      channel: { source: localSource, thread: localReference },
+      meta: { bindThread: false },
+    })
+    engine.evaluateDue()
+    const dec = engine.decide('trig_unbound_1', {
+      kind: 'accept',
+      title: 'Unbound Ticket',
+      scope: 'repo',
+    })
+    expect(evalQueue.length).toBeGreaterThan(0)
+    expect(dec.kind).toBe('accept')
+    expect(repo.tickets.get(dec.ticketId!)?.channels).toHaveLength(1)
+    expect(repo.threads.get(threadKey(localReference))?.subscriptions).toEqual([])
+
+    // Feishu _rawAttachmentLookup E2E branch coverage (PR #33)
+    const feishuSource = 'feishu'
+    const rawLookupTrigger = {
+      id: 'trig_raw_att_1',
+      source: feishuSource,
+      threads: [{ source: feishuSource, id: 'chat_1' }],
+      actor: { source: feishuSource, id: 'ou_1' },
+      isOwner: true,
+      strength: 'explicit' as const,
+      at: '2026-11-29T05:00:00.000Z',
+      text: 'raw image',
+      meta: { messageId: 'om_raw_1', _rawAttachmentLookup: true },
+    }
+    type LarkRunnerArgument = Parameters<typeof enrichTriggerAttachments>[0]
+    const failRunner = {
+      larkCliProfile: 'prof_1',
+      exec: async () => {
+        await Promise.resolve()
+        return { exitCode: 1, stdout: '', stderr: 'boom' }
+      },
+    }
+    const failEnriched = await enrichTriggerAttachments(failRunner as unknown as LarkRunnerArgument, directory, rawLookupTrigger)
+    expect(failEnriched.meta._rawAttachmentLookup).toBeUndefined()
+
+    const emptyRunner = {
+      exec: async () => {
+        await Promise.resolve()
+        return { exitCode: 0, stdout: JSON.stringify({ data: { items: [] } }), stderr: '' }
+      },
+    }
+    const emptyEnriched = await enrichTriggerAttachments(emptyRunner as unknown as LarkRunnerArgument, directory, rawLookupTrigger)
+    expect(emptyEnriched.meta._rawAttachmentLookup).toBeUndefined()
+
+    const throwRunner = {
+      exec: async () => {
+        await Promise.resolve()
+        throw new Error('exec throw')
+      },
+    }
+    const throwEnriched = await enrichTriggerAttachments(throwRunner as unknown as LarkRunnerArgument, directory, rawLookupTrigger)
+    expect(throwEnriched.meta._rawAttachmentLookup).toBeUndefined()
+
+    const okRunner = {
+      larkCliProfile: 'prof_2',
+      exec: async (arguments_: string[]) => {
+        await Promise.resolve()
+        if (arguments_[0] === 'api') {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              data: {
+                items: [{
+                  msg_type: 'image',
+                  body: { content: JSON.stringify({ image_key: 'img_raw_1' }) },
+                }],
+              },
+            }),
+            stderr: '',
+          }
+        }
+        const outIndex = arguments_.indexOf('--output')
+        if (outIndex !== -1 && arguments_[outIndex + 1] !== undefined) {
+          fs.mkdirSync(path.dirname(arguments_[outIndex + 1]), { recursive: true })
+          fs.writeFileSync(arguments_[outIndex + 1], 'pngdata', 'utf8')
+        }
+        return { exitCode: 0, stdout: 'ok', stderr: '' }
+      },
+    }
+    const okEnriched = await enrichTriggerAttachments(okRunner as unknown as LarkRunnerArgument, directory, rawLookupTrigger)
+    expect(Array.isArray(okEnriched.meta.attachments)).toBe(true)
+
+    const postType = 'post'
+    expect(shouldLookupRawAttachments({
+      message: {},
+      messageType: 'image',
+      rawText: '',
+      attachments: [],
+    })).toBe(true)
+    expect(shouldLookupRawAttachments({
+      message: {},
+      messageType: postType,
+      rawText: '![alt](https://example.com/a.png)',
+      attachments: [],
+    })).toBe(true)
+    expect(shouldLookupRawAttachments({
+      message: {},
+      messageType: postType,
+      rawText: 'plain text',
+      attachments: [],
+    })).toBe(false)
+
+    const postAttachments = extractMessageAttachments({
+      body: {
+        content: JSON.stringify({
+          content: [[
+            null,
+            { tag: 'img' },
+            { tag: 'media' },
+            { tag: 'img', image_key: 'img_post_1' },
+            { tag: 'media', file_key: 'fk_post_1', file_name: 'clip.mp4' },
+            { tag: 'text', text: 'hi' },
+          ]],
+        }),
+      },
+    }, 'om_post_1', { messageType: postType, larkCliProfile: 'prof_post' })
+    expect(postAttachments).toHaveLength(2)
+
+    const promptSummary = renderFeishuPromptSummary({
+      id: feishuSource,
+      enabled: true,
+      config: { larkCliProfile: 'prof_summary' },
+    })
+    expect(promptSummary.some(line => line.includes('lark-cli --profile prof_summary'))).toBe(true)
   })
 })
