@@ -131,11 +131,21 @@ export const ReplyRequestSchema = z.object({
   idempotencyKey: z.string().optional(),
 })
 
+export const WorkerTicketRequestSchema = z.object({
+  title: z.string().min(1),
+  scope: z.string().min(1),
+  driver: z.string().optional(),
+  model: z.string().optional(),
+  reason: z.string().optional(),
+})
+
 export const WorkerReportSchema = z.object({
   state: z.enum(['progress', 'waiting', 'attention', 'ready', 'blocked', 'failed', 'dropped']),
   summary: z.string(),
   question: z.string().optional(),
   silent: z.boolean().optional(),
+  notify: z.boolean().optional(),
+  requestTicket: WorkerTicketRequestSchema.optional(),
   at: z.string(),
 })
 
@@ -197,6 +207,7 @@ export const RpcRequestSchema = z.discriminatedUnion('method', [
     method: z.literal('configure'),
     target: z.enum(['policy', 'source', 'deleteSource']),
     policy: UnknownRecordSchema.optional(),
+    replace: z.boolean().optional(),
     source: SourceRecordSchema.optional(),
     id: z.string().optional(),
     actor: z.string().optional(),

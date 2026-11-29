@@ -66,6 +66,50 @@ function updateGoalFailureState(options: {
   }
 }
 
+function buildReportedEvent(options: {
+  ticketId: string
+  assignmentId: string
+  report: WorkerReport
+  now: string
+}): Extract<import('../domain/ports.ts').DomainEvent, { type: 'assignment.reported' }> {
+  const { ticketId, assignmentId, report, now } = options
+  return {
+    type: 'assignment.reported',
+    ticketId,
+    assignmentId,
+    state: report.state,
+    ...(report.silent === true && { silent: true }),
+    ...(report.notify === true && { notify: true }),
+    ...(report.requestTicket !== undefined && { requestTicket: report.requestTicket }),
+    at: now,
+  }
+}
+
+function sendProgressNotifyIfEnabled(options: {
+  replies: Replies
+  ticket: Ticket
+  assignmentId: string
+  report: WorkerReport
+  now: string
+}): void {
+  const { replies, ticket, assignmentId, report, now } = options
+  const isNonTerminal = report.state === 'progress' || report.state === 'waiting'
+  if (!isNonTerminal || report.notify !== true || report.silent === true || ticket.channels.length === 0) {
+    return
+  }
+  const text = report.summary.trim()
+  if (text === '') {
+    return
+  }
+  replies.send({
+    ticketId: ticket.id,
+    channel: ticket.channels[0],
+    purpose: 'proactive',
+    text,
+    idempotencyKey: key('progress_notify', ticket.id, assignmentId, now),
+  })
+}
+
 /**
  * Owns Assignment lifecycle, input delivery/read tracking, worker reports, handback, interruption, and stop/retry.
  */
@@ -242,13 +286,13 @@ export class Assignments {
 
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
-    this.deps.events.emit({
-      type: 'assignment.reported',
-      ticketId,
+    this.deps.events.emit(buildReportedEvent({ ticketId, assignmentId: assignment.id, report, now }))
+    sendProgressNotifyIfEnabled({
+      replies: this.replies,
+      ticket,
       assignmentId: assignment.id,
-      state: report.state,
-      ...(report.silent === true && { silent: true }),
-      at: now,
+      report,
+      now,
     })
     updateGoalFailureState({ dependencies: this.deps, ticket, report, now })
 

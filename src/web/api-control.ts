@@ -87,6 +87,7 @@ export async function rollbackPolicy(
     method: 'configure',
     target: 'policy',
     policy: target.value,
+    replace: true,
     actor: `web:rollback:${revision}`,
   })
 }

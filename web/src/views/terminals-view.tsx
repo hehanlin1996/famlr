@@ -1,9 +1,10 @@
 import type { ReactElement, SyntheticEvent } from 'react'
-import type { HerdrPaneSummaryDto, PaneDeltaSegmentDto } from '../../../src/shared/web-contract.ts'
+import type { HostBackendKind, HostSessionDto, PaneDeltaSegmentDto } from '../../../src/shared/web-contract.ts'
+import type { TerminalThemeId } from '../components/ansi-terminal.tsx'
 import type { TranslateFunction } from '../i18n.ts'
 import { useCallback, useEffect, useState } from 'react'
 import { apiFetch } from '../api.ts'
-import { AnsiTerminal } from '../components/ansi-terminal.tsx'
+import { AnsiTerminal, stripAnsiSequences, TERMINAL_THEMES } from '../components/ansi-terminal.tsx'
 
 interface TerminalsViewProperties {
   initialAgentName?: string
@@ -13,6 +14,20 @@ interface TerminalsViewProperties {
 
 const INK_3_VAR = 'var(--ink-3)'
 const HEADER_ROW_STYLE = { display: 'flex', justifyContent: 'space-between', alignItems: 'center' } as const
+const THEME_STORAGE_KEY = 'famlr.terminalTheme'
+
+function resolveInitialTerminalTheme(): TerminalThemeId {
+  try {
+    const stored = globalThis.localStorage?.getItem(THEME_STORAGE_KEY)
+    if (stored !== null && ['warm-dark', 'tokyo-night', 'solarized-light'].includes(stored)) {
+      return stored as TerminalThemeId
+    }
+  }
+  catch {
+    // Ignore storage errors in private browsing.
+  }
+  return 'warm-dark'
+}
 
 function splitLinesAfter(text: string): string[] {
   if (text === '') {
@@ -48,13 +63,13 @@ function applyPaneDeltaClient(previous: string, segments: PaneDeltaSegmentDto[])
   return parts.join('')
 }
 
-function useHerdrPaneStream(paneId: string | undefined): string {
+function useHostSessionStream(sessionId: string | undefined): string {
   const [content, setContent] = useState('')
   useEffect(() => {
-    if (paneId === undefined || paneId === '') {
+    if (sessionId === undefined || sessionId === '') {
       return
     }
-    const source = new EventSource(`/api/herdr/panes/${encodeURIComponent(paneId)}/stream`)
+    const source = new EventSource(`/api/hosts/sessions/${encodeURIComponent(sessionId)}/stream`)
     source.addEventListener('snapshot', (event) => {
       const payload = JSON.parse((event as MessageEvent<string>).data) as { text?: string }
       setContent(payload.text ?? '')
@@ -67,23 +82,27 @@ function useHerdrPaneStream(paneId: string | undefined): string {
     return () => {
       source.close()
     }
-  }, [paneId])
+  }, [sessionId])
   return content
 }
 
 function PaneListSidebar(properties: Readonly<{
-  panes: HerdrPaneSummaryDto[]
+  panes: HostSessionDto[]
+  backend: HostBackendKind
   available: boolean
   activePaneId?: string
   t: TranslateFunction
   onSelectPane: (paneId: string) => void
   onRefresh: () => void
 }>): ReactElement {
-  const { panes, available, activePaneId, t, onSelectPane, onRefresh } = properties
+  const { panes, backend, available, activePaneId, t, onSelectPane, onRefresh } = properties
   return (
     <div className="split-list">
-      <div style={{ ...HEADER_ROW_STYLE, marginBottom: 8 }}>
-        <strong style={{ fontSize: 13 }}>{t('terminals.panesTitle')}</strong>
+      <div style={{ ...HEADER_ROW_STYLE, marginBottom: 8, gap: 6 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <strong style={{ fontSize: 13 }}>{t('terminals.panesTitle')}</strong>
+          <span className="status-chip">{backend.toUpperCase()}</span>
+        </div>
         <button className="btn btn-sm" id="terminals-refresh-btn" type="button" onClick={onRefresh}>
           {t('logs.refresh')}
         </button>
@@ -133,7 +152,7 @@ function TerminalInputControls(properties: Readonly<{
 }
 
 function resolveNextSelectedPaneId(
-  panes: HerdrPaneSummaryDto[],
+  panes: HostSessionDto[],
   current: string | undefined,
   initialAgentName?: string,
 ): string | undefined {
@@ -149,15 +168,17 @@ function resolveNextSelectedPaneId(
   return panes[0]?.paneId
 }
 
-function useHerdrPanesState(initialAgentName?: string): {
-  panes: HerdrPaneSummaryDto[]
+function useHostSessionsState(initialAgentName?: string): {
+  panes: HostSessionDto[]
+  backend: HostBackendKind
   available: boolean
   allowInputConfig: boolean
   selectedPaneId?: string
   setSelectedPaneId: (paneId: string) => void
   loadPanes: () => Promise<void>
 } {
-  const [panes, setPanes] = useState<HerdrPaneSummaryDto[]>([])
+  const [panes, setPanes] = useState<HostSessionDto[]>([])
+  const [backend, setBackend] = useState<HostBackendKind>('herdr')
   const [available, setAvailable] = useState(true)
   const [allowInputConfig, setAllowInputConfig] = useState(true)
   const [selectedPaneId, setSelectedPaneId] = useState<string | undefined>(undefined)
@@ -166,10 +187,13 @@ function useHerdrPanesState(initialAgentName?: string): {
     try {
       const data = await apiFetch<{
         available?: boolean
+        backend?: HostBackendKind
         allowTerminalInput?: boolean
-        panes?: HerdrPaneSummaryDto[]
-      }>('/api/herdr/panes')
-      const nextPanes = data.panes ?? []
+        sessions?: HostSessionDto[]
+        panes?: HostSessionDto[]
+      }>('/api/hosts/sessions')
+      const nextPanes = data.sessions ?? data.panes ?? []
+      setBackend(data.backend ?? 'herdr')
       setAvailable(data.available !== false)
       setAllowInputConfig(data.allowTerminalInput !== false)
       setPanes(nextPanes)
@@ -185,29 +209,46 @@ function useHerdrPanesState(initialAgentName?: string): {
     void loadPanes()
   }, [loadPanes])
 
-  return { panes, available, allowInputConfig, selectedPaneId, setSelectedPaneId, loadPanes }
+  return { panes, backend, available, allowInputConfig, selectedPaneId, setSelectedPaneId, loadPanes }
 }
 
 function TerminalPaneHeader(properties: Readonly<{
   title: string
   cwd?: string
+  theme: TerminalThemeId
   allowInputConfig: boolean
   isUnlocked: boolean
   t: TranslateFunction
+  onSelectTheme: (theme: TerminalThemeId) => void
+  onCopy: () => void
   onToggleLock: () => void
 }>): ReactElement {
-  const { title, cwd, allowInputConfig, isUnlocked, t, onToggleLock } = properties
+  const { title, cwd, theme, allowInputConfig, isUnlocked, t, onSelectTheme, onCopy, onToggleLock } = properties
   return (
     <div style={{ ...HEADER_ROW_STYLE, marginBottom: 10, gap: 10, flexWrap: 'wrap' }}>
       <div>
         <strong>{title}</strong>
         {cwd !== undefined && <div style={{ fontSize: 12, color: INK_3_VAR }}>{cwd}</div>}
       </div>
-      {allowInputConfig && (
-        <button className={isUnlocked ? 'btn btn-terra btn-sm' : 'btn btn-sm'} id="terminal-lock-toggle" type="button" onClick={onToggleLock}>
-          {t(isUnlocked ? 'terminals.lockBtn' : 'terminals.unlockBtn')}
-        </button>
-      )}
+      <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+        <select
+          aria-label={t('terminals.theme')}
+          className="btn btn-sm"
+          id="terminal-theme-select"
+          value={theme}
+          onChange={event => onSelectTheme(event.target.value as TerminalThemeId)}
+        >
+          {TERMINAL_THEMES.map(item => (
+            <option key={item.id} value={item.id}>{item.label}</option>
+          ))}
+        </select>
+        <button className="btn btn-sm" type="button" onClick={onCopy}>{t('terminals.copy')}</button>
+        {allowInputConfig && (
+          <button className={isUnlocked ? 'btn btn-terra btn-sm' : 'btn btn-sm'} id="terminal-lock-toggle" type="button" onClick={onToggleLock}>
+            {t(isUnlocked ? 'terminals.lockBtn' : 'terminals.unlockBtn')}
+          </button>
+        )}
+      </div>
     </div>
   )
 }
@@ -219,7 +260,7 @@ async function dispatchPaneInput(options: {
   onToast: (message: string) => void
 }): Promise<void> {
   try {
-    await apiFetch(`/api/herdr/panes/${encodeURIComponent(options.paneId)}/input`, {
+    await apiFetch(`/api/hosts/sessions/${encodeURIComponent(options.paneId)}/input`, {
       method: 'POST',
       body: JSON.stringify(options.payload),
     })
@@ -232,7 +273,7 @@ async function dispatchPaneInput(options: {
   }
 }
 
-function resolveActivePaneTitle(activePane: HerdrPaneSummaryDto | undefined, t: TranslateFunction): string {
+function resolveActivePaneTitle(activePane: HostSessionDto | undefined, t: TranslateFunction): string {
   if (!activePane) {
     return t('terminals.title')
   }
@@ -241,12 +282,30 @@ function resolveActivePaneTitle(activePane: HerdrPaneSummaryDto | undefined, t: 
 
 export function TerminalsView(properties: Readonly<TerminalsViewProperties>): ReactElement {
   const { initialAgentName, t, onToast } = properties
-  const { panes, available, allowInputConfig, selectedPaneId, setSelectedPaneId, loadPanes } = useHerdrPanesState(initialAgentName)
+  const { panes, backend, available, allowInputConfig, selectedPaneId, setSelectedPaneId, loadPanes } = useHostSessionsState(initialAgentName)
   const [isUnlocked, setIsUnlocked] = useState(false)
   const [inputText, setInputText] = useState('')
+  const [theme, setTheme] = useState<TerminalThemeId>(resolveInitialTerminalTheme)
 
   const activePane = panes.find(p => p.paneId === selectedPaneId)
-  const terminalText = useHerdrPaneStream(activePane?.paneId)
+  const terminalText = useHostSessionStream(activePane?.paneId)
+
+  const handleSelectTheme = (nextTheme: TerminalThemeId): void => {
+    setTheme(nextTheme)
+    try {
+      globalThis.localStorage?.setItem(THEME_STORAGE_KEY, nextTheme)
+    }
+    catch {
+      // Ignore storage errors.
+    }
+  }
+
+  const handleCopyOutput = (): void => {
+    const plain = stripAnsiSequences(terminalText)
+    void navigator.clipboard?.writeText(plain).then(() => {
+      onToast(t('terminals.copied'))
+    }).catch(() => {})
+  }
 
   const sendInputPayload = (payload: { text?: string, keys?: string[] }): void => {
     if (activePane && allowInputConfig && isUnlocked) {
@@ -267,10 +326,20 @@ export function TerminalsView(properties: Readonly<TerminalsViewProperties>): Re
   return (
     <section className="view active" id="view-terminals">
       <div className="split-layout">
-        <PaneListSidebar panes={panes} available={available} activePaneId={activePane?.paneId} t={t} onSelectPane={setSelectedPaneId} onRefresh={() => void loadPanes()} />
+        <PaneListSidebar panes={panes} backend={backend} available={available} activePaneId={activePane?.paneId} t={t} onSelectPane={setSelectedPaneId} onRefresh={() => void loadPanes()} />
         <div className="panel" style={{ maxWidth: 'none', margin: 0 }}>
-          <TerminalPaneHeader title={activeTitle} cwd={activePane?.cwd} allowInputConfig={allowInputConfig} isUnlocked={isUnlocked} t={t} onToggleLock={() => setIsUnlocked(previous => !previous)} />
-          <AnsiTerminal content={terminalText} emptyText={t('terminals.waitingOutput')} />
+          <TerminalPaneHeader
+            title={activeTitle}
+            cwd={activePane?.cwd}
+            theme={theme}
+            allowInputConfig={allowInputConfig}
+            isUnlocked={isUnlocked}
+            t={t}
+            onSelectTheme={handleSelectTheme}
+            onCopy={handleCopyOutput}
+            onToggleLock={() => setIsUnlocked(previous => !previous)}
+          />
+          <AnsiTerminal content={terminalText} emptyText={t('terminals.waitingOutput')} theme={theme} />
           {shouldShowInputBar && (
             <TerminalInputControls inputText={inputText} t={t} onChangeInput={setInputText} onSubmit={handleSubmit} onSendKeys={keys => sendInputPayload({ keys })} />
           )}

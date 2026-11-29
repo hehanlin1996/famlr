@@ -61,15 +61,15 @@ class FakeConsumeHandle implements LarkConsumeHandle {
 class MockLarkRunner implements LarkRunner {
   readonly execCalls: string[][] = []
   readonly spawnCalls: Array<{ eventKey: string, arguments_: string[], handle: FakeConsumeHandle }> = []
-  execHandler: (arguments_: string[]) => Promise<LarkCommandResult> | LarkCommandResult = () => ({
+  execHandler: (arguments_: string[], options?: { cwd?: string }) => Promise<LarkCommandResult> | LarkCommandResult = () => ({
     exitCode: 0,
     stdout: JSON.stringify({ messages: [] }),
     stderr: '',
   })
 
-  async exec(arguments_: string[]): Promise<LarkCommandResult> {
+  async exec(arguments_: string[], options?: { cwd?: string }): Promise<LarkCommandResult> {
     this.execCalls.push(arguments_)
-    return this.execHandler(arguments_)
+    return this.execHandler(arguments_, options)
   }
 
   spawnConsume(eventKey: string, arguments_: string[]): LarkConsumeHandle {
@@ -266,12 +266,13 @@ describe('e2e Feishu normalization, policy, and daemon loop', () => {
     })
 
     const runner = new MockLarkRunner()
-    runner.execHandler = (arguments_) => {
+    runner.execHandler = (arguments_, options) => {
       if (arguments_.includes('+messages-resources-download')) {
         const outIndex = arguments_.indexOf('--output')
         if (outIndex !== -1 && arguments_[outIndex + 1] !== undefined) {
-          fs.mkdirSync(path.dirname(arguments_[outIndex + 1]), { recursive: true })
-          fs.writeFileSync(arguments_[outIndex + 1], 'png-bytes', 'utf8')
+          const targetPath = path.resolve(options?.cwd ?? famlrHome, arguments_[outIndex + 1])
+          fs.mkdirSync(path.dirname(targetPath), { recursive: true })
+          fs.writeFileSync(targetPath, 'png-bytes', 'utf8')
         }
         return { exitCode: 0, stdout: '{}', stderr: '' }
       }

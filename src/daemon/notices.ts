@@ -13,14 +13,27 @@ export interface MainNotice {
  * Formats a WorkerReport into a Main notice string, or returns undefined if the state is silent.
  * `progress` and `waiting` stay silent; `attention`, `ready`, `blocked`, `failed`, and `dropped` wake Main.
  */
+function formatTicketRequestLines(request: NonNullable<WorkerReport['requestTicket']>): string[] {
+  return [
+    `[Worker Ticket Request] title: ${request.title}`,
+    `Requested Scope: ${request.scope}`,
+    ...(request.driver !== undefined && request.driver !== '' ? [`Requested Driver: ${request.driver}`] : []),
+    ...(request.model !== undefined && request.model !== '' ? [`Requested Model: ${request.model}`] : []),
+    ...(request.reason !== undefined && request.reason !== '' ? [`Reason: ${request.reason}`] : []),
+    'Action: Decide whether to spawn a new independent Ticket for this request while keeping the originating Ticket intact.',
+  ]
+}
+
 export function formatReportNotice(ticket: Ticket, report: WorkerReport): string | undefined {
-  if (report.silent === true || report.state === 'progress' || report.state === 'waiting') {
+  const hasTicketRequest = report.requestTicket !== undefined
+  if (!hasTicketRequest && (report.silent === true || report.state === 'progress' || report.state === 'waiting')) {
     return undefined
   }
   const lines = [
     `[Worker Report] Ticket ${ticket.id} (${ticket.slug}) — state: ${report.state}`,
     report.summary ? `Summary: ${report.summary}` : '',
     report.question !== undefined && report.question !== '' ? `Question: ${report.question}` : '',
+    ...(report.requestTicket ? formatTicketRequestLines(report.requestTicket) : []),
     `Reported at: ${report.at}`,
   ].filter(Boolean)
   return lines.join('\n')
@@ -63,7 +76,8 @@ function noticeFromAssignmentReported(
   event: Extract<DomainEvent, { type: 'assignment.reported' }>,
   store: SqliteStore,
 ): MainNotice | undefined {
-  if (event.silent === true || event.state === 'progress' || event.state === 'waiting') {
+  const hasTicketRequest = event.requestTicket !== undefined
+  if (!hasTicketRequest && (event.silent === true || event.state === 'progress' || event.state === 'waiting')) {
     return undefined
   }
   const ticket = store.tickets.get(event.ticketId)

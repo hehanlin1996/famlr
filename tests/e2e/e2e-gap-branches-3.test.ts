@@ -582,7 +582,7 @@ describe('e2e final branch closure (domain model, bus client, supervisor)', () =
 
     const okRunner = {
       larkCliProfile: 'prof_2',
-      exec: async (arguments_: string[]) => {
+      exec: async (arguments_: string[], options?: { cwd?: string }) => {
         await Promise.resolve()
         if (arguments_[0] === 'api') {
           return {
@@ -600,8 +600,9 @@ describe('e2e final branch closure (domain model, bus client, supervisor)', () =
         }
         const outIndex = arguments_.indexOf('--output')
         if (outIndex !== -1 && arguments_[outIndex + 1] !== undefined) {
-          fs.mkdirSync(path.dirname(arguments_[outIndex + 1]), { recursive: true })
-          fs.writeFileSync(arguments_[outIndex + 1], 'pngdata', 'utf8')
+          const targetPath = path.resolve(options?.cwd ?? directory, arguments_[outIndex + 1])
+          fs.mkdirSync(path.dirname(targetPath), { recursive: true })
+          fs.writeFileSync(targetPath, 'pngdata', 'utf8')
         }
         return { exitCode: 0, stdout: 'ok', stderr: '' }
       },

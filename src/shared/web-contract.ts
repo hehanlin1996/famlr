@@ -123,14 +123,26 @@ export interface PluginPanelDto {
   payload: PluginPanelPayload
 }
 
-export interface HerdrPaneSummaryDto {
+export type HostBackendKind = 'herdr' | 'tmux' | 'pty' | 'acp' | 'jsonrpc'
+
+export interface HostCapabilitiesDto {
+  ansiStream: boolean
+  interactiveInput: boolean
+  structuredEvents: boolean
+}
+
+export interface HostSessionDto {
+  id: string
   paneId: string
+  backend?: HostBackendKind
   title?: string
   agentName?: string
   state?: string
   cwd?: string
   kind?: string
 }
+
+export type HerdrPaneSummaryDto = Omit<HostSessionDto, 'id'> & { id?: string }
 
 export interface PaneDeltaSegmentDto {
   copyStart?: number

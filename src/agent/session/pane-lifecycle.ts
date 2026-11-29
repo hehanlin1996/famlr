@@ -114,13 +114,8 @@ export class PaneLifecycle {
   }
 
   private getDriver(kindName: string): AgentDriver {
-    if (kindName === 'codex') {
-      return this.opts.drivers.codex
-    }
-    if (kindName === 'agy') {
-      return this.opts.drivers.agy
-    }
-    return this.opts.drivers.claude
+    const resolved = asDriverKind(kindName)
+    return resolved ? this.opts.drivers[resolved] : this.opts.drivers.claude
   }
 
   private maybePersistInfoSession(
