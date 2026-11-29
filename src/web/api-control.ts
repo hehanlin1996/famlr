@@ -121,16 +121,20 @@ export async function toggleSource(
 export async function sendChat(
   client: BusClient,
   body: Record<string, unknown>,
-): Promise<{ triggerId: string, replies: string[] }> {
+): Promise<{ triggerId: string, thread: string, replies: string[] }> {
   const text = requireNonEmptyString(body.text, 'text')
   const threadId = typeof body.thread === 'string' && body.thread.trim() !== ''
     ? body.thread.trim()
     : 'web-main'
-  const waitTimeoutMs = body.wait === false ? 0 : 30_000
-  return sendLocalMessage(client, text, {
+  const defaultWaitMs = body.wait === false ? 0 : 30_000
+  const waitTimeoutMs = typeof body.waitTimeoutMs === 'number' && Number.isFinite(body.waitTimeoutMs)
+    ? Math.max(0, body.waitTimeoutMs)
+    : defaultWaitMs
+  const result = await sendLocalMessage(client, text, {
     threadId,
     waitTimeoutMs,
     actorId: 'web:owner',
     actorName: 'Owner',
   })
+  return { ...result, thread: threadId }
 }

@@ -6,6 +6,11 @@ import process from 'node:process'
 import { BusClient } from '../bus/client.ts'
 import { resolveSocketPath } from '../shared/runtime.ts'
 import {
+  drainLocalChatReplies,
+  listChatMessages,
+  normalizeChatThread,
+} from './api-chat.ts'
+import {
   createGoal,
   getPluginPanels,
   getPolicy,
@@ -118,46 +123,110 @@ function isStaticAssetServed(
   return true
 }
 
+interface SseHub {
+  clients: Set<http.ServerResponse>
+  ensureChatPoller: () => void
+  stopChatPoller: () => void
+}
+
+function writeSseEvent(response: http.ServerResponse, eventName: string, payload: unknown): void {
+  if (response.writableEnded) {
+    return
+  }
+  response.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`)
+}
+
+function createSseHub(client: BusClient): SseHub {
+  const clients = new Set<http.ServerResponse>()
+  let chatTimer: NodeJS.Timeout | undefined
+  let isInFlight = false
+
+  const pollChatReplies = async (): Promise<void> => {
+    if (isInFlight || clients.size === 0) {
+      return
+    }
+    isInFlight = true
+    try {
+      const claimed = await drainLocalChatReplies(client)
+      if (claimed.length > 0 && clients.size > 0) {
+        const snapshot = await listChatMessages(client)
+        for (const response of clients) {
+          writeSseEvent(response, 'chat', snapshot)
+        }
+      }
+    }
+    catch {
+      // ignore transient bus poll errors while daemon is starting or stopping
+    }
+    finally {
+      isInFlight = false
+    }
+  }
+
+  const stopChatPoller = (): void => {
+    if (chatTimer === undefined) {
+      return
+    }
+    clearInterval(chatTimer)
+    chatTimer = undefined
+  }
+
+  const ensureChatPoller = (): void => {
+    if (chatTimer !== undefined) {
+      return
+    }
+    chatTimer = setInterval(() => {
+      void pollChatReplies()
+    }, 500)
+  }
+
+  return { clients, ensureChatPoller, stopChatPoller }
+}
+
 function subscribeSseEvents(
-  sseState: { client: BusClient, sseClients: Set<http.ServerResponse> },
+  sseState: { client: BusClient, sseHub: SseHub },
   request: http.IncomingMessage,
   response: http.ServerResponse,
 ): void {
-  const { client, sseClients } = sseState
+  const { client, sseHub } = sseState
   response.writeHead(200, {
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache',
     'connection': 'keep-alive',
   })
   response.write(': connected\n\n')
-  sseClients.add(response)
+  sseHub.clients.add(response)
+  sseHub.ensureChatPoller()
 
-  const pushOverview = async (): Promise<void> => {
+  const pushInitialAndOverview = async (hasInitialChat: boolean): Promise<void> => {
     if (response.writableEnded) {
       return
     }
     try {
       const snapshot = await buildOverview(client)
-      if (!response.writableEnded) {
-        response.write(`event: overview\ndata: ${JSON.stringify(snapshot)}\n\n`)
+      writeSseEvent(response, 'overview', snapshot)
+      if (hasInitialChat) {
+        const chatSnapshot = await listChatMessages(client)
+        writeSseEvent(response, 'chat', chatSnapshot)
       }
     }
     catch (error) {
-      if (!response.writableEnded) {
-        const message = error instanceof Error ? error.message : String(error)
-        response.write(`event: error\ndata: ${JSON.stringify({ message })}\n\n`)
-      }
+      const message = error instanceof Error ? error.message : String(error)
+      writeSseEvent(response, 'error', { message })
     }
   }
 
-  void pushOverview()
+  void pushInitialAndOverview(true)
   const timer = setInterval(() => {
-    void pushOverview()
+    void pushInitialAndOverview(false)
   }, 2500)
 
   const cleanup = (): void => {
     clearInterval(timer)
-    sseClients.delete(response)
+    sseHub.clients.delete(response)
+    if (sseHub.clients.size === 0) {
+      sseHub.stopChatPoller()
+    }
   }
   request.on('close', cleanup)
   response.on('close', cleanup)
@@ -255,6 +324,21 @@ async function handleSourceRoute(
   throw new ApiError(404, 'notFound', `Unknown source endpoint: ${method} ${pathname}`)
 }
 
+async function handleChatRoute(
+  context: RouteContext,
+  request: http.IncomingMessage,
+  url: URL,
+): Promise<unknown> {
+  const method = request.method ?? 'GET'
+  if (method === 'GET' && url.pathname === '/api/chat/messages') {
+    return listChatMessages(context.client, normalizeChatThread(url.searchParams.get('thread')))
+  }
+  if (method === 'POST' && url.pathname === '/api/chat') {
+    return sendChat(context.client, await readJsonBody(request))
+  }
+  throw new ApiError(404, 'notFound', `Unknown endpoint: ${method} ${url.pathname}`)
+}
+
 async function handleWikiOrLogsOrChat(
   context: RouteContext,
   request: http.IncomingMessage,
@@ -273,10 +357,7 @@ async function handleWikiOrLogsOrChat(
   if (method === 'GET' && pathname === '/api/logs') {
     return readLogs(context.famlrHome, url.searchParams.get('target'), url.searchParams.get('lines'))
   }
-  if (method === 'POST' && pathname === '/api/chat') {
-    return sendChat(context.client, await readJsonBody(request))
-  }
-  throw new ApiError(404, 'notFound', `Unknown endpoint: ${method} ${pathname}`)
+  return handleChatRoute(context, request, url)
 }
 
 async function handleOverviewOrPluginGet(
@@ -349,19 +430,19 @@ async function handleApiRequest(
 
 function isSseRouteHandled(options: {
   context: RouteContext
-  sseClients: Set<http.ServerResponse>
+  sseHub: SseHub
   herdrSession?: string
   pathname: string
   method: string
   request: http.IncomingMessage
   response: http.ServerResponse
 }): boolean {
-  const { context, sseClients, herdrSession, pathname, method, request, response } = options
+  const { context, sseHub, herdrSession, pathname, method, request, response } = options
   if (method !== 'GET') {
     return false
   }
   if (pathname === '/api/events') {
-    subscribeSseEvents({ client: context.client, sseClients }, request, response)
+    subscribeSseEvents({ client: context.client, sseHub }, request, response)
     return true
   }
   const streamMatch = /^\/api\/herdr\/panes\/([^/]+)\/stream$/.exec(pathname)
@@ -380,18 +461,18 @@ function isSseRouteHandled(options: {
 function handleHttpRequest(options: {
   context: RouteContext
   webDirectory: string
-  sseClients: Set<http.ServerResponse>
+  sseHub: SseHub
   herdrSession?: string
   request: http.IncomingMessage
   response: http.ServerResponse
 }): void {
-  const { context, webDirectory, sseClients, herdrSession, request, response } = options
+  const { context, webDirectory, sseHub, herdrSession, request, response } = options
   const method = request.method ?? 'GET'
   const requestUrl = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
   if (method === 'GET' && isStaticAssetServed(webDirectory, requestUrl.pathname, response)) {
     return
   }
-  if (isSseRouteHandled({ context, sseClients, herdrSession, pathname: requestUrl.pathname, method, request, response })) {
+  if (isSseRouteHandled({ context, sseHub, herdrSession, pathname: requestUrl.pathname, method, request, response })) {
     return
   }
   if (!requestUrl.pathname.startsWith('/api/')) {
@@ -412,7 +493,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   const host = options.host ?? '127.0.0.1'
   const requestedPort = options.port ?? 4310
   const client = new BusClient(resolveSocketPath(options.famlrHome))
-  const sseClients = new Set<http.ServerResponse>()
+  const sseHub = createSseHub(client)
   const context: RouteContext = {
     client,
     famlrHome: options.famlrHome,
@@ -423,7 +504,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     handleHttpRequest({
       context,
       webDirectory,
-      sseClients,
+      sseHub,
       herdrSession: options.herdrSession,
       request,
       response,
@@ -442,12 +523,13 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   const url = `http://${host}:${address.port}`
 
   const close = async (): Promise<void> => {
-    for (const sseResponse of sseClients) {
+    sseHub.stopChatPoller()
+    for (const sseResponse of sseHub.clients) {
       if (!sseResponse.writableEnded) {
         sseResponse.end()
       }
     }
-    sseClients.clear()
+    sseHub.clients.clear()
     await new Promise<void>((resolve, reject) => {
       server.close(error => (error ? reject(error) : resolve()))
     })

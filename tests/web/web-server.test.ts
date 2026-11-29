@@ -2,8 +2,10 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { BusClient } from '../../src/bus/client.ts'
 import { initFamlrHome } from '../../src/cli/init.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
+import { resolveSocketPath } from '../../src/shared/runtime.ts'
 import { startWebServer } from '../../src/web/index.ts'
 
 describe('famlr web server', () => {
@@ -24,7 +26,10 @@ describe('famlr web server', () => {
     fs.mkdirSync(path.join(temporaryDirectory, 'logs'), { recursive: true })
     fs.writeFileSync(path.join(temporaryDirectory, 'logs', 'daemon.log'), '[daemon] line 1\n[daemon] line 2\n', 'utf8')
 
-    const daemon = new FamlrDaemon({ famlrHome: temporaryDirectory })
+    const daemon = new FamlrDaemon({
+      famlrHome: temporaryDirectory,
+      detectInstalledDrivers: () => new Set(),
+    })
     await daemon.start()
     cleanups.push(async () => daemon.stop())
 
@@ -40,6 +45,12 @@ describe('famlr web server', () => {
 
     const web = await startWebServer({ famlrHome: temporaryDirectory, host: '127.0.0.1', port: 0, webDir: webDirectory })
     cleanups.push(async () => web.close())
+
+    await fetch(`${web.url}/api/policy`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ paused: true }),
+    })
 
     // 1. Static assets
     const htmlResponse = await fetch(`${web.url}/`)
@@ -167,4 +178,83 @@ describe('famlr web server', () => {
     expect(sseText).toContain('event: overview')
     expect(sseText).toContain('"daemonStatus"')
   })
+
+  it('hydrates chat history and pushes async local replies over SSE', async () => {
+    const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-web-chat-'))
+    cleanups.push(() => fs.rmSync(temporaryDirectory, { recursive: true, force: true }))
+
+    await initFamlrHome(temporaryDirectory)
+    const daemon = new FamlrDaemon({
+      famlrHome: temporaryDirectory,
+      detectInstalledDrivers: () => new Set(),
+    })
+    await daemon.start()
+    cleanups.push(async () => daemon.stop())
+
+    const webDirectory = path.join(temporaryDirectory, 'web-dist')
+    fs.mkdirSync(webDirectory, { recursive: true })
+    fs.writeFileSync(path.join(webDirectory, 'index.html'), '<html><body>ok</body></html>', 'utf8')
+
+    const web = await startWebServer({ famlrHome: temporaryDirectory, host: '127.0.0.1', port: 0, webDir: webDirectory })
+    cleanups.push(async () => web.close())
+
+    await fetch(`${web.url}/api/policy`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ paused: true }),
+    })
+
+    const controller = new AbortController()
+    const sseResponse = await fetch(`${web.url}/api/events`, { signal: controller.signal })
+    expect(sseResponse.status).toBe(200)
+    const reader = sseResponse.body?.getReader()
+    expect(reader).toBeDefined()
+
+    const decoder = new TextDecoder()
+    let sseBuffer = ''
+    while (!sseBuffer.includes('event: chat')) {
+      const chunk = await reader!.read()
+      if (chunk.done)
+        break
+      sseBuffer += decoder.decode(chunk.value, { stream: true })
+    }
+    expect(sseBuffer).toContain('event: chat')
+
+    const postResponse = await fetch(`${web.url}/api/chat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: 'hello async mobile', wait: false }),
+    })
+    expect(postResponse.status).toBe(200)
+    const postPayload = await postResponse.json() as { triggerId: string, thread: string }
+    expect(postPayload.thread).toBe('web-main')
+
+    const busClient = new BusClient(resolveSocketPath(temporaryDirectory))
+    await busClient.rpc({
+      method: 'reply',
+      request: {
+        channel: {
+          source: 'local',
+          thread: { source: 'local', id: 'web-main' },
+          replyTo: postPayload.triggerId,
+        },
+        purpose: 'direct_reply',
+        text: 'Async SSE reply ok',
+      },
+    })
+
+    while (!sseBuffer.includes('Async SSE reply ok')) {
+      const chunk = await reader!.read()
+      if (chunk.done)
+        break
+      sseBuffer += decoder.decode(chunk.value, { stream: true })
+    }
+    controller.abort()
+
+    const historyResponse = await fetch(`${web.url}/api/chat/messages`)
+    expect(historyResponse.status).toBe(200)
+    const history = await historyResponse.json() as { messages: Array<{ role: string, text: string }> }
+    expect(history.messages.some(m => m.role === 'user' && m.text === 'hello async mobile')).toBe(true)
+    expect(history.messages.some(m => m.role === 'assistant' && m.text === 'Async SSE reply ok')).toBe(true)
+  }, 15_000)
 })

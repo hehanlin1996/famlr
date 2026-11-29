@@ -18,6 +18,7 @@ Subcommands:
   smoke-v06          Run 0-token v0.6 config, plugins, heartbeat, telemetry, and Herdr API smoke
   smoke-web          Run 0-token Web Dashboard API/SSE smoke
   smoke-web-browser  Run real Chrome + Playwright Web Dashboard E2E smoke
+  smoke-web-mobile   Run 375x812 mobile Web E2E with deterministic reply stub & UX guardrails
   smoke-docker-install Run bare ubuntu:24.04 Docker full-isolation installer verification
   capture-evidence   Snapshot daemon.log, trace, CLI views, and state.db into EVIDENCE_DIR
   cleanup            Stop isolated daemon & Herdr session, delete temp dirs, preserve EVIDENCE_DIR
@@ -856,6 +857,134 @@ cmd_smoke_web_browser() {
   echo "SMOKE_WEB_BROWSER_OK evidence=$out_dir"
 }
 
+cmd_smoke_web_mobile() {
+  assert_isolated
+  if [[ ! -x /usr/bin/google-chrome ]]; then
+    echo "ERROR: /usr/bin/google-chrome not found" >&2
+    exit 1
+  fi
+  python3 -c "import playwright" 2>/dev/null || {
+    echo "ERROR: python3 playwright package not installed" >&2
+    exit 1
+  }
+
+  local out_dir="$EVIDENCE_DIR/web-mobile"
+  mkdir -p "$out_dir" "$FAMLR_HOME/logs" "$FAMLR_HOME/wiki/wiki/goals"
+  printf '# Mobile Paused Goal\n\nSeeded for mobile E2E verification.\n' >"$FAMLR_HOME/wiki/wiki/goals/mobile-paused-goal.md"
+
+  # Seed adversarial fixtures (long protocol-laden scope, raw IDs/paths, paused goal)
+  node --input-type=module -e '
+    import { DatabaseSync } from "node:sqlite";
+    const db = new DatabaseSync(process.argv[1]);
+    const now = new Date().toISOString();
+
+    const pausedGoal = {
+      id: "goal_mobile_paused",
+      slug: "mobile-paused-goal",
+      title: "Mobile Paused Goal",
+      status: "paused",
+      wikiPath: "wiki/goals/mobile-paused-goal.md",
+      channel: { source: "local", thread: { source: "local", id: "goal:mobile-paused-goal" } },
+      consecutiveFailures: 2,
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.prepare(
+      "INSERT OR REPLACE INTO goals (id, slug, status, created_at, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(pausedGoal.id, pausedGoal.slug, pausedGoal.status, now, now, JSON.stringify(pausedGoal));
+
+    const longScope = [
+      "[FAMLR WORKER INPUTS]",
+      "ticketId: tkt_mobile_adv_1",
+      "assignmentId: asg_mobile_adv_1",
+      "chatId: oc_2bdc32e193061838f28dcbadb9d7fe85",
+      "Target repo: /workspace/demo/famlr",
+      "Investigate and summarize mobile dashboard card rendering, SSE delivery latency, and layout bounds across all views so users only see crisp summaries without internal IDs or overly long raw protocol dumps.",
+    ].join(" ");
+
+    const activeTicket = {
+      id: "tkt_mobile_adv_1",
+      slug: "mobile-adv-active",
+      title: "Mobile UX check for tkt_mobile_adv_1 in /workspace/demo/famlr",
+      scope: longScope,
+      mandate: { source: "feishu" },
+      origin: { triggerId: "trg_mobile_1", triggerIds: ["trg_mobile_1"] },
+      channels: [{ source: "feishu", thread: { source: "feishu", id: "oc_2bdc32e193061838f28dcbadb9d7fe85" } }],
+      inputs: [{ kind: "trigger", at: now, text: longScope }],
+      undelivered: [],
+      assignments: [{
+        id: "asgn_mobile_1",
+        driver: "claude",
+        state: "running",
+        assignedAt: now,
+        report: { state: "working", summary: longScope },
+      }],
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.prepare(
+      "INSERT OR REPLACE INTO tickets (id, slug, ended, created_at, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(activeTicket.id, activeTicket.slug, 0, now, now, JSON.stringify(activeTicket));
+
+    const attnTicket = {
+      id: "tkt_mobile_adv_2",
+      slug: "mobile-adv-attn",
+      title: "Approve rollout for oc_936ee2d477f550249dc316b0067387e1",
+      scope: longScope,
+      goalId: pausedGoal.id,
+      mandate: { source: "cron" },
+      origin: { triggerId: "trg_mobile_2", triggerIds: ["trg_mobile_2"] },
+      channels: [{ source: "cron", thread: { source: "cron", id: "cron_mobile_adv_1" } }],
+      inputs: [{ kind: "trigger", at: now, text: "Cron probe triggered attention for tkt_mobile_adv_2" }],
+      undelivered: [],
+      assignments: [{
+        id: "asgn_mobile_2",
+        driver: "codex",
+        state: "done",
+        assignedAt: now,
+        report: { state: "attention", summary: longScope },
+      }],
+      attention: {
+        question: "Confirm deploy after reviewing ticket_c1411aaa67bbcd31 in /workspace/demo/famlr?",
+        raisedAt: now,
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+    db.prepare(
+      "INSERT OR REPLACE INTO tickets (id, slug, ended, created_at, updated_at, payload) VALUES (?, ?, ?, ?, ?, ?)"
+    ).run(attnTicket.id, attnTicket.slug, 0, now, now, JSON.stringify(attnTicket));
+    db.close();
+  ' "$FAMLR_HOME/state.db"
+
+  local web_port
+  web_port="$(node --input-type=module -e '
+    import net from "node:net";
+    const s = net.createServer();
+    s.listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); });
+  ')"
+
+  famlr --home "$FAMLR_HOME" policy pause >/dev/null
+  FAMLR_HERDR_SESSION="$FAMLR_HERDR_SESSION" famlr --home "$FAMLR_HOME" web start --host 127.0.0.1 --port "$web_port" >"$out_dir/web-start.json"
+  trap 'famlr --home "$FAMLR_HOME" web stop >/dev/null 2>&1 || true; famlr --home "$FAMLR_HOME" policy resume >/dev/null 2>&1 || true' RETURN
+
+  local ready=0
+  for _ in $(seq 1 40); do
+    if curl -fsS "http://127.0.0.1:${web_port}/api/overview" >/dev/null 2>&1; then
+      ready=1
+      break
+    fi
+    sleep 0.15
+  done
+  if [[ "$ready" -ne 1 ]]; then
+    echo "ERROR: famlr web start did not become ready on port $web_port" >&2
+    exit 1
+  fi
+
+  python3 "$SCRIPT_DIR/verify-web-mobile.py" --url "http://127.0.0.1:${web_port}" --out-dir "$out_dir" --famlr-home "$FAMLR_HOME"
+  echo "SMOKE_WEB_MOBILE_OK evidence=$out_dir"
+}
+
 cmd_capture_evidence() {
   assert_isolated
   local snap_dir="$EVIDENCE_DIR/snapshot"
@@ -1019,6 +1148,7 @@ case "$subcommand" in
   smoke-v06) cmd_smoke_v06 ;;
   smoke-web) cmd_smoke_web ;;
   smoke-web-browser) cmd_smoke_web_browser ;;
+  smoke-web-mobile) cmd_smoke_web_mobile ;;
   smoke-docker-install) bash "$REPO_ROOT/scripts/verify-docker-install.sh" --cleanup ;;
   capture-evidence) cmd_capture_evidence ;;
   cleanup) cmd_cleanup ;;

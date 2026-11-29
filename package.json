@@ -17,7 +17,7 @@
     "test:e2e:coverage": "vitest run --config vitest.e2e.config.ts --coverage",
     "build": "tsdown && vite build",
     "check": "pnpm typecheck && pnpm test",
-    "lint": "eslint . --max-warnings=0 && node scripts/check-structure.mjs && node scripts/check-no-bypass.mjs && pnpm test:coverage && pnpm test:e2e:coverage",
+    "lint": "eslint . --max-warnings=0 && node scripts/check-structure.mjs && node scripts/check-no-bypass.mjs && node scripts/check-web-ux.mjs && pnpm test:coverage && pnpm test:e2e:coverage",
     "lint:fix": "eslint . --fix --max-warnings=0",
     "prepare": "simple-git-hooks"
   },

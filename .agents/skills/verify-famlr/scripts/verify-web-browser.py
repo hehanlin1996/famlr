@@ -210,12 +210,11 @@ def verify_chat(page: Page, out_dir: Path) -> None:
     page.locator("#chat-send-btn").click()
 
     chat.locator(".msg-u", has_text="Hello from Playwright E2E").wait_for(state="visible", timeout=5000)
-    # POST /api/chat waits 30s when no live famlr-main replies; wait cleanly for completion
+    page.locator("#chat-waiting-indicator").wait_for(state="visible", timeout=5000)
     page.wait_for_function(
         "() => document.querySelector('#chat-send-btn')?.disabled === false",
-        timeout=40000,
+        timeout=5000,
     )
-    chat.locator(".msg-a").last.wait_for(state="visible", timeout=5000)
     page.screenshot(path=str(out_dir / "chat.png"), full_page=True)
 
     # Resume policy
@@ -332,7 +331,7 @@ def verify_logs(page: Page, out_dir: Path) -> None:
 
 
 def verify_mobile(browser, url: str, out_dir: Path, page_errors: list[str], console_errors: list[str]) -> None:
-    context = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True)
+    context = browser.new_context(viewport={"width": 375, "height": 812}, has_touch=True, is_mobile=True)
     page = context.new_page()
     page.route("**/favicon.ico", lambda route: route.fulfill(status=204, body=""))
     page.on("pageerror", lambda err: page_errors.append(str(err)))
