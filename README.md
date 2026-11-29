@@ -16,20 +16,39 @@ English | [简体中文](./README.zh-CN.md) | [Documentation Wiki](https://hehan
 
 </div>
 
-`famlr` (short for _Familiar_) is a single-user, self-hosted (BYOC) **Always-on Personal Agent & Task Orchestrator**.
-
-Instead of re-inventing a coding agent loop, `famlr` runs mature interactive coding CLIs (`claude`, `codex`, `agy`, `traex`, `pi`, `dsh`) inside persistent `Herdr` or `tmux` terminal panes behind a deterministic, SQLite-backed `Engine` microkernel, a local Unix domain socket bus, and a narrow `famlr-mcp` callback bridge (no fragile terminal screen scraping).
+`famlr` (short for _Familiar_) is a **true Personal Agent**—not a cloud black-box chatbox, but an always-on companion running 24/7 on your own machine that understands your habits, reuses your existing tooling, and keeps pushing tasks and long-term goals forward.
 
 ---
 
-## How It Works
+## Why `famlr`? (Core Advantages)
 
 <div align="center">
-  <img src="./docs/public/images/concept-orchestration.jpg" alt="famlr Split-Plane Orchestration" width="820" />
+  <img src="./docs/public/images/concept-orchestration.jpg" alt="famlr Main-Worker Split-Plane Orchestration" width="820" />
 </div>
 
-- **Deterministic Control Plane (`famlr daemon`)** — Ingests events from `local`, `cron`, `feishu`, `telemetry`, and custom probe sources; deduplicates triggers in SQLite WAL (`state.db`); enforces policy & approval gates; and guarantees durable outbox & effects delivery.
-- **Intelligent Execution Plane (`Herdr` / `tmux` × Coding CLI × `famlr-mcp`)** — Keeps a foreground `famlr-main` router responsive for instant Q&A and memory updates while dispatching multi-step tasks as isolated `Ticket`s to `worker-<ticket-id>` workspaces (`work/<ticket-id>-<slug>`).
+1. **Built on Codex / Claude Code — 100% Asset Reuse**
+   Instead of reinventing an agent loop, `famlr` drives your local `claude`, `codex`, `agy`, `traex`, `pi`, or `dsh` CLIs directly inside persistent `Herdr` or `tmux` panes—**natively inheriting all your existing `AGENTS.md` rules and accumulated Skills** with zero migration cost.
+2. **Main-Worker Async Architecture — Chat & Execute Without Blocking**
+   Foreground `famlr-main` stays responsive for instant Q&A; multi-step requests are split into **Tickets** and dispatched to isolated background **Workers** (`work/<ticket-id>-<slug>`). Keep chatting, following up, or adding tasks while workers run concurrently.
+3. **Beyond One-Off Tasks — Long-Term Goals & Proactive Heartbeat**
+   Track every task end-to-end with Ticket lifecycles, and pair it with **Goals** + a **30-minute proactive heartbeat** to steadily advance multi-day and multi-week objectives—no more "chat and forget".
+4. **Dispatch in Feishu Groups, Monitor Everything on the Web Board**
+   Mention `@famlr` or send error screenshots directly in Feishu DMs or engineering groups with threaded replies and **Owner-Only interactive approval cards**; open the responsive **Web Console** (desktop & mobile) to see all ticket progress, goals, and live terminal logs at a glance.
+5. **All Memory Persisted on Your Own Machine**
+   Preferences, decisions, and long-term context are stored in a **local Git-backed Markdown Personal Wiki** (`wiki/`), while code and SQLite WAL state (`state.db`) stay 100% on your host—transparent, inspectable, and rollback-safe.
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/public/images/feishu-group-collab.jpg" alt="Feishu Group Dispatch" /><br />
+      <sub><strong>Feishu Group Dispatch</strong> — Mention <code>@famlr</code> in team chats with threaded replies</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/public/images/feishu-card-approval.jpg" alt="Owner-Only Feishu Approval Card" /><br />
+      <sub><strong>Owner-Only Approval Cards</strong> — High-stakes control verified against <code>ownerOpenId</code></sub>
+    </td>
+  </tr>
+</table>
 
 ---
 

@@ -16,20 +16,39 @@
 
 </div>
 
-`famlr`（取意 _Familiar_，随身伙伴）是一款面向个人开发者的 **单用户自托管（BYOC）Always-on Personal Agent 与任务编排系统**。
-
-`famlr` 不重复造底层 Coding Agent Loop 的轮子，而是将成熟的交互式编码 CLI（`claude`、`codex`、`agy`、`traex`、`pi`、`dsh`）运行在持久化的 `Herdr` 或 `tmux` 终端工作区中，并在其外层构建确定性事件驱动微内核（`Engine` + SQLite）、本地 Unix Domain Socket 总线与极窄的 `famlr-mcp` 结构化回调桥（不依赖脆弱的终端屏幕文本抓取）。
+`famlr`（取意 _Familiar_，随身伙伴）是一个 **真正属于自己的 Personal Agent** —— 不是云端黑盒聊天框，而是 **24 小时跑在自己机器上、懂你习惯、能替你长期推进事情的随身伙伴**。
 
 ---
 
-## 核心理念
+## 核心优势与解决的痛点
 
 <div align="center">
-  <img src="./docs/public/images/concept-orchestration.jpg" alt="famlr 双平面编排架构" width="820" />
+  <img src="./docs/public/images/concept-orchestration.jpg" alt="famlr Main-Worker 双平面编排架构" width="820" />
 </div>
 
-- **确定性控制面（`famlr daemon`）** — 统一接入 `local`、`cron`、`feishu`、`telemetry` 与自定义探针事件源；在 SQLite WAL（`state.db`）中完成事件去重、策略准入与审批控制，并保障持久化 `outbox` 与 `effects` 可靠投递。
-- **智能执行面（`Herdr` / `tmux` × Coding CLI × `famlr-mcp`）** — 前台 `famlr-main` 路由会话保持常驻响应，随时处理直聊问答与记忆沉淀；复杂多步任务则以 `Ticket` 形式派发到独立的 `worker-<ticket-id>` 工作区（`work/<ticket-id>-<slug>`）并发执行。
+1. **基于 Codex / Claude Code 打造，资产 100% 复用**
+   不重造 Agent 轮子，直接驱动你本机的 `claude`、`codex`、`agy`、`traex`、`pi`、`dsh` 等编码 CLI 运行在持久化 `Herdr` / `tmux` 终端中，**天然继承你现有项目里的 `AGENTS.md` 和攒下来的所有 Skills**，零迁移成本，平时怎么调教的现在照样生效。
+2. **Main-Worker 异步架构，聊天干活两不误**
+   前台 `famlr-main` 常驻随时响应，简单问题秒级直答；复杂需求自动拆成 **工单（Ticket）** 派给后台独立的 **Worker**（`work/<ticket-id>-<slug>`）并发执行。后台跑代码/查问题时，前台照样顺畅聊天、追问、加需求，完全不阻塞。
+3. **不止单次任务，还能长期跟进你的目标**
+   除了用工单盯紧每一个具体任务的完整生命周期，还内置了 **Goals（长期目标）+ 30 分钟主动心跳巡检**，帮你把跨天、跨周的长期事项持续推进下去，不再“聊完就忘”。
+4. **飞书群里直接 `@` 派活，Web 看板全局盯进度**
+   手机在飞书私聊或研发群里直接 `@famlr` 甩需求、发报错截图，线程内自动回复不刷屏，关键操作还会发 **仅限本人可点的审批卡片**；打开本地 **Web 控制台（桌面/手机自适应）**，所有工单状态、对话、目标和终端日志都在看板里一目了然。
+5. **记忆全部沉淀在自己机器上**
+   你的偏好、决策和长期上下文全部沉淀为本地 **Git 托管的 Markdown Personal Wiki**（`wiki/`），代码和状态库（SQLite WAL `state.db`）100% 留在自己电脑，透明、可控、随时可查可回滚。
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/public/images/feishu-group-collab.jpg" alt="飞书群直接 @ 派活" /><br />
+      <sub><strong>飞书群里直接派活</strong> — 研发群内 <code>@famlr</code> 触发工单，线程内回复不刷屏</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/public/images/feishu-card-approval.jpg" alt="Owner 专属飞书审批卡片" /><br />
+      <sub><strong>仅限 Owner 的审批卡片</strong> — 关键操作经 <code>ownerOpenId</code> 校验后生效</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
