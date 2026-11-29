@@ -2,6 +2,12 @@ minimumReleaseAgeExcludePrune: true
 trustPolicy: no-downgrade
 shellEmulator: true
 
+overrides:
+  esbuild: '>=0.25.0'
+  katex: '>=0.18.10'
+  tinypool: '>=2.1.2'
+  vite@<6.4.4: '>=6.4.4'
+
 allowBuilds:
   esbuild: set this to true or false
   simple-git-hooks: set this to true or false

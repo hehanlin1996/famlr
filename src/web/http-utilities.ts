@@ -37,8 +37,7 @@ export function sendError(response: http.ServerResponse, error: unknown): void {
     sendJson(response, error.statusCode, { error: { code: error.code, message: error.message } })
     return
   }
-  const message = error instanceof Error ? error.message : String(error)
-  sendJson(response, 500, { error: { code: 'internalError', message } })
+  sendJson(response, 500, { error: { code: 'internalError', message: 'Internal server error' } })
 }
 
 export async function readJsonBody(

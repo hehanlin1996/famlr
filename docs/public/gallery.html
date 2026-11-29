@@ -498,9 +498,11 @@
         lightboxImg.src = ''
       }
 
+      const SAFE_GALLERY_SRC = /^\.\/[a-zA-Z0-9._/-]+\.(?:png|jpe?g|webp|gif|svg)$/
       document.querySelectorAll('.thumb-wrap').forEach((element) => {
         element.addEventListener('click', () => {
-          lightboxImg.src = element.getAttribute('data-src') || ''
+          const rawSrc = element.getAttribute('data-src') || ''
+          lightboxImg.src = SAFE_GALLERY_SRC.test(rawSrc) ? rawSrc : ''
           lightboxCaption.textContent = element.getAttribute('data-title') || ''
           lightbox.classList.add('open')
           lightbox.setAttribute('aria-hidden', 'false')
