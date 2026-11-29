@@ -592,6 +592,11 @@ const server = http.createServer((_req, res) => { res.writeHead(200); res.end('{
 server.listen(0, '127.0.0.1', () => {
   const addr = server.address()
   fs.mkdirSync(home, { recursive: true })
+  fs.writeFileSync(path.join(home, 'inherited-env.json'), JSON.stringify({
+    busToken: process.env.FAMLR_BUS_TOKEN ?? null,
+    role: process.env.FAMLR_ROLE ?? null,
+    ticketId: process.env.FAMLR_TICKET_ID ?? null,
+  }))
   fs.writeFileSync(path.join(home, 'web.lock'), JSON.stringify({
     pid: process.pid,
     host: '127.0.0.1',
@@ -603,8 +608,32 @@ process.on('SIGTERM', () => { server.close(() => process.exit(0)) })
 `,
       'utf8',
     )
-    const defaultStarted = await webStartBackground(fakeCliHome, fakeCli)
-    expect(defaultStarted.running).toBe(true)
+    const previousEnvironment = {
+      FAMLR_BUS_TOKEN: process.env.FAMLR_BUS_TOKEN,
+      FAMLR_ROLE: process.env.FAMLR_ROLE,
+      FAMLR_TICKET_ID: process.env.FAMLR_TICKET_ID,
+    }
+    process.env.FAMLR_BUS_TOKEN = 'executor-leak-token'
+    process.env.FAMLR_ROLE = 'executor'
+    process.env.FAMLR_TICKET_ID = 'ticket_leak_test'
+    try {
+      const defaultStarted = await webStartBackground(fakeCliHome, fakeCli)
+      expect(defaultStarted.running).toBe(true)
+      const inherited = JSON.parse(
+        fs.readFileSync(path.join(fakeCliHome, 'inherited-env.json'), 'utf8'),
+      ) as { busToken: string | null, role: string | null, ticketId: string | null }
+      expect(inherited).toEqual({ busToken: null, role: null, ticketId: null })
+    }
+    finally {
+      for (const [key, value] of Object.entries(previousEnvironment)) {
+        if (value === undefined) {
+          delete process.env[key]
+        }
+        else {
+          process.env[key] = value
+        }
+      }
+    }
     const defaultRestarted = await webRestartBackground(fakeCliHome, fakeCli)
     expect(defaultRestarted.running).toBe(true)
     const firstStop = await webStop(fakeCliHome)

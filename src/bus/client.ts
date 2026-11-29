@@ -54,6 +54,7 @@ function parseResponsePayload<T>(statusCode: number, raw: string): T {
 
 export interface BusClientOptions {
   token?: string
+  ignoreEnvToken?: boolean
 }
 
 function readBusTokenFile(socketPath: string): string | undefined {
@@ -73,20 +74,24 @@ function readBusTokenFile(socketPath: string): string | undefined {
 export class BusClient {
   private readonly socketPath: string
   private readonly explicitToken?: string
+  private readonly ignoreEnvToken: boolean
 
   constructor(socketPath: string, options?: BusClientOptions | string) {
     this.socketPath = socketPath
     const rawToken = typeof options === 'string' ? options : options?.token
     this.explicitToken = rawToken !== undefined && rawToken !== '' ? rawToken : undefined
+    this.ignoreEnvToken = typeof options === 'object' ? options.ignoreEnvToken === true : false
   }
 
   private resolveToken(): string | undefined {
     if (this.explicitToken !== undefined) {
       return this.explicitToken
     }
-    const environmentToken = process.env.FAMLR_BUS_TOKEN?.trim()
-    if (environmentToken !== undefined && environmentToken !== '') {
-      return environmentToken
+    if (!this.ignoreEnvToken) {
+      const environmentToken = process.env.FAMLR_BUS_TOKEN?.trim()
+      if (environmentToken !== undefined && environmentToken !== '') {
+        return environmentToken
+      }
     }
     return readBusTokenFile(this.socketPath)
   }

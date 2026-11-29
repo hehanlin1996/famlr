@@ -5,7 +5,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { resolveHerdrSessionName } from '../../agent/terminal-host.ts'
 import { FamlrDaemon } from '../../daemon/daemon.ts'
-import { isProcessAlive, resolveExecutable, resolveSocketPath, sleep } from '../../shared/runtime.ts'
+import { isProcessAlive, resolveExecutable, resolveSocketPath, sleep, stripAgentEnvironment } from '../../shared/runtime.ts'
 import { tryBusRpc, withStore } from './helpers.ts'
 
 export async function policyShow(famlrHome: string): Promise<VersionEntry<PolicyConfig>> {
@@ -123,7 +123,7 @@ export async function daemonStartBackground(famlrHome: string, cliEntryPath: str
       {
         detached: true,
         stdio: ['ignore', logFd, logFd],
-        env: { ...process.env, FAMLR_HOME: famlrHome },
+        env: { ...stripAgentEnvironment(process.env), FAMLR_HOME: famlrHome },
       },
     )
     child.unref()
