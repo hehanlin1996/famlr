@@ -50,7 +50,7 @@ jobs:
           mkdir -p /tmp/ci-bin
           ln -sf "$GITHUB_WORKSPACE/dist/cli/main.js" /tmp/ci-bin/famlr
           ln -sf "$GITHUB_WORKSPACE/dist/mcp/bin.js" /tmp/ci-bin/famlr-mcp
-          printf '#!/usr/bin/env sh\necho "herdr 0.9.5"\n' > /tmp/ci-bin/herdr
+          printf '#!/usr/bin/env sh\ncase "$1" in\n  --version|-V|version) echo "herdr 0.9.5"; exit 0 ;;\n  *) exit 1 ;;\nesac\n' > /tmp/ci-bin/herdr
           chmod +x /tmp/ci-bin/herdr
           echo "/tmp/ci-bin" >> "$GITHUB_PATH"
 
