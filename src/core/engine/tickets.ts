@@ -10,6 +10,7 @@ import {
   runningAssignment,
 } from '../domain/model.ts'
 import { enqueueForEval, getOrCreateThread, isHandedBackFromTicket } from './part.ts'
+import { resetStallOnExternalInput } from './watchdog.ts'
 
 const TICKET_UPDATED_EVENT = 'ticket.updated'
 
@@ -198,6 +199,7 @@ export class Tickets {
     }
     ticket.inputs.push(created)
     ticket.undelivered.push(created.id)
+    resetStallOnExternalInput(ticket, created)
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
     this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })

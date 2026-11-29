@@ -141,6 +141,7 @@ export function findEarliestEvalDeadlineMs(store: SqliteStore): number {
 const EVENT_EVAL_STARTED = 'eval.started'
 const EVENT_EVAL_DECIDED = 'eval.decided'
 const EVENT_GOAL_AUTO_PAUSED = 'goal.auto_paused'
+const EVENT_TICKET_STALLED = 'ticket.stalled'
 const EFFECT_MAIN_NOTICE = 'main.notice'
 
 export function logDomainEvent(event: DomainEvent, getPolicy: () => PolicyConfig): void {
@@ -177,6 +178,13 @@ export function logDomainEvent(event: DomainEvent, getPolicy: () => PolicyConfig
     logStderr('daemon', 'ticket.close', {
       ticketId: event.ticketId,
       reason: event.reason,
+    })
+    return
+  }
+  if (event.type === EVENT_TICKET_STALLED) {
+    logStderr('daemon', EVENT_TICKET_STALLED, {
+      ticketId: event.ticketId,
+      nudges: event.nudges,
     })
     return
   }

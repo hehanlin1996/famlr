@@ -13,6 +13,7 @@ import {
 } from '../domain/model.ts'
 import { canRetry } from '../domain/stage.ts'
 import { enqueueForEval, isHandedBackFromTicket, updateDisposition } from './part.ts'
+import { applyReportWakeup, isStalledTurn, recordStalledTurn } from './watchdog.ts'
 
 const TICKET_UPDATED_EVENT = 'ticket.updated'
 
@@ -253,11 +254,15 @@ export class Assignments {
       return
     if (assignment.state === 'running') {
       const now = isoTime(this.deps.now())
+      const stallEvent = isStalledTurn(ticket, assignment) ? recordStalledTurn(this.deps, ticket, now) : undefined
       assignment.state = 'completed'
       assignment.endedAt = now
       ticket.updatedAt = now
       this.deps.repo.tickets.save(ticket)
       this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId, at: now })
+      if (stallEvent) {
+        this.deps.events.emit(stallEvent)
+      }
     }
   }
 
@@ -281,6 +286,7 @@ export class Assignments {
     }
 
     const now = isoTime(this.deps.now())
+    applyReportWakeup(ticket, report, now)
     this.applyReportState({ ticket, assignment, report, now })
     this.markDeliveredInputsRead(ticket, now)
 

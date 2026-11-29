@@ -166,7 +166,18 @@ export interface WorkerReport {
   silent?: boolean
   notify?: boolean
   requestTicket?: WorkerTicketRequest
+  /**
+   * Self-scheduled wakeup time (ISO). Only valid with state `waiting`.
+   */
+  wakeAt?: string
   at: string
+}
+
+export interface TicketWakeup {
+  at: string
+  reason: 'self' | 'watchdog'
+  note: string
+  scheduledAt: string
 }
 
 export interface Assignment {
@@ -258,6 +269,9 @@ export interface Ticket {
   attention?: TicketAttention
   delivery?: TicketDelivery
   ended?: TicketEnded
+  wakeup?: TicketWakeup
+  stallNudges?: number
+  stalledAt?: string
   createdAt: string
   updatedAt: string
 }
