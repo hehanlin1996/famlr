@@ -4,7 +4,14 @@ import type { Goal, OverviewData, Ticket } from '../types.ts'
 import { useState } from 'react'
 import { GoalStatusValue } from '../../../src/shared/constants.ts'
 import { apiFetch } from '../api.ts'
-import { ticketColumn, ticketDriver, ticketOrigin, ticketSummary } from '../types.ts'
+import {
+  formatCardSummary,
+  formatCardTitle,
+  formatGoalInboxSummary,
+  formatInboxStepText,
+  formatSourceLabel,
+} from '../card-format.ts'
+import { ticketColumn, ticketDriver, ticketOrigin, ticketSource } from '../types.ts'
 
 interface InboxViewProperties {
   overview: OverviewData
@@ -18,9 +25,10 @@ const INK_2_VAR = 'var(--ink-2)'
 const SERIF_FONT_VAR = 'var(--serif)'
 const RED_COLOR_VAR = 'var(--red)'
 const INBOX_GOAL_TAG_KEY = 'inbox.goalTag'
+const INBOX_TICKET_TAG_KEY = 'inbox.ticketTag'
+const META_DETAILS_KEY = 'inbox.metaDetails'
 const FULL_PANEL_STYLE = { maxWidth: 'none', margin: 0 } as const
 const META_INK2_STYLE = { fontSize: 12, color: INK_2_VAR } as const
-const SUBTEXT_INK2_STYLE = { fontSize: '12.5px', color: INK_2_VAR } as const
 const HEADER_H2_STYLE = { margin: '4px 0 0', fontFamily: SERIF_FONT_VAR, fontSize: 20, fontWeight: 500 } as const
 
 type InboxEntry
@@ -48,18 +56,22 @@ function GoalInboxDetail(properties: Readonly<{
       <div style={{ fontSize: 12, color: RED_COLOR_VAR, fontWeight: 600 }}>
         {t(INBOX_GOAL_TAG_KEY)}
         {' · '}
-        {t('goals.failures', { count: goal.consecutiveFailures })}
+        {formatGoalInboxSummary(goal, t)}
       </div>
-      <h2 style={{ margin: '4px 0 10px', fontFamily: SERIF_FONT_VAR, fontSize: 20, fontWeight: 500 }}>
-        {goal.title}
+      <h2 style={{ margin: '4px 0 12px', fontFamily: SERIF_FONT_VAR, fontSize: 20, fontWeight: 500 }}>
+        {formatCardTitle(goal.title, t(INBOX_GOAL_TAG_KEY), 80)}
       </h2>
-      <div className="layer" style={{ marginBottom: 14 }}>
-        <div className="layer-title">Slug / Wiki</div>
-        <code>{`${goal.slug} · ${goal.wikiPath}`}</code>
+      <div style={{ marginBottom: 14 }}>
+        <button className="btn btn-terra btn-sm" type="button" onClick={() => onResumeGoal(goal.id)}>
+          {t('inbox.resumeGoal')}
+        </button>
       </div>
-      <button className="btn btn-terra btn-sm" type="button" onClick={() => onResumeGoal(goal.id)}>
-        {t('inbox.resumeGoal')}
-      </button>
+      <details className="layer">
+        <summary>{t(META_DETAILS_KEY)}</summary>
+        <div style={{ marginTop: 8, fontSize: 12, color: INK_2_VAR }}>
+          <code>{`${goal.slug} · ${goal.wikiPath}`}</code>
+        </div>
+      </details>
     </div>
   )
 }
@@ -74,7 +86,12 @@ function TicketInboxDetail(properties: Readonly<{
 }>): ReactElement {
   const { ticket, overview, t, onOpenTicket, onStopTicket, onFollowup } = properties
   const [replyText, setReplyText] = useState('')
-  const inputs = (ticket.inputs ?? []).slice(-6)
+  const steps = (ticket.inputs ?? [])
+    .slice(-6)
+    .map(inp => formatInboxStepText(inp.text))
+    .filter(text => text !== '')
+  const sourceLabel = formatSourceLabel(ticketSource(ticket), t)
+  const statusLabel = t(`board.col.${ticketColumn(ticket)}`)
 
   const handleSubmit = (event: SyntheticEvent<HTMLFormElement>): void => {
     event.preventDefault()
@@ -89,10 +106,8 @@ function TicketInboxDetail(properties: Readonly<{
     <div className="panel" style={FULL_PANEL_STYLE}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, marginBottom: 14, flexWrap: 'wrap' }}>
         <div>
-          <div style={META_INK2_STYLE}>
-            {`${ticket.id} · ${ticketOrigin(ticket)} · ${ticketDriver(ticket, overview)}`}
-          </div>
-          <h2 style={HEADER_H2_STYLE}>{ticket.title}</h2>
+          <div style={META_INK2_STYLE}>{`${sourceLabel} · ${statusLabel}`}</div>
+          <h2 style={HEADER_H2_STYLE}>{formatCardTitle(ticket.title, statusLabel, 80)}</h2>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <button className="btn btn-sm" type="button" onClick={() => onOpenTicket(ticket.id)}>{t('chat.viewTicket')}</button>
@@ -101,18 +116,24 @@ function TicketInboxDetail(properties: Readonly<{
       </div>
       <div className="layer" style={{ marginBottom: 14 }}>
         <div className="layer-title">{t('inbox.reasonTitle')}</div>
-        <div style={{ marginBottom: 12, fontSize: 14 }}>{ticketSummary(ticket)}</div>
+        <div style={{ marginBottom: 12, fontSize: 14 }}>{formatCardSummary(ticket, t, 180)}</div>
         <form style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }} onSubmit={handleSubmit}>
           <input className="input" name="text" placeholder={t('inbox.replyPlaceholder')} value={replyText} onChange={event => setReplyText(event.target.value)} />
           <button className="btn btn-terra btn-sm" type="submit">{t('inbox.replyBtn')}</button>
         </form>
       </div>
-      <div className="layer">
+      <div className="layer" style={{ marginBottom: 14 }}>
         <div className="layer-title">{t('inbox.stepsTitle')}</div>
-        {inputs.length > 0
-          ? inputs.map((inp, index) => <div key={`${index}-${inp.kind}`} style={{ padding: '3px 0' }}>{`• [${inp.kind}] ${inp.text ?? ''}`}</div>)
+        {steps.length > 0
+          ? steps.map((stepText, index) => <div key={`${index}-${stepText.slice(0, 12)}`} style={{ padding: '3px 0' }}>{`• ${stepText}`}</div>)
           : <div className="empty-note">{t('modal.noTrace')}</div>}
       </div>
+      <details className="layer">
+        <summary>{t(META_DETAILS_KEY)}</summary>
+        <div style={{ marginTop: 8, fontSize: 12, color: INK_2_VAR }}>
+          <code>{`${ticket.id} · ${ticketOrigin(ticket)} · ${ticketDriver(ticket, overview)}`}</code>
+        </div>
+      </details>
     </div>
   )
 }
@@ -130,23 +151,24 @@ function InboxListPane(properties: Readonly<{
       {entries.map((entry) => {
         const className = entry.key === activeKey ? 'split-item attn-accent selected' : 'split-item attn-accent'
         if (entry.kind === 'ticket') {
+          const sourceLabel = formatSourceLabel(ticketSource(entry.item), t)
           return (
             <div key={entry.key} className={className} onClick={() => onSelect(entry.key)}>
               <div style={{ fontSize: 12, color: 'var(--terra-hover)', fontWeight: 600, marginBottom: 4 }}>
-                {`${t('inbox.ticketTag')} · ${ticketOrigin(entry.item)}`}
+                {`${t(INBOX_TICKET_TAG_KEY)} · ${sourceLabel}`}
               </div>
-              <div style={{ fontWeight: 600, marginBottom: 4 }}>{entry.item.title}</div>
-              <div style={SUBTEXT_INK2_STYLE}>{ticketSummary(entry.item)}</div>
+              <div className="inbox-item-title">{formatCardTitle(entry.item.title, t(INBOX_TICKET_TAG_KEY))}</div>
+              <div className="inbox-item-summary">{formatCardSummary(entry.item, t)}</div>
             </div>
           )
         }
         return (
           <div key={entry.key} className={className} onClick={() => onSelect(entry.key)}>
             <div style={{ fontSize: 12, color: RED_COLOR_VAR, fontWeight: 600, marginBottom: 4 }}>
-              {`${t(INBOX_GOAL_TAG_KEY)} (${entry.item.consecutiveFailures})`}
+              {t(INBOX_GOAL_TAG_KEY)}
             </div>
-            <div style={{ fontWeight: 600, marginBottom: 4 }}>{entry.item.title}</div>
-            <div style={SUBTEXT_INK2_STYLE}>{entry.item.slug}</div>
+            <div className="inbox-item-title">{formatCardTitle(entry.item.title, t(INBOX_GOAL_TAG_KEY))}</div>
+            <div className="inbox-item-summary">{formatGoalInboxSummary(entry.item, t)}</div>
           </div>
         )
       })}

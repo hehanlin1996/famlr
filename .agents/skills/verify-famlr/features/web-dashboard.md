@@ -15,6 +15,7 @@ Web Dashboard (`famlr web`) runs a lightweight local HTTP + SSE server (`http://
 - Run `famlr --home "$FAMLR_HOME" web [start [--foreground] | stop | restart | status] [--host 127.0.0.1] [--port 4310]` against a running daemon and open `http://127.0.0.1:<port>/`.
 - Run `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web --env "$VERIFY_ENV_FILE"`.
 - Run `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web-browser --env "$VERIFY_ENV_FILE"`.
+- Run `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web-mobile --env "$VERIFY_ENV_FILE"`.
 
 ## Driving it with verify-famlr.sh
 
@@ -24,6 +25,7 @@ Preconditions:
 
 - **Run Web Dashboard smoke.** Execute `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web --env "$VERIFY_ENV_FILE"`. Exit code is `0` and stdout prints `SMOKE_WEB_OK`.
 - **Run Web Dashboard Browser E2E.** Execute `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web-browser --env "$VERIFY_ENV_FILE"`. Exit code is `0` and stdout prints `SMOKE_WEB_BROWSER_OK`.
+- **Run Mobile Web Poteto-Mode E2E.** Execute `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web-mobile --env "$VERIFY_ENV_FILE"`. Exit code is `0` and stdout prints `SMOKE_WEB_MOBILE_OK`. Inspect `$EVIDENCE_DIR/web-mobile/mobile-*.png` and `mobile-ux-report.json`.
 - **Inspect Web proof.** Check `$EVIDENCE_DIR/web/overview.json` (`daemonStatus.status === "ok"`), `$EVIDENCE_DIR/web/sse-head.txt` (`event: overview`), `$EVIDENCE_DIR/web/wiki-git-log.txt` (`wiki: update notes/smoke-web.md via famlr web`), and `$EVIDENCE_DIR/web-browser/*.png` (`board.png`, `ticket-modal.png`, `inbox.png`, `goals.png`, `chat.png`, `wiki.png`, `control.png`, `logs.png`).
 
 ## Gotchas

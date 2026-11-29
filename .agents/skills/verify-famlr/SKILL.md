@@ -84,6 +84,12 @@ Read [`features/README.md`](./features/README.md) first, then follow the matchin
   ```
   Seeds realistic `active` / `attention` tickets and a `paused` goal into `$FAMLR_HOME/state.db`, starts `famlr --home "$FAMLR_HOME" web start --host 127.0.0.1 --port <port>`, and drives headless `/usr/bin/google-chrome` via Playwright (`scripts/verify-web-browser.py`) across `zh-CN`/`en` i18n persistence, all 8 views (`Board`, `Inbox`, `Goals`, `Chat`, `Terminals` with default Read-Only Lock, `Wiki`, `Control` with plugin panels, `Logs`), and the 3-layer Ticket Modal, failing on any `pageerror` or `console.error` (`SMOKE_WEB_BROWSER_OK`) and saving screenshots to `$EVIDENCE_DIR/web-browser/`.
 
+- **Mobile Web Poteto-Mode E2E (375x812 touch Chrome + deterministic reply stub, 0 tokens):**
+  ```bash
+  .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web-mobile --env /tmp/famlr-verify-<runId>/verify.env
+  ```
+  Seeds adversarial protocol-laden tickets (`[FAMLR WORKER INPUTS]`, `oc_...`, `ticket_...`, `/data00/...`, long scopes), starts `famlr web start`, and drives headless `/usr/bin/google-chrome` at `375x812` touch (`scripts/verify-web-mobile.py`). Verifies zero horizontal overflow across all 8 views + drawer + modal, Kanban `.card` height `<= 190px`, Inbox `.split-item` height `<= 160px`, zero leaked internal IDs/protocol strings, and real end-to-end mobile chat send -> SSE reply rendering + post-reload persistence via a deterministic Unix-socket BusServer reply stub (`SMOKE_WEB_MOBILE_OK`). Saves screenshots (`mobile-board.png`, `mobile-inbox.png`, `mobile-chat-reply.png`, `mobile-drawer.png`, `mobile-ticket-modal.png`) and `mobile-ux-report.json` to `$EVIDENCE_DIR/web-mobile/`; agents must inspect the screenshots before completing UI/messaging changes.
+
 - **L3a — Automated Feishu Source (`mock lark-cli` driving real `famlr internal source-feishu`):**
   ```bash
   .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l3a-feishu --env /tmp/famlr-verify-<runId>/verify.env

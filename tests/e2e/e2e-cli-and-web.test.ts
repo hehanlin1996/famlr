@@ -290,6 +290,53 @@ describe('e2e CLI & Web Dashboard full coverage', () => {
     expect(await fetchStatus(`${base}/api/wiki/file?path=../secret.txt`)).toBe(400)
     expect(await fetchStatus(`${base}/api/logs?target=daemon&lines=10`)).toBe(200)
     expect(await fetchStatus(`${base}/api/chat`, { method: 'POST', body: JSON.stringify({ text: 'hi web', wait: false }) })).toBe(200)
+    expect(await fetchStatus(`${base}/api/chat`, { method: 'POST', body: JSON.stringify({ text: 'hi web custom', thread: 'mobile-2', waitTimeoutMs: 0 }) })).toBe(200)
     expect(await fetchStatus(`${base}/api/chat`, { method: 'POST', body: '{bad-json' })).toBe(400)
-  })
+
+    // Verify GET /api/chat/messages + live SSE chat reply push
+    const sseController = new AbortController()
+    const sseResponse = await fetch(`${base}/api/events`, { signal: sseController.signal })
+    expect(sseResponse.status).toBe(200)
+    const reader = sseResponse.body!.getReader()
+    const decoder = new TextDecoder()
+    let sseText = ''
+    while (!sseText.includes('event: chat')) {
+      const chunk = await reader.read()
+      if (chunk.done)
+        break
+      sseText += decoder.decode(chunk.value, { stream: true })
+    }
+    expect(sseText).toContain('event: chat')
+
+    const busClient = new BusClient(daemon.socketPath)
+    await busClient.rpc({
+      method: 'reply',
+      request: {
+        ticketId: decided.ticketId,
+        channel: { source: 'local', thread: { source: 'local', id: 'web-main' } },
+        purpose: 'direct_reply',
+        text: 'E2E async reply',
+      },
+    })
+    while (!sseText.includes('E2E async reply')) {
+      const chunk = await reader.read()
+      if (chunk.done)
+        break
+      sseText += decoder.decode(chunk.value, { stream: true })
+    }
+    sseController.abort()
+
+    const chatHistResponse = await fetch(`${base}/api/chat/messages`)
+    expect(chatHistResponse.status).toBe(200)
+    const chatHist = await chatHistResponse.json() as { thread: string, messages: Array<{ role: string, text: string }> }
+    expect(chatHist.thread).toBe('web-main')
+    expect(chatHist.messages.some(m => m.role === 'user' && m.text === 'hi web')).toBe(true)
+    expect(chatHist.messages.some(m => m.role === 'assistant' && m.text === 'E2E async reply')).toBe(true)
+
+    const customHistResponse = await fetch(`${base}/api/chat/messages?thread=mobile-2`)
+    expect(customHistResponse.status).toBe(200)
+    const customHist = await customHistResponse.json() as { thread: string, messages: Array<{ role: string, text: string }> }
+    expect(customHist.thread).toBe('mobile-2')
+    expect(customHist.messages.some(m => m.text === 'hi web custom')).toBe(true)
+  }, 15_000)
 })
