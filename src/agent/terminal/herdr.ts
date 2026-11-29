@@ -269,7 +269,7 @@ export class HerdrHost implements TerminalHost {
     spec: EnsureAgentPaneSpec,
     startResult: { stdout: string, stderr: string, exitCode: number },
   ): Promise<boolean> {
-    if (spec.kind !== DriverKindValue.Claude && spec.kind !== DriverKindValue.Agy) {
+    if (spec.kind !== DriverKindValue.Claude && spec.kind !== DriverKindValue.Agy && spec.kind !== DriverKindValue.Codex) {
       return false
     }
     const detail = `${startResult.stderr}\n${startResult.stdout}`
