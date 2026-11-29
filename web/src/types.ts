@@ -76,6 +76,9 @@ export interface ChatMessage {
   id: string
   role: 'user' | 'assistant'
   text: string
+  at?: string
+  kind?: string
+  ticketId?: string
 }
 
 export const SRC_COLORS: Record<string, string> = {

@@ -25,6 +25,21 @@ const EMPTY_OVERVIEW: OverviewData = {
   inboxCount: 0,
 }
 
+function mergeChatMessages(serverMessages: ChatMessage[], previousMessages: ChatMessage[]): ChatMessage[] {
+  const serverIds = new Set(serverMessages.map(message => message.id))
+  const serverUserTexts = new Set(
+    serverMessages.filter(message => message.role === 'user').map(message => message.text),
+  )
+  const pendingLocal = previousMessages.filter(
+    message =>
+      message.role === 'user'
+      && message.id.startsWith('u-')
+      && !serverIds.has(message.id)
+      && !serverUserTexts.has(message.text),
+  )
+  return [...serverMessages, ...pendingLocal]
+}
+
 function ActiveViewContent(properties: Readonly<{
   view: ViewId
   overview: OverviewData
@@ -33,10 +48,11 @@ function ActiveViewContent(properties: Readonly<{
   t: (key: TranslationKey, parameters?: Record<string, string | number>) => string
   onOpenTicket: (ticketId: string) => void
   onAppendChatMessage: (message: ChatMessage) => void
+  onRefreshChat: () => Promise<void>
   onRefresh: () => Promise<void>
   onToast: (message: string) => void
 }>): ReactElement {
-  const { view, overview, chatMessages, terminalAgentTarget, t, onOpenTicket, onAppendChatMessage, onRefresh, onToast } = properties
+  const { view, overview, chatMessages, terminalAgentTarget, t, onOpenTicket, onAppendChatMessage, onRefreshChat, onRefresh, onToast } = properties
   switch (view) {
     case 'board': {
       return <BoardView overview={overview} t={t} onOpenTicket={onOpenTicket} />
@@ -54,6 +70,7 @@ function ActiveViewContent(properties: Readonly<{
           overview={overview}
           t={t}
           onAppendMessage={onAppendChatMessage}
+          onRefreshChat={onRefreshChat}
           onOpenTicket={onOpenTicket}
           onRefresh={onRefresh}
           onToast={onToast}
@@ -92,16 +109,35 @@ function useToast(): { toastMessage: string | null, showToast: (message: string)
 
 function useOverviewState(showToast: (message: string) => void): {
   overview: OverviewData
+  chatMessages: ChatMessage[]
+  setChatMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>
   refreshOverview: () => Promise<void>
+  refreshChat: () => Promise<void>
 } {
   const [overview, setOverview] = useState<OverviewData>(EMPTY_OVERVIEW)
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
 
   const refreshOverview = useCallback(async (): Promise<void> => {
     setOverview(await apiFetch<OverviewData>('/api/overview'))
   }, [])
 
+  const refreshChat = useCallback(async (): Promise<void> => {
+    const payload = await apiFetch<{ messages?: ChatMessage[] }>('/api/chat/messages')
+    setChatMessages(previous => mergeChatMessages(payload.messages ?? [], previous))
+  }, [])
+
   useEffect(() => {
+    const handleVisibility = (): void => {
+      if (document.visibilityState !== 'visible') {
+        return
+      }
+      void refreshOverview().catch(() => {})
+      void refreshChat().catch(() => {})
+    }
     void refreshOverview().catch((error: unknown) => showToast(error instanceof Error ? error.message : String(error)))
+    void refreshChat().catch(() => {})
+    document.addEventListener('visibilitychange', handleVisibility)
+
     const source = new EventSource('/api/events')
     source.addEventListener('overview', (event) => {
       try {
@@ -111,10 +147,22 @@ function useOverviewState(showToast: (message: string) => void): {
         // ignore malformed event
       }
     })
-    return () => source.close()
-  }, [refreshOverview, showToast])
+    source.addEventListener('chat', (event) => {
+      try {
+        const parsed = JSON.parse((event as MessageEvent<string>).data) as { messages?: ChatMessage[] }
+        setChatMessages(previous => mergeChatMessages(parsed.messages ?? [], previous))
+      }
+      catch {
+        // ignore malformed event
+      }
+    })
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility)
+      source.close()
+    }
+  }, [refreshOverview, refreshChat, showToast])
 
-  return { overview, refreshOverview }
+  return { overview, chatMessages, setChatMessages, refreshOverview, refreshChat }
 }
 
 function togglePolicyPause(options: {
@@ -138,9 +186,8 @@ export function App(): ReactElement {
   const [lang, setLang] = useState<Lang>(() => resolveInitialLang())
   const [modalTicketId, setModalTicketId] = useState<string | null>(null)
   const [terminalAgentTarget, setTerminalAgentTarget] = useState<string | undefined>(undefined)
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
   const { toastMessage, showToast } = useToast()
-  const { overview, refreshOverview } = useOverviewState(showToast)
+  const { overview, chatMessages, setChatMessages, refreshOverview, refreshChat } = useOverviewState(showToast)
 
   const t = useCallback(
     (key: TranslationKey, parameters?: Record<string, string | number>): string => translate(lang, key, parameters),
@@ -181,7 +228,7 @@ export function App(): ReactElement {
           </div>
           <button className="btn btn-terra btn-sm" id="top-chat-btn" type="button" onClick={() => handleSelectView('chat')}>{t('top.chatBtn')}</button>
         </header>
-        <ActiveViewContent view={view} overview={overview} chatMessages={chatMessages} terminalAgentTarget={terminalAgentTarget} t={t} onOpenTicket={setModalTicketId} onAppendChatMessage={message => setChatMessages(previous => [...previous, message])} onRefresh={refreshOverview} onToast={showToast} />
+        <ActiveViewContent view={view} overview={overview} chatMessages={chatMessages} terminalAgentTarget={terminalAgentTarget} t={t} onOpenTicket={setModalTicketId} onAppendChatMessage={message => setChatMessages(previous => [...previous, message])} onRefreshChat={refreshChat} onRefresh={refreshOverview} onToast={showToast} />
       </main>
       <TicketModal ticketId={modalTicketId} overview={overview} t={t} onClose={() => setModalTicketId(null)} onOpenTerminal={openTerminalForAgent} onRefresh={refreshOverview} onToast={showToast} />
       <div className={toastMessage !== null && toastMessage !== '' ? 'toast show' : 'toast'} id="toast">{toastMessage ?? ''}</div>

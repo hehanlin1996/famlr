@@ -2,7 +2,8 @@ import type { ReactElement } from 'react'
 import type { TranslateFunction } from '../i18n.ts'
 import type { BoardColumn, BoardLayout, Goal, OverviewData, Ticket } from '../types.ts'
 import { useState } from 'react'
-import { SRC_COLORS, ticketColumn, ticketDriver, ticketOrigin, ticketSource, ticketSummary } from '../types.ts'
+import { formatCardSummary, formatCardTitle, formatSourceLabel, truncateText } from '../card-format.ts'
+import { SRC_COLORS, ticketColumn, ticketDriver, ticketSource } from '../types.ts'
 
 interface BoardViewProperties {
   overview: OverviewData
@@ -24,27 +25,35 @@ const PILL_ACTIVE_CLASS = 'pill active'
 function BoardCard(properties: Readonly<{
   ticket: Ticket
   overview: OverviewData
+  t: TranslateFunction
   onOpenTicket: (ticketId: string) => void
 }>): ReactElement {
-  const { ticket, overview, onOpenTicket } = properties
+  const { ticket, overview, t, onOpenTicket } = properties
   const col = ticketColumn(ticket)
   const source = ticketSource(ticket)
   const color = SRC_COLORS[source] ?? MUTED_DOT_COLOR
   const goal = overview.goals.find(g => g.id === ticket.goalId)
-  const footRight = goal ? goal.slug : ticketDriver(ticket, overview)
+  const footRight = goal ? truncateText(goal.title, 28) : ticketDriver(ticket, overview)
+  const titleText = formatCardTitle(ticket.title, t(`board.col.${col}`))
+  const summaryText = formatCardSummary(ticket, t)
 
   return (
     <div
       className={col === 'attention' ? 'card is-attn' : 'card'}
       onClick={() => onOpenTicket(ticket.id)}
     >
-      <div className="card-title">{ticket.title}</div>
-      <div className="card-status">{ticketSummary(ticket)}</div>
-      <div className="card-foot">
-        <span>
-          <span className="src-dot" style={{ background: color }} />
-          {ticketOrigin(ticket)}
+      <div className="card-head">
+        <span className={col === 'attention' ? 'status-chip is-attn' : 'status-chip'}>
+          {t(`board.col.${col}`)}
         </span>
+        <span className="card-source">
+          <span className="src-dot" style={{ background: color }} />
+          {formatSourceLabel(source, t)}
+        </span>
+      </div>
+      <div className="card-title">{titleText}</div>
+      <div className="card-status">{summaryText}</div>
+      <div className="card-foot">
         <span>{footRight}</span>
       </div>
     </div>
@@ -60,19 +69,20 @@ function BoardList(properties: Readonly<{
   return (
     <div className="list-box">
       {tickets.map((ticket) => {
+        const col = ticketColumn(ticket)
         const source = ticketSource(ticket)
         const color = SRC_COLORS[source] ?? MUTED_DOT_COLOR
         return (
           <div key={ticket.id} className="list-row" onClick={() => onOpenTicket(ticket.id)}>
             <div style={{ minWidth: 0 }}>
-              <div className="card-title">{ticket.title}</div>
-              <div className="card-status">{ticketSummary(ticket)}</div>
+              <div className="card-title">{formatCardTitle(ticket.title, t(`board.col.${col}`))}</div>
+              <div className="card-status">{formatCardSummary(ticket, t)}</div>
             </div>
             <div style={{ fontSize: '12.5px', color: 'var(--ink-2)', whiteSpace: 'nowrap' }}>
               <span className="src-dot" style={{ background: color }} />
-              {ticketOrigin(ticket)}
+              {formatSourceLabel(source, t)}
               {' · '}
-              {t(`board.col.${ticketColumn(ticket)}`)}
+              {t(`board.col.${col}`)}
             </div>
           </div>
         )
@@ -109,7 +119,7 @@ function BoardFiltersBar(properties: Readonly<{
           <option value="all">{t('board.allGoals')}</option>
           {goals.map(goal => (
             <option key={goal.id} value={goal.id}>
-              {`Goal: ${goal.slug === '' ? goal.title : goal.slug}`}
+              {truncateText(goal.title === '' ? goal.slug : goal.title, 36)}
             </option>
           ))}
           <option value="none">{t('board.noGoal')}</option>
@@ -168,7 +178,7 @@ export function BoardView(properties: Readonly<BoardViewProperties>): ReactEleme
                   <span>{items.length}</span>
                 </div>
                 {items.map(ticket => (
-                  <BoardCard key={ticket.id} ticket={ticket} overview={overview} onOpenTicket={onOpenTicket} />
+                  <BoardCard key={ticket.id} ticket={ticket} overview={overview} t={t} onOpenTicket={onOpenTicket} />
                 ))}
               </div>
             )
