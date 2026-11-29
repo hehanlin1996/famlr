@@ -241,6 +241,7 @@ export class PaneLifecycle {
       model: policy.defaultMainModel ?? null,
       paneId: pane.paneId,
     })
+    this.mainRecyclePending = false
     await this.opts.host.reportMetadata(pane.paneId, {
       title: MAIN_AGENT_NAME,
       displayAgent: 'Famlr Main',

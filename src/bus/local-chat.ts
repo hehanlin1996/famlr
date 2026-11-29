@@ -9,6 +9,7 @@ export interface SendLocalMessageOptions {
   pollIntervalMs?: number
   actorId?: string
   actorName?: string
+  bindThread?: boolean
 }
 
 export interface LocalOutboxDrainerOptions {
@@ -83,7 +84,7 @@ export async function sendLocalMessage(
       thread,
       replyTo: triggerId,
     },
-    meta: {},
+    meta: options.bindThread === false ? { bindThread: false } : {},
   })
 
   if (options.waitTimeoutMs === 0) {
