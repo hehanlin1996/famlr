@@ -112,6 +112,20 @@ const GoalArgumentsSchema = z.object({
   reason: z.string().optional(),
 })
 
+const DispatchArgumentsSchema = z.object({
+  action: z.enum(['create', 'followup']),
+  title: z.string().min(1).optional(),
+  scope: z.string().min(1).optional(),
+  slug: z.string().min(1).optional(),
+  parentTicketId: z.string().min(1).optional(),
+  goalId: z.string().min(1).optional(),
+  ticketId: z.string().min(1).optional(),
+  text: z.string().min(1).optional(),
+  driver: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  channel: ChannelReferenceSchema.optional(),
+})
+
 const GOAL_STATUS_BY_ACTION: Readonly<Record<'pause' | 'resume' | 'achieve' | 'cancel', GoalStatus>> = {
   pause: 'paused',
   resume: 'active',
@@ -378,6 +392,26 @@ export function createMcpTools(options: CreateMcpToolsOptions): McpToolDefinitio
     ...createTicketActionTools(client, defaultTicketId, isExecutor),
     ...createManagementTools({ client, defaultTicketId, defaultActor, isExecutor }),
     createGoalTool(client),
+    defineTool({
+      name: 'famlr_dispatch',
+      description: 'Autonomously create a child/standalone Ticket or send a follow-up to an open/ready Ticket without an inbound triggerId.',
+      schema: DispatchArgumentsSchema,
+      handler: async arguments_ =>
+        client.rpc({
+          method: 'dispatch',
+          action: arguments_.action,
+          title: arguments_.title,
+          scope: arguments_.scope,
+          slug: arguments_.slug,
+          parentTicketId: arguments_.parentTicketId,
+          goalId: arguments_.goalId,
+          ticketId: arguments_.ticketId,
+          text: arguments_.text,
+          driver: arguments_.driver,
+          model: arguments_.model,
+          channel: arguments_.channel,
+        }),
+    }) as McpToolDefinition,
   ]
 
   return isExecutor

@@ -6,6 +6,7 @@ import { Buffer } from 'node:buffer'
 import { randomUUID, timingSafeEqual } from 'node:crypto'
 import { ApprovalModeValue, BuiltinSourceId } from '../shared/constants.ts'
 import { buildUpdatedGoalStatus, cascadeDisableGoalSources, mergePolicyConfig, PolicyConfigSchema, queryTraceOnDatabase } from '../store/index.ts'
+import { handleRpcDispatch } from './rpc-dispatch.ts'
 
 export type BusAuthRole = 'admin' | 'executor'
 
@@ -455,6 +456,7 @@ export async function dispatchBusRpc(context: BusRpcContext, request: RpcRequest
     configure: () => handleRpcConfigure(context, request as Extract<RpcRequest, { method: 'configure' }>),
     policyAction: () => handleRpcPolicyAction(context, request as Extract<RpcRequest, { method: 'policyAction' }>),
     goals: () => handleRpcGoals(context, request as Extract<RpcRequest, { method: 'goals' }>),
+    dispatch: () => handleRpcDispatch(context, request as Extract<RpcRequest, { method: 'dispatch' }>),
     hookEvent: async () => {
       const hookRequest = request as Extract<RpcRequest, { method: 'hookEvent' }>
       return context.onHookEvent

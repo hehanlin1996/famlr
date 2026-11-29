@@ -216,6 +216,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     expect(toolNames).toEqual([
       'famlr_ack',
       'famlr_configure',
+      'famlr_dispatch',
       'famlr_goal',
       'famlr_query',
       'famlr_reply',
@@ -454,7 +455,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     const parsed = JSON.parse(lines[0]) as { jsonrpc: string, id: number, result: { tools: Array<{ name: string }> } }
     expect(parsed.jsonrpc).toBe('2.0')
     expect(parsed.id).toBe(1)
-    expect(parsed.result.tools).toHaveLength(8)
+    expect(parsed.result.tools).toHaveLength(9)
 
     child.stdin.end()
     await new Promise<void>(resolve => child.once('exit', () => resolve()))
@@ -1127,7 +1128,7 @@ describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
 
     for (const role of ['main', 'cli', undefined] as const) {
       const fullTools = createMcpTools({ client: dummyClient, role })
-      expect(fullTools).toHaveLength(8)
+      expect(fullTools).toHaveLength(9)
     }
 
     const byName = new Map(executorTools.map(tool => [tool.name, tool]))
