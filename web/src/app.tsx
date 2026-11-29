@@ -44,6 +44,7 @@ function ActiveViewContent(properties: Readonly<{
   view: ViewId
   overview: OverviewData
   chatMessages: ChatMessage[]
+  isChatLoaded: boolean
   terminalAgentTarget?: string
   t: (key: TranslationKey, parameters?: Record<string, string | number>) => string
   onOpenTicket: (ticketId: string) => void
@@ -52,7 +53,7 @@ function ActiveViewContent(properties: Readonly<{
   onRefresh: () => Promise<void>
   onToast: (message: string) => void
 }>): ReactElement {
-  const { view, overview, chatMessages, terminalAgentTarget, t, onOpenTicket, onAppendChatMessage, onRefreshChat, onRefresh, onToast } = properties
+  const { view, overview, chatMessages, isChatLoaded, terminalAgentTarget, t, onOpenTicket, onAppendChatMessage, onRefreshChat, onRefresh, onToast } = properties
   switch (view) {
     case 'board': {
       return <BoardView overview={overview} t={t} onOpenTicket={onOpenTicket} />
@@ -66,6 +67,7 @@ function ActiveViewContent(properties: Readonly<{
     case 'chat': {
       return (
         <ChatView
+          isChatLoaded={isChatLoaded}
           messages={chatMessages}
           overview={overview}
           t={t}
@@ -110,12 +112,14 @@ function useToast(): { toastMessage: string | null, showToast: (message: string)
 function useOverviewState(showToast: (message: string) => void): {
   overview: OverviewData
   chatMessages: ChatMessage[]
+  isChatLoaded: boolean
   setChatMessages: React.Dispatch<React.SetStateAction<ChatMessage[]>>
   refreshOverview: () => Promise<void>
   refreshChat: () => Promise<void>
 } {
   const [overview, setOverview] = useState<OverviewData>(EMPTY_OVERVIEW)
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([])
+  const [isChatLoaded, setIsChatLoaded] = useState(false)
 
   const refreshOverview = useCallback(async (): Promise<void> => {
     setOverview(await apiFetch<OverviewData>('/api/overview'))
@@ -124,6 +128,7 @@ function useOverviewState(showToast: (message: string) => void): {
   const refreshChat = useCallback(async (): Promise<void> => {
     const payload = await apiFetch<{ messages?: ChatMessage[] }>('/api/chat/messages')
     setChatMessages(previous => mergeChatMessages(payload.messages ?? [], previous))
+    setIsChatLoaded(true)
   }, [])
 
   useEffect(() => {
@@ -135,7 +140,9 @@ function useOverviewState(showToast: (message: string) => void): {
       void refreshChat().catch(() => {})
     }
     void refreshOverview().catch((error: unknown) => showToast(error instanceof Error ? error.message : String(error)))
-    void refreshChat().catch(() => {})
+    void refreshChat().catch(() => {
+      setIsChatLoaded(true)
+    })
     document.addEventListener('visibilitychange', handleVisibility)
 
     const source = new EventSource('/api/events')
@@ -151,6 +158,7 @@ function useOverviewState(showToast: (message: string) => void): {
       try {
         const parsed = JSON.parse((event as MessageEvent<string>).data) as { messages?: ChatMessage[] }
         setChatMessages(previous => mergeChatMessages(parsed.messages ?? [], previous))
+        setIsChatLoaded(true)
       }
       catch {
         // ignore malformed event
@@ -162,7 +170,7 @@ function useOverviewState(showToast: (message: string) => void): {
     }
   }, [refreshOverview, refreshChat, showToast])
 
-  return { overview, chatMessages, setChatMessages, refreshOverview, refreshChat }
+  return { overview, chatMessages, isChatLoaded, setChatMessages, refreshOverview, refreshChat }
 }
 
 function togglePolicyPause(options: {
@@ -187,7 +195,7 @@ export function App(): ReactElement {
   const [modalTicketId, setModalTicketId] = useState<string | null>(null)
   const [terminalAgentTarget, setTerminalAgentTarget] = useState<string | undefined>(undefined)
   const { toastMessage, showToast } = useToast()
-  const { overview, chatMessages, setChatMessages, refreshOverview, refreshChat } = useOverviewState(showToast)
+  const { overview, chatMessages, isChatLoaded, setChatMessages, refreshOverview, refreshChat } = useOverviewState(showToast)
 
   const t = useCallback(
     (key: TranslationKey, parameters?: Record<string, string | number>): string => translate(lang, key, parameters),
@@ -226,9 +234,8 @@ export function App(): ReactElement {
             </button>
             <h1 className="page-title" id="page-title">{t(`title.${view}`)}</h1>
           </div>
-          <button className="btn btn-terra btn-sm" id="top-chat-btn" type="button" onClick={() => handleSelectView('chat')}>{t('top.chatBtn')}</button>
         </header>
-        <ActiveViewContent view={view} overview={overview} chatMessages={chatMessages} terminalAgentTarget={terminalAgentTarget} t={t} onOpenTicket={setModalTicketId} onAppendChatMessage={message => setChatMessages(previous => [...previous, message])} onRefreshChat={refreshChat} onRefresh={refreshOverview} onToast={showToast} />
+        <ActiveViewContent view={view} overview={overview} chatMessages={chatMessages} isChatLoaded={isChatLoaded} terminalAgentTarget={terminalAgentTarget} t={t} onOpenTicket={setModalTicketId} onAppendChatMessage={message => setChatMessages(previous => [...previous, message])} onRefreshChat={refreshChat} onRefresh={refreshOverview} onToast={showToast} />
       </main>
       <TicketModal ticketId={modalTicketId} overview={overview} t={t} onClose={() => setModalTicketId(null)} onOpenTerminal={openTerminalForAgent} onRefresh={refreshOverview} onToast={showToast} />
       <div className={toastMessage !== null && toastMessage !== '' ? 'toast show' : 'toast'} id="toast">{toastMessage ?? ''}</div>

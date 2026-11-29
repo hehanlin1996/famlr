@@ -196,6 +196,9 @@ def verify_goals(page: Page, out_dir: Path) -> None:
 
 
 def verify_chat(page: Page, out_dir: Path) -> None:
+    if page.locator("#top-chat-btn").count() != 0:
+        raise AssertionError("Expected top-right #top-chat-btn to be removed")
+
     # Pause policy first so no live agent is spawned
     pause_btn = page.locator("#pause-btn")
     if page.locator(".sidebar-foot .dot.paused").count() == 0:
@@ -205,11 +208,17 @@ def verify_chat(page: Page, out_dir: Path) -> None:
     page.locator('.nav-btn[data-view="chat"]').click()
     chat = page.locator("#view-chat")
     chat.wait_for(state="visible", timeout=8000)
+    assert_text(page.locator("#page-title"), "与 Famlr 对话")
 
-    page.locator("#chat-input").fill("Hello from Playwright E2E")
+    md_msg = "Hello **bold** `code` [Example](https://example.com) from Playwright E2E"
+    page.locator("#chat-input").fill(md_msg)
     page.locator("#chat-send-btn").click()
 
-    chat.locator(".msg-u", has_text="Hello from Playwright E2E").wait_for(state="visible", timeout=5000)
+    user_bubble = chat.locator(".msg-u").last
+    user_bubble.wait_for(state="visible", timeout=5000)
+    user_bubble.locator("strong", has_text="bold").wait_for(state="visible", timeout=5000)
+    user_bubble.locator("code", has_text="code").wait_for(state="visible", timeout=5000)
+    user_bubble.locator('a[href="https://example.com"]', has_text="Example").wait_for(state="visible", timeout=5000)
     page.locator("#chat-waiting-indicator").wait_for(state="visible", timeout=5000)
     page.wait_for_function(
         "() => document.querySelector('#chat-send-btn')?.disabled === false",

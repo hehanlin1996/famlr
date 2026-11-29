@@ -95,7 +95,26 @@ class DeterministicLocalReplyStub:
                         continue
                     text = str(payload.get("text", "")).strip()
                     time.sleep(0.35)
-                    reply_text = f"Stub reply: {text}"
+                    reply_text = "\n".join([
+                        f"### Stub reply: {text}",
+                        "",
+                        "Here is **bold**, *italic*, and `inline_code`.",
+                        "",
+                        "- Bullet one",
+                        "- Bullet two",
+                        "",
+                        "> Blockquote summary",
+                        "",
+                        "```ts",
+                        "const ok = true",
+                        "```",
+                        "",
+                        "| Item | State |",
+                        "| --- | --- |",
+                        "| Mobile | Ready |",
+                        "",
+                        "[SafeLink](https://example.com) [BadLink](javascript:alert(1)) <script>window.__xss=1</script>",
+                    ])
                     unix_bus_rpc(
                         self.sock_path,
                         self.token,
@@ -216,17 +235,35 @@ def verify_inbox_ux(page: Page, out_dir: Path) -> dict:
 
 
 def verify_mobile_chat_e2e(page: Page, out_dir: Path) -> dict:
-    page.locator("#top-chat-btn").tap()
+    if page.locator("#top-chat-btn").count() != 0:
+        raise AssertionError("Expected top-right #top-chat-btn to be removed")
+
+    open_mobile_view(page, "chat")
     chat = page.locator("#view-chat")
     chat.wait_for(state="visible", timeout=8000)
+    title_text = page.locator("#page-title").inner_text().strip()
+    if title_text not in ("与 Famlr 对话", "Chat with Famlr"):
+        raise AssertionError(f"Unexpected chat title: {title_text!r}")
+    if "Main" in title_text or "famlr-main" in title_text:
+        raise AssertionError(f"Chat title should not reference Main/famlr-main: {title_text!r}")
     check_horizontal_overflow(page, "chat-initial")
 
-    # 1. Send message from mobile Web and verify real SSE reply arrives
+    # 1. Send message from mobile Web and verify real SSE Markdown reply arrives
     ping_1 = "Mobile E2E ping 1"
     page.locator("#chat-input").fill(ping_1)
     page.locator("#chat-send-btn").tap()
     chat.locator(".msg-u", has_text=ping_1).wait_for(state="visible", timeout=5000)
-    chat.locator(".msg-a", has_text=f"Stub reply: {ping_1}").wait_for(state="visible", timeout=10000)
+    reply_1 = chat.locator(".msg-a", has_text=f"Stub reply: {ping_1}")
+    reply_1.wait_for(state="visible", timeout=10000)
+
+    # Verify Markdown elements & XSS protection
+    for selector in ["h3", "strong", "em", "code", "pre code", "ul li", "blockquote", "table", 'a[href="https://example.com"]']:
+        if reply_1.locator(selector).count() < 1:
+            raise AssertionError(f"Expected Markdown selector {selector!r} in assistant reply")
+    if page.evaluate("() => window.__xss !== undefined || document.querySelectorAll('#view-chat script').length > 0"):
+        raise AssertionError("XSS script execution or <script> element detected in #view-chat")
+    if reply_1.locator('a[href^="javascript:"]').count() != 0:
+        raise AssertionError("Unsafe javascript: link rendered in #view-chat")
 
     # 2. Send second message, immediately reload (simulating mobile tab discard/refresh), and verify recovery
     ping_2 = "Mobile E2E reload ping 2"
@@ -235,7 +272,7 @@ def verify_mobile_chat_e2e(page: Page, out_dir: Path) -> dict:
     chat.locator(".msg-u", has_text=ping_2).wait_for(state="visible", timeout=5000)
 
     page.reload(wait_until="domcontentloaded")
-    page.locator("#top-chat-btn").tap()
+    open_mobile_view(page, "chat")
     chat.wait_for(state="visible", timeout=8000)
     chat.locator(".msg-u", has_text=ping_1).wait_for(state="visible", timeout=8000)
     chat.locator(".msg-a", has_text=f"Stub reply: {ping_1}").wait_for(state="visible", timeout=8000)
@@ -244,7 +281,7 @@ def verify_mobile_chat_e2e(page: Page, out_dir: Path) -> dict:
     check_horizontal_overflow(page, "chat-after-reply")
 
     page.screenshot(path=str(out_dir / "mobile-chat-reply.png"), full_page=True)
-    return {"messagesVerified": [ping_1, ping_2]}
+    return {"messagesVerified": [ping_1, ping_2], "chatTitle": title_text}
 
 
 def verify_all_views_overflow(page: Page, out_dir: Path) -> None:

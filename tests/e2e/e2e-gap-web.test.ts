@@ -18,7 +18,9 @@ import { BusClient } from '../../src/bus/client.ts'
 import { runCli } from '../../src/cli/run.ts'
 import { resolveFamlrConfigPath } from '../../src/config/index.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
+import { threadKey } from '../../src/shared/ids.ts'
 import { sleep } from '../../src/shared/runtime.ts'
+import { listChatMessages } from '../../src/web/api-chat.ts'
 import { defaultHerdrBridge } from '../../src/web/herdr-socket.ts'
 import { execCommand, readJsonBody, sendError } from '../../src/web/http-utilities.ts'
 import {
@@ -1158,4 +1160,52 @@ process.exit(0);
     await sleep(100)
     controller.abort()
   }, 20_000)
+
+  it('covers api-chat compareChatMessages tie-breakers', async () => {
+    const sameTime = '2026-11-29T00:00:00.000Z'
+    const key = threadKey({ source: 'local', id: 'web-main' })
+    const stubClient = {
+      claimOutbox: async () => [],
+      settleOutbox: async () => {},
+      rpc: async (request: { target?: string }) => {
+        if (request.target === 'triggers') {
+          return {
+            items: [
+              {
+                id: 'trg_b',
+                source: 'local',
+                threads: [{ source: 'local', id: 'web-main' }],
+                text: 'second user',
+                at: sameTime,
+              },
+              {
+                id: 'trg_a',
+                source: 'local',
+                threads: [{ source: 'local', id: 'web-main' }],
+                text: 'first user',
+                at: sameTime,
+              },
+            ],
+            total: 2,
+          }
+        }
+        return {
+          items: [
+            {
+              id: 'out_1',
+              channelKey: key,
+              status: 'sent',
+              kind: 'direct_reply',
+              createdAt: sameTime,
+              message: { text: 'assistant reply' },
+            },
+          ],
+          total: 1,
+        }
+      },
+    } as unknown as BusClient
+
+    const result = await listChatMessages(stubClient, 'web-main')
+    expect(result.messages.map(message => message.id)).toEqual(['trg_a', 'trg_b', 'out_1'])
+  })
 })
