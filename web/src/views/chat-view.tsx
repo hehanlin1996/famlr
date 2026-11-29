@@ -1,12 +1,14 @@
 import type { ReactElement, SyntheticEvent } from 'react'
 import type { TranslateFunction } from '../i18n.ts'
 import type { ChatMessage, OverviewData } from '../types.ts'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch } from '../api.ts'
 import { formatCardTitle } from '../card-format.ts'
+import { MarkdownContent, StreamingMarkdown } from '../components/markdown-content.tsx'
 
 interface ChatViewProperties {
   messages: ChatMessage[]
+  isChatLoaded: boolean
   overview: OverviewData
   t: TranslateFunction
   onAppendMessage: (message: ChatMessage) => void
@@ -27,10 +29,12 @@ function ChatMessageList(properties: Readonly<{
   messages: ChatMessage[]
   overview: OverviewData
   isWaitingReply: boolean
+  streamIds: ReadonlySet<string>
   t: TranslateFunction
   onOpenTicket: (ticketId: string) => void
+  onStreamProgress: () => void
 }>): ReactElement {
-  const { messages, overview, isWaitingReply, t, onOpenTicket } = properties
+  const { messages, overview, isWaitingReply, streamIds, t, onOpenTicket, onStreamProgress } = properties
   return (
     <div className="chat-inner" id="chat-log">
       {messages.length === 0 && (
@@ -38,14 +42,22 @@ function ChatMessageList(properties: Readonly<{
       )}
       {messages.map((message) => {
         if (message.role === 'user') {
-          return <div key={message.id} className="msg-u">{message.text}</div>
+          return (
+            <div key={message.id} className="msg-u">
+              <MarkdownContent text={message.text} />
+            </div>
+          )
         }
         const ticketIds = message.ticketId !== undefined && message.ticketId !== ''
           ? [message.ticketId, ...extractTicketIds(message.text).filter(id => id !== message.ticketId)]
           : extractTicketIds(message.text)
         return (
           <div key={message.id} className="msg-a">
-            {message.text}
+            <StreamingMarkdown
+              shouldStream={streamIds.has(message.id)}
+              text={message.text}
+              onProgress={onStreamProgress}
+            />
             {ticketIds.map((id) => {
               const ticket = overview.tickets.find(item => item.id === id)
               const label = ticket ? formatCardTitle(ticket.title, t(VIEW_TICKET_KEY), 48) : t(VIEW_TICKET_KEY)
@@ -93,20 +105,80 @@ function ChatDock(properties: Readonly<{
   )
 }
 
+function useStreamMessageIds(messages: ChatMessage[], isChatLoaded: boolean): ReadonlySet<string> {
+  const seenIdsReference = useRef<Set<string>>(new Set())
+  const initializedReference = useRef(false)
+  const streamIdsReference = useRef<Set<string>>(new Set())
+
+  if (isChatLoaded && !initializedReference.current) {
+    initializedReference.current = true
+    for (const message of messages) {
+      seenIdsReference.current.add(message.id)
+    }
+    return streamIdsReference.current
+  }
+
+  if (!initializedReference.current) {
+    return streamIdsReference.current
+  }
+
+  for (const message of messages) {
+    if (seenIdsReference.current.has(message.id)) {
+      continue
+    }
+    seenIdsReference.current.add(message.id)
+    if (message.role === 'assistant') {
+      streamIdsReference.current.add(message.id)
+    }
+  }
+  return streamIdsReference.current
+}
+
+async function submitChatMessage(options: {
+  trimmed: string
+  onAppendMessage: (message: ChatMessage) => void
+  onRefreshChat: () => Promise<void>
+  onRefresh: () => Promise<void>
+  onToast: (message: string) => void
+  setIsSending: (isSending: boolean) => void
+}): Promise<void> {
+  const { trimmed, onAppendMessage, onRefreshChat, onRefresh, onToast, setIsSending } = options
+  onAppendMessage({ id: `u-${Date.now()}`, role: 'user', text: trimmed })
+  setIsSending(true)
+  try {
+    await apiFetch<{ triggerId?: string }>('/api/chat', {
+      method: 'POST',
+      body: JSON.stringify({ text: trimmed, thread: 'web-main', wait: false }),
+    })
+    await Promise.all([onRefreshChat(), onRefresh()])
+  }
+  catch (error: unknown) {
+    onToast(error instanceof Error ? error.message : String(error))
+  }
+  finally {
+    setIsSending(false)
+  }
+}
+
 export function ChatView(properties: Readonly<ChatViewProperties>): ReactElement {
-  const { messages, overview, t, onAppendMessage, onRefreshChat, onOpenTicket, onRefresh, onToast } = properties
+  const { messages, isChatLoaded, overview, t, onAppendMessage, onRefreshChat, onOpenTicket, onRefresh, onToast } = properties
   const [inputText, setInputText] = useState('')
   const [isSending, setIsSending] = useState(false)
   const scrollReference = useRef<HTMLDivElement | null>(null)
+  const streamIds = useStreamMessageIds(messages, isChatLoaded)
 
   const lastMessage = messages.at(-1)
   const isWaitingReply = lastMessage?.role === 'user'
 
-  useEffect(() => {
+  const scrollToBottom = useCallback((): void => {
     if (scrollReference.current) {
       scrollReference.current.scrollTop = scrollReference.current.scrollHeight
     }
-  }, [messages, isWaitingReply])
+  }, [])
+
+  useEffect(() => {
+    scrollToBottom()
+  }, [messages, isWaitingReply, scrollToBottom])
 
   const handleSubmit = async (event: SyntheticEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault()
@@ -115,21 +187,7 @@ export function ChatView(properties: Readonly<ChatViewProperties>): ReactElement
       return
     }
     setInputText('')
-    onAppendMessage({ id: `u-${Date.now()}`, role: 'user', text: trimmed })
-    setIsSending(true)
-    try {
-      await apiFetch<{ triggerId?: string }>('/api/chat', {
-        method: 'POST',
-        body: JSON.stringify({ text: trimmed, thread: 'web-main', wait: false }),
-      })
-      await Promise.all([onRefreshChat(), onRefresh()])
-    }
-    catch (error: unknown) {
-      onToast(error instanceof Error ? error.message : String(error))
-    }
-    finally {
-      setIsSending(false)
-    }
+    await submitChatMessage({ trimmed, onAppendMessage, onRefreshChat, onRefresh, onToast, setIsSending })
   }
 
   return (
@@ -139,8 +197,10 @@ export function ChatView(properties: Readonly<ChatViewProperties>): ReactElement
           messages={messages}
           overview={overview}
           isWaitingReply={isWaitingReply}
+          streamIds={streamIds}
           t={t}
           onOpenTicket={onOpenTicket}
+          onStreamProgress={scrollToBottom}
         />
       </div>
       <ChatDock
