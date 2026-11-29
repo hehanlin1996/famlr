@@ -35,6 +35,12 @@ function PolicyPanel(properties: Readonly<{
         </select>
       </div>
       <div className="setting-row">
+        <span>{t('control.mainDriver')}</span>
+        <select className="select-clean" id="ctrl-main-driver" value={config.defaultMainDriver ?? 'claude'} onChange={event => onUpdatePolicy({ defaultMainDriver: event.target.value })}>
+          {DRIVER_OPTIONS.map(d => <option key={d} value={d}>{d}</option>)}
+        </select>
+      </div>
+      <div className="setting-row">
         <span>{t('control.executorDriver')}</span>
         <select className="select-clean" id="ctrl-driver" value={config.defaultExecutorDriver ?? 'claude'} onChange={event => onUpdatePolicy({ defaultExecutorDriver: event.target.value })}>
           {DRIVER_OPTIONS.map(d => <option key={d} value={d}>{d}</option>)}

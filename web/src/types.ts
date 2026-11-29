@@ -41,6 +41,7 @@ export type SourceInfo = WebSourceInfoDto & {
 export interface PolicyConfig {
   paused?: boolean
   maxWorkers?: number
+  defaultMainDriver?: string
   defaultExecutorDriver?: string
   acceptMode?: string
 }
