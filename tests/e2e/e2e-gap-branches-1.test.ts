@@ -800,7 +800,7 @@ describe('bus server branch gaps', () => {
       body: { method: 'daemonStatus' },
     })
     expect(statusErrorResponse.status).toBe(500)
-    expect((statusErrorResponse.json.error as Record<string, unknown>).message).toBe('status-err')
+    expect((statusErrorResponse.json.error as Record<string, unknown>).message).toBe('Internal server error')
 
     const forbiddenPost = await unixRequest({
       socketPath,

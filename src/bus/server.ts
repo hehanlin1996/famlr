@@ -244,8 +244,7 @@ export class BusServer {
       sendJson(response, status, { error: { code: error.code, message: error.message } })
       return
     }
-    const message = error instanceof Error ? error.message : String(error)
-    sendJson(response, 500, { error: { code: 'internalError', message } })
+    sendJson(response, 500, { error: { code: 'internalError', message: 'Internal server error' } })
   }
 
   private resolveAuthRole(request: IncomingMessage): BusAuthRole {

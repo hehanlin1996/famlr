@@ -1013,7 +1013,7 @@ process.exit(0);
     const fakeError = createFakeResponse()
     sendError(fakeError.response, 'string-error')
     expect(fakeError.statusCode()).toBe(500)
-    expect(fakeError.body()).toContain('string-error')
+    expect(fakeError.body()).toContain('Internal server error')
 
     const parsedFromString = await readJsonBody(yieldStringJsonChunks() as unknown as http.IncomingMessage)
     expect(parsedFromString).toEqual({ ok: true })
