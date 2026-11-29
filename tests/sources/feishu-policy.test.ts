@@ -88,6 +88,25 @@ describe('feishu-policy & generic source adapter decoupling', () => {
     expect(renderSourcePromptSummary({ id: 'custom-webhook', enabled: true, config: {} })).toEqual([])
   })
 
+  it('includes --profile in on-demand lark-cli guidance when larkCliProfile is configured', () => {
+    const withProfile = renderFeishuPromptSummary({
+      id: 'feishu',
+      enabled: true,
+      config: { larkCliProfile: 'cli_bot_123' },
+    }).join('\n')
+    expect(withProfile).toContain('lark-cli --profile cli_bot_123 im +messages-mget')
+    expect(withProfile).toContain('lark-cli --profile cli_bot_123 im +threads-messages-list')
+    expect(withProfile).toContain('lark-cli --profile cli_bot_123 im +chat-messages-list')
+
+    const blankProfile = renderFeishuPromptSummary({
+      id: 'feishu',
+      enabled: true,
+      config: { larkCliProfile: ' '.repeat(3) },
+    }).join('\n')
+    expect(blankProfile).toContain('`lark-cli im +messages-mget')
+    expect(blankProfile).not.toContain('--profile')
+  })
+
   it('keeps kernel prompts free of Feishu/lark-cli/gh hardcoding', () => {
     const repoRoot = path.resolve(import.meta.dirname, '..', '..')
     const mainPrompt = fs.readFileSync(path.join(repoRoot, 'prompts', 'main.md'), 'utf8')
