@@ -16,6 +16,10 @@ import { defaultExecCommand, normalizePaneState } from './types.ts'
 const HERDR_WORKSPACE_COMMAND = 'workspace'
 const HERDR_NO_FOCUS_FLAG = '--no-focus'
 const PANE_LIST_COMMAND = 'pane'
+const INTERACTIVE_GATE_PATTERN = /trust this folder|trust the contents of this project|Quick safety check|Bypass Permissions mode/i
+const MAX_INTERACTIVE_GATES = 4
+const GATE_ACCEPT_SETTLE_ATTEMPTS = 50
+const GATE_ACCEPT_SETTLE_INTERVAL_MS = 300
 
 export interface HerdrHostOptions {
   sessionName?: string
@@ -255,6 +259,12 @@ export class HerdrHost implements TerminalHost {
     return this.splitPane(spec)
   }
 
+  /**
+   * Drives Claude Code through the interactive first-run gates that block startup in a
+   * fresh workspace (default selection is "No, exit", which quits the agent): the
+   * folder trust dialog, and then the Bypass Permissions warning. Accepting each gate
+   * persists the choice in Claude's own settings, so this only ever runs once per host.
+   */
   private async maybeAcceptTrustPrompt(
     spec: EnsureAgentPaneSpec,
     startResult: { stdout: string, stderr: string, exitCode: number },
@@ -266,24 +276,61 @@ export class HerdrHost implements TerminalHost {
     if (!/agent_not_ready|blocked/i.test(detail)) {
       return false
     }
-    const rawOutput = await this.readOutput(spec.agentName, 40)
-    const output = rawOutput.replaceAll(/\s+/g, ' ')
-    if (!/trust this folder|trust the contents of this project|Quick safety check/i.test(output)) {
-      return false
-    }
-    if (spec.kind === DriverKindValue.Claude) {
-      await this.sendKeys(spec.agentName, ['Down'])
-      await sleep(150)
-    }
-    await this.sendKeys(spec.agentName, ['Enter'])
-    for (let attempt = 0; attempt < 50; attempt += 1) {
-      await sleep(300)
-      const state = await this.getAgentState(spec.agentName)
-      if (state === AgentPaneStateValue.Idle || state === AgentPaneStateValue.Working) {
-        return true
+    const accepted = await this.acceptInteractiveGates(spec)
+    return accepted > 0 && await this.isAgentReady(spec.agentName)
+  }
+
+  private async acceptInteractiveGates(spec: EnsureAgentPaneSpec): Promise<number> {
+    let accepted = 0
+    let gateText = await this.readGateText(spec.agentName)
+    while (accepted < MAX_INTERACTIVE_GATES) {
+      if (gateText === undefined) {
+        break
       }
+      accepted += 1
+      if (spec.kind === DriverKindValue.Claude) {
+        await this.sendKeys(spec.agentName, ['Down'])
+        await sleep(150)
+      }
+      await this.sendKeys(spec.agentName, ['Enter'])
+      gateText = await this.findNextGateText(spec.agentName, gateText)
     }
-    return false
+    return accepted
+  }
+
+  private async readGateText(agentName: string): Promise<string | undefined> {
+    const rawOutput = await this.readOutput(agentName, 40)
+    const output = rawOutput.replaceAll(/\s+/g, ' ')
+    return INTERACTIVE_GATE_PATTERN.test(output) ? output : undefined
+  }
+
+  /**
+   * After accepting a gate, waits for the agent to become ready or for the next
+   * first-run gate (e.g. the Bypass Permissions warning after the trust dialog) to
+   * render (the agent stays `blocked` in between). The accepted gate's text may linger
+   * on screen, so only a different gate text counts; pressing the same gate twice
+   * would type into the ready agent.
+   */
+  private async findNextGateText(
+    agentName: string,
+    previousGateText: string,
+  ): Promise<string | undefined> {
+    for (let attempt = 0; attempt < GATE_ACCEPT_SETTLE_ATTEMPTS; attempt += 1) {
+      if (await this.isAgentReady(agentName)) {
+        return undefined
+      }
+      const gateText = await this.readGateText(agentName)
+      if (gateText !== undefined && gateText !== previousGateText) {
+        return gateText
+      }
+      await sleep(GATE_ACCEPT_SETTLE_INTERVAL_MS)
+    }
+    return undefined
+  }
+
+  private async isAgentReady(agentName: string): Promise<boolean> {
+    const state = await this.getAgentState(agentName)
+    return state === AgentPaneStateValue.Idle || state === AgentPaneStateValue.Working
   }
 
   async ensureSession(): Promise<void> {

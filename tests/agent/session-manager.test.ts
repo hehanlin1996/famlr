@@ -727,6 +727,70 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(calls.some(c => c[0] === 'agent' && c[1] === 'send-keys' && c.includes('Enter'))).toBe(true)
   })
 
+  it('herdrHost accepts both Claude first-run gates (trust dialog then bypass-permissions warning) on a fresh directory', async () => {
+    const gates = [
+      'Quick safety check: Is this a project you created or one you trust?\n❯ No, exit\n  Yes, I trust this folder',
+      'WARNING: Claude Code running in Bypass Permissions mode\n❯ No, exit\n  Yes, I accept',
+    ]
+    const calls: string[][] = []
+    let gateIndex = 0
+    let isAgentStarted = false
+    let enterPresses = 0
+    let downPresses = 0
+
+    const handlers: Record<string, (sub: string[]) => { stdout: string, stderr: string, exitCode: number }> = {
+      'workspace list': () => ({ stdout: JSON.stringify({ workspaces: [{ workspace_id: 'w1', label: 'famlr' }] }), stderr: '', exitCode: 0 }),
+      'pane list': () => ({ stdout: JSON.stringify({ panes: [{ pane_id: 'w1:p1' }] }), stderr: '', exitCode: 0 }),
+      'tab create': () => ({ stdout: JSON.stringify({ root_pane: { pane_id: 'w1:p2' } }), stderr: '', exitCode: 0 }),
+      'agent get': () => isAgentStarted
+        ? { stdout: JSON.stringify({ agent: { name: 'famlr-main', pane_id: 'w1:p2', state: gateIndex >= gates.length ? 'idle' : 'blocked' } }), stderr: '', exitCode: 0 }
+        : { stdout: '', stderr: 'not found', exitCode: 1 },
+      'agent start': () => {
+        isAgentStarted = true
+        return { stdout: '', stderr: '{"error":{"code":"agent_not_ready","message":"blocked during startup"}}', exitCode: 1 }
+      },
+      'agent read': () => ({
+        stdout: JSON.stringify({ text: gateIndex < gates.length ? gates[gateIndex] : 'Claude Code v2.1.332\n❯' }),
+        stderr: '',
+        exitCode: 0,
+      }),
+      'agent send-keys': (sub) => {
+        if (sub.includes('Enter')) {
+          enterPresses += 1
+          gateIndex += 1
+        }
+        else if (sub.includes('Down')) {
+          downPresses += 1
+        }
+        return { stdout: '{"type":"ok"}', stderr: '', exitCode: 0 }
+      },
+    }
+
+    const herdr = new HerdrHost({
+      sessionName: 'famlr',
+      defaultCwd: temporaryDirectory,
+      spawnServer: () => {},
+      exec: async (_command, arguments_) => {
+        const sub = arguments_.slice(2)
+        calls.push(sub)
+        const keyName = `${sub[0] ?? ''} ${sub[1] ?? ''}`
+        return handlers[keyName]?.(sub) ?? { stdout: '{}', stderr: '', exitCode: 0 }
+      },
+    })
+
+    const pane = await herdr.ensureAgentPane({
+      agentName: 'famlr-main',
+      kind: 'claude',
+      cwd: temporaryDirectory,
+      args: [],
+    })
+    expect(pane.state).toBe('idle')
+    expect(gateIndex).toBe(gates.length)
+    expect(enterPresses).toBe(gates.length)
+    expect(downPresses).toBe(gates.length)
+    expect(calls.some(c => c[0] === 'pane' && c[1] === 'close')).toBe(false)
+  })
+
   it('agyDriver prepares args, stages workspace plugin bundle, and updates .gitignore', () => {
     const agy = new AgyDriver()
     const workspaceDirectory = path.join(temporaryDirectory, 'agy-wiki')
