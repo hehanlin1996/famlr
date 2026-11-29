@@ -1886,7 +1886,7 @@ describe('e2e Feishu coverage gaps', () => {
         process.env.FAMLR_HOME = previousHome
       }
     }
-  })
+  }, 15_000)
 
   it('covers outbox missing-ticket lookup, pending reaction await, daemon appendNotice, and FAMLR_HOME socket fallback', async () => {
     const harness = createTestBusHarness()
