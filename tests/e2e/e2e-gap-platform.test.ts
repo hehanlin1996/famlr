@@ -2068,12 +2068,19 @@ describe('wave 3 branch coverage', () => {
     const updated = engine.attach(ticketId, t2.id)
     expect(updated.assignments.length).toBeGreaterThanOrEqual(2)
 
-    // End ticket with reason 'ready' -> attach throws ticketEnded
+    // End ticket with reason 'ready' -> attach reopens it; 'dropped' throws DomainError(ticketEnded)
     engine.report(ticketId, { state: 'ready', summary: 'done', at: '2026-01-01T00:00:00.000Z' })
     const t3 = makeTrigger({ id: 'w3-t3', threads: [{ source: 'feishu', id: 'w3-c3' }], isOwner: true })
     engine.receive(t3)
     engine.evaluateDue()
-    expect(() => engine.attach(ticketId, t3.id)).toThrow(DomainError)
+    const reopened = engine.attach(ticketId, t3.id)
+    expect(reopened.ended).toBeUndefined()
+
+    engine.report(ticketId, { state: 'dropped', summary: 'no longer needed', at: '2026-01-01T00:01:00.000Z' })
+    const t4 = makeTrigger({ id: 'w3-t4', threads: [{ source: 'feishu', id: 'w3-c4' }], isOwner: true })
+    engine.receive(t4)
+    engine.evaluateDue()
+    expect(() => engine.attach(ticketId, t4.id)).toThrow(DomainError)
 
     // Gate: rule without reason, empty allowedBots, builtin trusted source
     const policy = makePolicy({

@@ -10,9 +10,10 @@ import { createBuiltinDrivers } from '../../src/agent/driver.ts'
 import { projectRuntimeSkills } from '../../src/agent/drivers/skill-injection.ts'
 import { PaneLifecycle } from '../../src/agent/session/pane-lifecycle.ts'
 import { WorkerSlots } from '../../src/agent/session/worker-slots.ts'
-import { dispatchBusRpc } from '../../src/bus/rpc-handlers.ts'
+import { dispatchBusRpc, isExecutorAllowedRpc } from '../../src/bus/rpc-handlers.ts'
 import {
   buildPolicyView,
+  DomainError,
   Engine,
   MemoryRepositories,
 } from '../../src/core/index.ts'
@@ -516,6 +517,319 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
       finally {
         process.env.PATH = previousPath
       }
+    }
+    finally {
+      store.close()
+    }
+  })
+
+  it('reopens ready-ended tickets via attachTicketId and enforces famlr_dispatch hop limits and executor isolation', async () => {
+    const directory = makeTemporaryDirectory('famlr-e2e-dispatch-reopen-')
+    const store = openSqliteStore(path.join(directory, 'state.db'))
+    try {
+      const startedTickets: string[] = []
+      const resumedTickets: string[] = []
+      const deliveredInputs: string[] = []
+      const policy = PolicyConfigSchema.parse({ maxAutonomousHops: 2 })
+      store.policyVersions.save(policy, 'owner')
+
+      const engine = new Engine({
+        repo: store,
+        policy: buildPolicyView(policy, new Map([['local', {
+          id: 'local',
+          title: 'Local',
+          kind: 'builtin',
+          command: '',
+          enabled: true,
+          mode: 'auto',
+          config: {},
+        }]])),
+        assessor: { enqueue: () => {}, cancel: () => {}, isBusy: () => false },
+        executor: {
+          startTicket: (ticketId) => { startedTickets.push(ticketId) },
+          deliverInputs: (ticketId) => { deliveredInputs.push(ticketId) },
+          resumeTicket: (ticketId) => { resumedTickets.push(ticketId) },
+          stopTicket: () => {},
+        },
+        outbox: { enqueue: () => {} },
+        now: () => '2026-11-29T07:00:00.000Z',
+        config: { evalWindowMs: 0 },
+      })
+
+      const rpcContext: BusRpcContext = {
+        store,
+        outbox: {} as BusRpcContext['outbox'],
+        engine,
+        resolvePolicyView: () => buildPolicyView(policy, new Map()),
+        validateRouteDriver: driver => (driver === 'bad-driver' ? 'unknown driver' : undefined),
+      }
+
+      // 1. Accept initial ticket and mark it ready
+      engine.receive({
+        id: 'tr-reopen-1',
+        source: 'local',
+        threads: [{ source: 'local', id: 'thread-reopen' }],
+        actor: { source: 'local', id: 'owner', name: 'Owner' },
+        isOwner: true,
+        strength: 'explicit',
+        text: 'Initial task',
+        externalId: 'ext-reopen-1',
+        at: '2026-11-29T07:00:00.000Z',
+        meta: { goalId: 'goal-alpha' },
+      })
+      await dispatchBusRpc(rpcContext, {
+        method: 'route',
+        triggerId: 'tr-reopen-1',
+        outcome: {
+          kind: 'accept',
+          title: 'Initial task',
+          scope: 'Do initial work',
+        },
+      })
+      const initialTicket = store.tickets.list()[0]
+      expect(initialTicket).toBeDefined()
+      engine.report(initialTicket.id, { state: 'ready', summary: 'Initial done', at: '2026-11-29T07:01:00.000Z' })
+      expect(store.tickets.get(initialTicket.id)?.ended?.reason).toBe('ready')
+
+      // 2. Autonomous followup on ready ticket reopens it and increments autonomousHops (0 -> 1)
+      const followup1 = await dispatchBusRpc(rpcContext, {
+        method: 'dispatch',
+        action: 'followup',
+        ticketId: initialTicket.id,
+        text: 'Autonomous follow-up 1',
+      }) as { ok: boolean, ticket: Ticket, reopened: boolean }
+      expect(followup1.ok).toBe(true)
+      expect(followup1.reopened).toBe(true)
+      expect(followup1.ticket.ended).toBeUndefined()
+      expect(followup1.ticket.autonomousHops).toBe(1)
+
+      // 3. Autonomous create child ticket inherits goalId & channels and increments hops (1 -> 2)
+      const child = await dispatchBusRpc(rpcContext, {
+        method: 'dispatch',
+        action: 'create',
+        parentTicketId: initialTicket.id,
+        title: 'Independent verification',
+        scope: 'Verify initial deliverable',
+      }) as { ok: boolean, ticket: Ticket }
+      expect(child.ok).toBe(true)
+      expect(child.ticket.parentTicketId).toBe(initialTicket.id)
+      expect(child.ticket.goalId).toBe('goal-alpha')
+      expect(child.ticket.channels).toEqual(initialTicket.channels)
+      expect(child.ticket.autonomousHops).toBe(2)
+
+      // 4. Exceeding maxAutonomousHops (2) fails with 409 autonomousHopLimit
+      await expect(dispatchBusRpc(rpcContext, {
+        method: 'dispatch',
+        action: 'create',
+        parentTicketId: child.ticket.id,
+        title: 'Hop 3 should fail',
+        scope: 'Too deep',
+      })).rejects.toThrow(/hop limit/i)
+
+      // 5. attachTicketId on ready-ended ticket reopens it and resets autonomousHops to 0
+      engine.report(initialTicket.id, { state: 'ready', summary: 'Done again', at: '2026-11-29T07:04:00.000Z' })
+      engine.receive({
+        id: 'tr-reopen-2',
+        source: 'local',
+        threads: [{ source: 'local', id: 'thread-reopen' }],
+        actor: { source: 'local', id: 'owner', name: 'Owner' },
+        isOwner: true,
+        strength: 'explicit',
+        text: 'Owner follow-up resets hops',
+        externalId: 'ext-reopen-2',
+        at: '2026-11-29T07:05:00.000Z',
+        meta: {},
+      })
+      await dispatchBusRpc(rpcContext, {
+        method: 'route',
+        triggerId: 'tr-reopen-2',
+        attachTicketId: initialTicket.id,
+      })
+      const reopenedByOwner = store.tickets.get(initialTicket.id)
+      expect(reopenedByOwner?.ended).toBeUndefined()
+      expect(reopenedByOwner?.autonomousHops).toBe(0)
+      expect(resumedTickets).toContain(initialTicket.id)
+
+      // 5b. Additional dispatch edge cases: standalone create with channel/slug/driver/model, running followup, error paths, and MCP handler
+      const standalone = await dispatchBusRpc(rpcContext, {
+        method: 'dispatch',
+        action: 'create',
+        title: 'Standalone Check!',
+        slug: 'custom-standalone',
+        scope: 'Run standalone check',
+        driver: 'codex',
+        model: 'gpt-5',
+        channel: { source: 'local', thread: { source: 'local', id: 'standalone-thread' } },
+      }) as { ok: boolean, ticket: Ticket }
+      expect(standalone.ok).toBe(true)
+      expect(standalone.ticket.slug).toBe('custom-standalone')
+      expect(standalone.ticket.assignments[0]?.driver).toBe('codex')
+
+      // Mark standalone running and send followup -> reopened: false, calls deliverInputs
+      const runningTicket = store.tickets.get(standalone.ticket.id)!
+      runningTicket.assignments[0].state = 'running'
+      store.tickets.save(runningTicket)
+      const runningFollowup = await dispatchBusRpc(rpcContext, {
+        method: 'dispatch',
+        action: 'followup',
+        ticketId: standalone.ticket.id,
+        text: 'Mid-run guidance',
+      }) as { ok: boolean, reopened: boolean }
+      expect(runningFollowup.reopened).toBe(false)
+      expect(deliveredInputs).toContain(standalone.ticket.id)
+
+      await expect(dispatchBusRpc(rpcContext, {
+        method: 'dispatch',
+        action: 'create',
+        title: ' '.repeat(3),
+        scope: 'Missing title',
+      })).rejects.toThrow(/required/i)
+      await expect(dispatchBusRpc(rpcContext, {
+        method: 'dispatch',
+        action: 'create',
+        title: 'Bad driver',
+        scope: 'Check driver',
+        driver: 'bad-driver',
+      })).rejects.toThrow(/unknown driver/i)
+      await expect(dispatchBusRpc(rpcContext, {
+        method: 'dispatch',
+        action: 'create',
+        parentTicketId: 'ticket_missing',
+        title: 'Missing parent',
+        scope: 'Should fail 404',
+      })).rejects.toThrow(/unknown parent/i)
+      await expect(dispatchBusRpc(rpcContext, {
+        method: 'dispatch',
+        action: 'followup',
+        ticketId: 'ticket_missing',
+        text: 'No ticket',
+      })).rejects.toThrow(/unknown ticket/i)
+
+      // Exercise dropped followup 409, followup hop limit 409, queued-state followup, and direct engine unknown-parent/fallback-slug
+      const droppedTicket = (await dispatchBusRpc(rpcContext, {
+        method: 'dispatch',
+        action: 'create',
+        title: '!!!',
+        scope: 'Fallback slug ticket',
+      }) as { ticket: Ticket }).ticket
+      expect(droppedTicket.slug).toBe('ticket')
+      await dispatchBusRpc(rpcContext, {
+        method: 'dispatch',
+        action: 'followup',
+        ticketId: droppedTicket.id,
+        text: 'Queued assignment followup',
+        driver: 'agy',
+        model: 'gemini-4-hydrogen-medium',
+      })
+      await expect(dispatchBusRpc(rpcContext, {
+        method: 'dispatch',
+        action: 'followup',
+        ticketId: droppedTicket.id,
+        text: 'Exceeds maxAutonomousHops on followup',
+      })).rejects.toThrow(/hop limit/i)
+      engine.report(droppedTicket.id, { state: 'dropped', summary: 'Dropped', at: '2026-11-29T07:07:00.000Z' })
+      expect(() => engine.dispatchFollowup({ ticketId: droppedTicket.id, text: 'After drop' })).toThrow(/ended/i)
+      expect(() => engine.dispatchCreate({
+        title: 'Bad parent',
+        scope: 'Missing parent',
+        parentTicketId: 'ticket_missing_parent',
+      })).toThrow(/unknown parent/i)
+
+      // Cover remaining dispatch/rpc-dispatch branches: unknownTicket 404, non-DomainError rethrow, missing validateRouteDriver/policy, autonomousHops omitted, and ended.byOwner
+      await expect(dispatchBusRpc({ ...rpcContext, validateRouteDriver: undefined }, {
+        method: 'dispatch',
+        action: 'create',
+        title: 'No validator',
+        scope: 'Driver check skipped',
+        driver: 'bad-driver',
+      })).resolves.toMatchObject({ ok: true })
+      const plainErrorEngine = {
+        ...engine,
+        dispatchCreate: () => {
+          throw new Error('unexpected boom')
+        },
+        dispatchFollowup: () => {
+          throw new DomainError('unknownTicket', 'Missing via engine')
+        },
+      } as unknown as Engine
+      await expect(dispatchBusRpc({ ...rpcContext, engine: plainErrorEngine }, {
+        method: 'dispatch',
+        action: 'create',
+        title: 'Boom',
+        scope: 'Rethrow non-DomainError',
+      })).rejects.toThrow(/unexpected boom/)
+      const directTicket = engine.dispatchCreate({ title: 'Direct', scope: 'Direct scope' })
+      await expect(dispatchBusRpc({ ...rpcContext, engine: plainErrorEngine }, {
+        method: 'dispatch',
+        action: 'followup',
+        ticketId: directTicket.id,
+        text: '404 via DomainError',
+      })).rejects.toThrow(/Missing via engine/)
+
+      engine.dispatchFollowup({ ticketId: directTicket.id, text: 'No autonomousHops' })
+      const ownerEnded = store.tickets.get(directTicket.id)!
+      ownerEnded.ended = { reason: 'ready', byOwner: true, at: '2026-11-29T07:08:00.000Z' }
+      store.tickets.save(ownerEnded)
+      expect(() => engine.dispatchFollowup({ ticketId: directTicket.id, text: 'Owner ended' })).toThrow(/stopped/i)
+
+      const mainTools = createMcpTools({
+        client: {
+          rpc: async (payload) => {
+            const result = await dispatchBusRpc(rpcContext, payload)
+            return result
+          },
+        } as Parameters<typeof createMcpTools>[0]['client'],
+        role: 'main',
+      })
+      const dispatchTool = mainTools.find(tool => tool.name === 'famlr_dispatch')
+      expect(dispatchTool).toBeDefined()
+      const mcpResult = await dispatchTool!.handler({
+        action: 'create',
+        title: 'MCP Dispatched',
+        scope: 'Via famlr_dispatch tool',
+      }) as { ok?: boolean }
+      expect(mcpResult.ok).toBe(true)
+
+      // 6. Stopped ticket still rejects attachTicketId and dispatch followup
+      engine.stopTicket(initialTicket.id, 'owner')
+      await expect(dispatchBusRpc(rpcContext, {
+        method: 'dispatch',
+        action: 'followup',
+        ticketId: initialTicket.id,
+        text: 'Cannot followup stopped ticket',
+      })).rejects.toThrow(/stopped/i)
+      engine.receive({
+        id: 'tr-reopen-3',
+        source: 'local',
+        threads: [{ source: 'local', id: 'thread-reopen' }],
+        actor: { source: 'local', id: 'owner', name: 'Owner' },
+        isOwner: true,
+        strength: 'explicit',
+        text: 'After stop',
+        externalId: 'ext-reopen-3',
+        at: '2026-11-29T07:06:00.000Z',
+        meta: {},
+      })
+      await expect(dispatchBusRpc(rpcContext, {
+        method: 'route',
+        triggerId: 'tr-reopen-3',
+        attachTicketId: initialTicket.id,
+      })).rejects.toThrow(/stopped/i)
+
+      // 7. Executor role cannot access famlr_dispatch tool or dispatch Bus RPC
+      const executorTools = createMcpTools({
+        client: {} as Parameters<typeof createMcpTools>[0]['client'],
+        role: 'executor',
+        ticketId: child.ticket.id,
+      })
+      expect(executorTools.some(tool => tool.name === 'famlr_dispatch')).toBe(false)
+      expect(isExecutorAllowedRpc({
+        method: 'dispatch',
+        action: 'create',
+        title: 'Spoof',
+        scope: 'Not allowed',
+      })).toBe(false)
+      expect(startedTickets.length).toBeGreaterThanOrEqual(2)
     }
     finally {
       store.close()

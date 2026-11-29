@@ -81,6 +81,7 @@ export const PolicyConfigSchema = z.object({
   evalTimeoutMs: z.number().int().positive().default(90_000),
   quietHours: QuietHoursSchema.optional(),
   maxWorkers: z.number().int().positive().default(3),
+  maxAutonomousHops: z.number().int().min(0).max(20).default(4),
   defaultMainDriver: z.string().min(1).default('claude'),
   defaultMainModel: z.string().min(1).optional(),
   defaultExecutorDriver: z.string().min(1).default('claude'),

@@ -8,10 +8,12 @@ import type {
   PolicyView,
   Repositories,
 } from '../domain/ports.ts'
+import type { DispatchCreateOptions, DispatchFollowupOptions } from './dispatch.ts'
 import type { DecisionOutcome } from './evals.ts'
 import type { EngineConfig, PartDependencies } from './part.ts'
 import type { ReplyRequest, ReplyResult } from './replies.ts'
 import { Assignments } from './assignments.ts'
+import { dispatchCreateTicket, dispatchFollowupTicket } from './dispatch.ts'
 import { Evals } from './evals.ts'
 import { Intake } from './intake.ts'
 import { Replies } from './replies.ts'
@@ -93,6 +95,14 @@ export class Engine {
 
   attach(ticketId: string, triggerId: string, note?: string): Ticket {
     return this.deps.repo.atomic(() => this.evals.attach(ticketId, triggerId, note))
+  }
+
+  dispatchCreate(options: DispatchCreateOptions): Ticket {
+    return this.deps.repo.atomic(() => dispatchCreateTicket(this.deps, options))
+  }
+
+  dispatchFollowup(options: DispatchFollowupOptions): Ticket {
+    return this.deps.repo.atomic(() => dispatchFollowupTicket(this.deps, this.tickets, options))
   }
 
   reply(request: ReplyRequest): ReplyResult {

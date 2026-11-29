@@ -160,7 +160,9 @@ export class Evals {
       if (ticket.ended.reason === 'stopped' || ticket.ended.byOwner === true) {
         throw new DomainError('ticketStopped', `Ticket ${ticketId} was stopped`)
       }
-      throw new DomainError('ticketEnded', `Ticket ${ticketId} has ended`)
+      if (ticket.ended.reason !== 'ready') {
+        throw new DomainError('ticketEnded', `Ticket ${ticketId} has ended`)
+      }
     }
     return trigger
   }
@@ -356,6 +358,14 @@ export class Evals {
     const trigger = this.validateAttachTarget(ticketId, triggerId)
 
     this.cancelActiveEvalForAttach(triggerId)
+
+    const existing = this.tickets.require(ticketId)
+    if (existing.ended?.reason === 'ready' || (existing.autonomousHops ?? 0) > 0) {
+      existing.ended = undefined
+      existing.autonomousHops = 0
+      existing.updatedAt = isoTime(this.deps.now())
+      this.deps.repo.tickets.save(existing)
+    }
 
     const { ticket: updated, input } = this.tickets.addInput(ticketId, {
       id: key('input', ticketId, trigger.id),

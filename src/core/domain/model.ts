@@ -243,6 +243,8 @@ export interface Ticket {
   title: string
   scope: string
   goalId?: string
+  parentTicketId?: string
+  autonomousHops?: number
   mandate?: Mandate
   origin: {
     triggerId: string

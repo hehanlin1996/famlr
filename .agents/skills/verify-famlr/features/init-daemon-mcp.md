@@ -1,13 +1,13 @@
 # Init, Daemon, and MCP
 
-Init, daemon, and MCP lets a user initialize an isolated `famlr` home directory, manage the background daemon over the Unix domain socket, inspect diagnostic traces/logs, and verify `famlr-mcp` exposes all 8 tools over stdio JSON-RPC.
+Init, daemon, and MCP lets a user initialize an isolated `famlr` home directory, manage the background daemon over the Unix domain socket, inspect diagnostic traces/logs, and verify `famlr-mcp` exposes all 9 tools over stdio JSON-RPC.
 
 ## Sub-features
 
 - `init-home` creates `wiki/` (Git-backed, including `USER.md` with `## Repositories` and `wiki/wiki/goals/.gitkeep`, with no obsolete `workflows/` dir), `famlr.config.json`, `state.db` (`policy` rev 1 + default `local`, `cron`, `telemetry`, `feishu` sources + `goals` table), and runtime directories (`logs/sources`, `runtime`, `sources`, `work`); `skillsDir` is resolved from the package's bundled `skills/` directory in prompt workspace paths.
 - `env-doctor` checks core dependencies (`node >= 24`, `node:sqlite`, `git`, `herdr`, `famlr-mcp`) and reports optional drivers (`claude`, `codex`, `agy`, `traex`, `pi`, `dsh`), `lark-cli`, and workspace/daemon status via `famlr doctor [--json]`.
 - `daemon-lifecycle` starts, reports status, restarts, stops cleanly via `famlr.lock`/`famlr.sock` (`0o600`), persists `admin`/`executor` Bus bearer tokens in `runtime/bus-auth.json` (`0o600`) across restarts (writing `admin` token to `runtime/bus.token` at `0o600`, `401`/`403` enforcement), and prunes `attachments/YYYY-MM-DD/` older than 7 days on startup.
-- `mcp-stdio` starts `famlr-mcp` (via `--home`/`--socket` CLI flags or `FAMLR_HOME`/`FAMLR_SOCKET` env vars) over stdio JSON-RPC; exposes all 8 tools to `main`/`cli`, while `FAMLR_ROLE=executor` is restricted to `famlr_report` (returning compact `{ ok, ticketId, state, ended? }`), `famlr_ack`, and `famlr_subscription` (no `unsubscribe`, `ticketId` pinned to `FAMLR_TICKET_ID`).
+- `mcp-stdio` starts `famlr-mcp` (via `--home`/`--socket` CLI flags or `FAMLR_HOME`/`FAMLR_SOCKET` env vars) over stdio JSON-RPC; exposes all 9 tools to `main`/`cli` (including `famlr_dispatch`), while `FAMLR_ROLE=executor` is restricted to `famlr_report` (returning compact `{ ok, ticketId, state, ended? }`), `famlr_ack`, and `famlr_subscription` (no `unsubscribe`, `ticketId` pinned to `FAMLR_TICKET_ID`).
 - `trace-and-logs` returns structured JSON trace records and recent daemon logs.
 
 ## How to get to it (user POV)
@@ -28,7 +28,7 @@ Preconditions:
 
 - **Run L1 smoke.** Execute `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l1 --env "$VERIFY_ENV_FILE"`. Exit code is `0` and stdout prints `SMOKE_L1_OK`.
 - **Verify daemon restart and attachment pruning.** Inspect `$EVIDENCE_DIR/l1/daemon-status-after-restart.json` (`"running": true` and live PID) and confirm `attachments/2000-01-01` was pruned while today's attachment remains.
-- **Verify MCP handshake, role isolation, and Bus auth.** Inspect `$EVIDENCE_DIR/l1/mcp-tools.jsonl` (8 tools via `famlr-mcp --home "$FAMLR_HOME"`). `smoke-l1` also verifies `famlr doctor --json`, `! -d "$FAMLR_HOME/workflows"`, `0o600` perms on `famlr.sock`/`runtime/bus.token`, `FAMLR_ROLE=executor` 3-tool isolation + `ticketId` pinning, and `401`/`403` Bus auth gates.
+- **Verify MCP handshake, role isolation, and Bus auth.** Inspect `$EVIDENCE_DIR/l1/mcp-tools.jsonl` (9 tools via `famlr-mcp --home "$FAMLR_HOME"`). `smoke-l1` also verifies `famlr doctor --json`, `! -d "$FAMLR_HOME/workflows"`, `0o600` perms on `famlr.sock`/`runtime/bus.token`, `FAMLR_ROLE=executor` 3-tool isolation + `ticketId` pinning, and `401`/`403` Bus auth gates.
 - **Verify bare-OS installer (Docker).** Run `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-docker-install` to confirm `scripts/install.sh` bootstraps Node 24, `pnpm`, `herdr`, and `famlr` shims on a clean `ubuntu:24.04` image (`DOCKER_INSTALL_VERIFY_OK`).
 - **Capture snapshot.** Run `.agents/skills/verify-famlr/scripts/verify-famlr.sh capture-evidence --env "$VERIFY_ENV_FILE"`. `$EVIDENCE_DIR/snapshot/state-summary.json` confirms `versions >= 1`, `sources >= 3`, and `goals >= 0`.
 

@@ -293,7 +293,7 @@ cmd_smoke_l1() {
       { jsonrpc: "2.0", id: 2, method: "notifications/initialized", params: {} },
       { jsonrpc: "2.0", id: 3, method: "tools/list", params: {} },
     ]);
-    if (!adminRes.stdout.includes("\"id\":1") || !adminRes.stdout.includes("\"id\":3") || !adminRes.stdout.includes("famlr_route") || !adminRes.stdout.includes("famlr_goal")) {
+    if (!adminRes.stdout.includes("\"id\":1") || !adminRes.stdout.includes("\"id\":3") || !adminRes.stdout.includes("famlr_route") || !adminRes.stdout.includes("famlr_goal") || !adminRes.stdout.includes("famlr_dispatch")) {
       throw new Error("Unexpected famlr-mcp --home output: stdout=" + adminRes.stdout + " stderr=" + adminRes.stderr);
     }
 

@@ -386,6 +386,7 @@ describe('e2e MCP, Cron, and Telemetry coverage', () => {
       'famlr_query',
       'famlr_configure',
       'famlr_goal',
+      'famlr_dispatch',
     ])
 
     const mainPipe = createMcpPipe({
@@ -432,7 +433,7 @@ describe('e2e MCP, Cron, and Telemetry coverage', () => {
 
     // tools/list
     const listed = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/list' }))
-    expect((listed.result as { tools: unknown[] }).tools).toHaveLength(8)
+    expect((listed.result as { tools: unknown[] }).tools).toHaveLength(9)
 
     // tools/call errors: missing name & unknown tool
     const missingName = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: {} }))
@@ -722,7 +723,7 @@ describe('e2e MCP, Cron, and Telemetry coverage', () => {
     mainPipe.server.close()
 
     const defaultRoleTools = createMcpTools({ client: harness.client })
-    expect(defaultRoleTools).toHaveLength(8)
+    expect(defaultRoleTools).toHaveLength(9)
     const defaultServer = new McpServer({ tools: defaultRoleTools })
     expect(defaultServer).toBeDefined()
     defaultServer.close()
