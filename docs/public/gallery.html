@@ -1,0 +1,523 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>famlr 宣传配图与界面截图画廊</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --bg: #f8fafc;
+        --card: #ffffff;
+        --text: #0f172a;
+        --muted: #475569;
+        --border: #e2e8f0;
+        --accent: #4f46e5;
+        --accent-hover: #4338ca;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        font-family:
+          -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.5;
+      }
+
+      .container {
+        max-width: 1180px;
+        margin: 0 auto;
+        padding: 28px 18px 64px;
+      }
+
+      header {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: flex-end;
+        gap: 16px;
+        margin-bottom: 28px;
+        padding-bottom: 18px;
+        border-bottom: 1px solid var(--border);
+      }
+
+      h1 {
+        margin: 0 0 6px;
+        font-size: 1.75rem;
+        letter-spacing: -0.02em;
+      }
+
+      .subtitle {
+        margin: 0;
+        color: var(--muted);
+        font-size: 0.95rem;
+      }
+
+      .nav-links {
+        display: flex;
+        gap: 10px;
+        flex-wrap: wrap;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        padding: 8px 14px;
+        border-radius: 8px;
+        font-size: 0.875rem;
+        font-weight: 600;
+        text-decoration: none;
+        cursor: pointer;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--text);
+        transition: all 0.15s ease;
+      }
+
+      .btn:hover {
+        border-color: #cbd5e1;
+        background: #f1f5f9;
+      }
+
+      .btn-primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #ffffff;
+      }
+
+      .btn-primary:hover {
+        background: var(--accent-hover);
+        border-color: var(--accent-hover);
+      }
+
+      h2 {
+        margin: 32px 0 14px;
+        font-size: 1.2rem;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .badge {
+        font-size: 0.75rem;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: #eef2ff;
+        color: var(--accent);
+        font-weight: 600;
+      }
+
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+        gap: 18px;
+      }
+
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+      }
+
+      .thumb-wrap {
+        background: #eef2f6;
+        aspect-ratio: 16 / 10;
+        overflow: hidden;
+        cursor: zoom-in;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+
+      .thumb-wrap.mobile-frame {
+        background: linear-gradient(135deg, #eef2ff 0%, #f1f5f9 100%);
+        padding: 12px;
+      }
+
+      .thumb-wrap img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+        transition: transform 0.2s ease;
+      }
+
+      .thumb-wrap.mobile-frame img {
+        width: auto;
+        max-width: 100%;
+        max-height: 100%;
+        object-fit: contain;
+        border-radius: 10px;
+        box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12);
+      }
+
+      .card:hover .thumb-wrap img {
+        transform: scale(1.02);
+      }
+
+      .card-body {
+        padding: 14px 16px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        flex: 1;
+      }
+
+      .card-title {
+        margin: 0;
+        font-size: 1rem;
+        font-weight: 700;
+      }
+
+      .card-desc {
+        margin: 0;
+        font-size: 0.86rem;
+        color: var(--muted);
+        flex: 1;
+      }
+
+      .card-actions {
+        display: flex;
+        gap: 8px;
+        margin-top: 6px;
+      }
+
+      .card-actions .btn {
+        flex: 1;
+        padding: 7px 10px;
+        font-size: 0.82rem;
+      }
+
+      .lightbox {
+        position: fixed;
+        inset: 0;
+        background: rgba(15, 23, 42, 0.86);
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        z-index: 1000;
+      }
+
+      .lightbox.open {
+        display: flex;
+      }
+
+      .lightbox-inner {
+        position: relative;
+        max-width: 94vw;
+        max-height: 92vh;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .lightbox img {
+        max-width: 92vw;
+        max-height: 82vh;
+        border-radius: 10px;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+        background: #ffffff;
+      }
+
+      .lightbox-caption {
+        color: #e2e8f0;
+        font-size: 0.9rem;
+        text-align: center;
+      }
+
+      .lightbox-close {
+        position: fixed;
+        top: 16px;
+        right: 20px;
+        background: rgba(255, 255, 255, 0.16);
+        color: #ffffff;
+        border: 1px solid rgba(255, 255, 255, 0.25);
+        border-radius: 999px;
+        width: 38px;
+        height: 38px;
+        font-size: 20px;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="container">
+      <header>
+        <div>
+          <h1>famlr 宣传配图与界面画廊</h1>
+          <p class="subtitle">点击任意图片可放大预览；手机长按或点击「下载原图」即可直接保存用于小红书 / 朋友圈。</p>
+        </div>
+        <div class="nav-links">
+          <a class="btn" href="./zh/">中文文档 Wiki</a>
+          <a class="btn" href="./">English Wiki</a>
+          <a class="btn btn-primary" href="https://github.com/hehanlin1996/famlr" target="_blank" rel="noreferrer"
+            >GitHub 仓库</a
+          >
+        </div>
+      </header>
+
+      <h2>推荐宣传组图（6 张） <span class="badge">小红书 / 朋友圈首选</span></h2>
+      <div class="grid">
+        <article class="card">
+          <div
+            class="thumb-wrap"
+            data-src="./images/hero-architecture.jpg"
+            data-title="图 1 · 主视觉封面：famlr 个人 Agent 架构"
+          >
+            <img src="./images/hero-architecture.jpg" alt="famlr 主视觉架构图" loading="lazy" />
+          </div>
+          <div class="card-body">
+            <h3 class="card-title">图 1 · 主视觉封面</h3>
+            <p class="card-desc">建议作为首图封面，直观展示 Personal Agent + 飞书 + 多终端编排核心定位。</p>
+            <div class="card-actions">
+              <a class="btn btn-primary" href="./images/hero-architecture.jpg" download="famlr-01-hero.jpg">下载原图</a>
+              <a class="btn" href="./images/hero-architecture.jpg" target="_blank" rel="noreferrer">新窗口打开</a>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div
+            class="thumb-wrap"
+            data-src="./images/concept-orchestration.jpg"
+            data-title="图 2 · Main-Worker 异步双平面架构"
+          >
+            <img src="./images/concept-orchestration.jpg" alt="Main-Worker 异步架构概念图" loading="lazy" />
+          </div>
+          <div class="card-body">
+            <h3 class="card-title">图 2 · Main-Worker 异步架构</h3>
+            <p class="card-desc">展示前台 Main 秒级直聊、后台 Worker 隔离并发、记忆全留本机与复用 Codex/Claude。</p>
+            <div class="card-actions">
+              <a class="btn btn-primary" href="./images/concept-orchestration.jpg" download="famlr-02-main-worker.jpg"
+                >下载原图</a
+              >
+              <a class="btn" href="./images/concept-orchestration.jpg" target="_blank" rel="noreferrer">新窗口打开</a>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div
+            class="thumb-wrap"
+            data-src="./images/feishu-group-collab.jpg"
+            data-title="图 3 · 飞书群直接 @famlr 派活"
+          >
+            <img src="./images/feishu-group-collab.jpg" alt="飞书群聊直接派活" loading="lazy" />
+          </div>
+          <div class="card-body">
+            <h3 class="card-title">图 3 · 飞书群里直接派活</h3>
+            <p class="card-desc">展示研发群内 @famlr 触发工单、线程内回复不刷屏的真实协同方式。</p>
+            <div class="card-actions">
+              <a class="btn btn-primary" href="./images/feishu-group-collab.jpg" download="famlr-03-feishu-group.jpg"
+                >下载原图</a
+              >
+              <a class="btn" href="./images/feishu-group-collab.jpg" target="_blank" rel="noreferrer">新窗口打开</a>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div
+            class="thumb-wrap"
+            data-src="./images/feishu-dm-workflow.jpg"
+            data-title="图 4 · 飞书私聊直答 + 异步工单闭环"
+          >
+            <img src="./images/feishu-dm-workflow.jpg" alt="飞书私聊与工单交付" loading="lazy" />
+          </div>
+          <div class="card-body">
+            <h3 class="card-title">图 4 · 私聊记忆沉淀 + 工单交付</h3>
+            <p class="card-desc">展示 OnIt 回执、记忆写入 MEMORY.md 以及异步工单完成后 DONE 闭环。</p>
+            <div class="card-actions">
+              <a class="btn btn-primary" href="./images/feishu-dm-workflow.jpg" download="famlr-04-feishu-dm.jpg"
+                >下载原图</a
+              >
+              <a class="btn" href="./images/feishu-dm-workflow.jpg" target="_blank" rel="noreferrer">新窗口打开</a>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div
+            class="thumb-wrap"
+            data-src="./images/feishu-card-approval.jpg"
+            data-title="图 5 · 飞书 Owner 专属交互审批卡片"
+          >
+            <img src="./images/feishu-card-approval.jpg" alt="飞书交互审批卡片" loading="lazy" />
+          </div>
+          <div class="card-body">
+            <h3 class="card-title">图 5 · 仅限 Owner 的审批卡片</h3>
+            <p class="card-desc">展示关键操作在飞书卡片中由 Owner 确认，安全可控。</p>
+            <div class="card-actions">
+              <a class="btn btn-primary" href="./images/feishu-card-approval.jpg" download="famlr-05-feishu-card.jpg"
+                >下载原图</a
+              >
+              <a class="btn" href="./images/feishu-card-approval.jpg" target="_blank" rel="noreferrer">新窗口打开</a>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="thumb-wrap" data-src="./images/web-board-desktop.png" data-title="图 6 · Web 端工单看板全局进度">
+            <img src="./images/web-board-desktop.png" alt="Web 工单看板截图" loading="lazy" />
+          </div>
+          <div class="card-body">
+            <h3 class="card-title">图 6 · Web 端工单看板</h3>
+            <p class="card-desc">真实 Web 控制台截图，一屏掌握所有工单状态、Worker 与执行进度。</p>
+            <div class="card-actions">
+              <a class="btn btn-primary" href="./images/web-board-desktop.png" download="famlr-06-web-board.png"
+                >下载原图</a
+              >
+              <a class="btn" href="./images/web-board-desktop.png" target="_blank" rel="noreferrer">新窗口打开</a>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <h2>更多真实产品截图（桌面端 & 移动端） <span class="badge">可按需补充</span></h2>
+      <div class="grid">
+        <article class="card">
+          <div
+            class="thumb-wrap"
+            data-src="./images/web-wiki-desktop.png"
+            data-title="本地 Git 化 Personal Wiki 知识库"
+          >
+            <img src="./images/web-wiki-desktop.png" alt="Personal Wiki 截图" loading="lazy" />
+          </div>
+          <div class="card-body">
+            <h3 class="card-title">Personal Wiki 本地记忆</h3>
+            <p class="card-desc">所有偏好、决策与长期上下文沉淀在本地 Markdown 与 Git 中。</p>
+            <div class="card-actions">
+              <a class="btn btn-primary" href="./images/web-wiki-desktop.png" download="famlr-wiki.png">下载原图</a>
+              <a class="btn" href="./images/web-wiki-desktop.png" target="_blank" rel="noreferrer">新窗口打开</a>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="thumb-wrap" data-src="./images/web-chat-desktop.png" data-title="Web 端实时对话视图">
+            <img src="./images/web-chat-desktop.png" alt="Web 对话截图" loading="lazy" />
+          </div>
+          <div class="card-body">
+            <h3 class="card-title">Web 实时对话</h3>
+            <p class="card-desc">本地 Web 控制台直接与 Main 对话并追踪工单回复流。</p>
+            <div class="card-actions">
+              <a class="btn btn-primary" href="./images/web-chat-desktop.png" download="famlr-web-chat.png">下载原图</a>
+              <a class="btn" href="./images/web-chat-desktop.png" target="_blank" rel="noreferrer">新窗口打开</a>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="thumb-wrap" data-src="./images/web-control-desktop.png" data-title="Web 控制中心与插件面板">
+            <img src="./images/web-control-desktop.png" alt="Web 控制中心截图" loading="lazy" />
+          </div>
+          <div class="card-body">
+            <h3 class="card-title">控制中心与策略治理</h3>
+            <p class="card-desc">查看目标（Goals）、策略、触发源状态与插件运行时卡片。</p>
+            <div class="card-actions">
+              <a class="btn btn-primary" href="./images/web-control-desktop.png" download="famlr-web-control.png"
+                >下载原图</a
+              >
+              <a class="btn" href="./images/web-control-desktop.png" target="_blank" rel="noreferrer">新窗口打开</a>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div
+            class="thumb-wrap mobile-frame"
+            data-src="./images/web-mobile-inbox.png"
+            data-title="移动端收件箱（375×812）"
+          >
+            <img src="./images/web-mobile-inbox.png" alt="移动端收件箱截图" loading="lazy" />
+          </div>
+          <div class="card-body">
+            <h3 class="card-title">手机端收件箱</h3>
+            <p class="card-desc">375×812 触控视口适配，外出也能轻松查看任务与触发事件。</p>
+            <div class="card-actions">
+              <a class="btn btn-primary" href="./images/web-mobile-inbox.png" download="famlr-mobile-inbox.png"
+                >下载原图</a
+              >
+              <a class="btn" href="./images/web-mobile-inbox.png" target="_blank" rel="noreferrer">新窗口打开</a>
+            </div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div
+            class="thumb-wrap mobile-frame"
+            data-src="./images/web-mobile-chat.png"
+            data-title="移动端实时对话（375×812）"
+          >
+            <img src="./images/web-mobile-chat.png" alt="移动端对话截图" loading="lazy" />
+          </div>
+          <div class="card-body">
+            <h3 class="card-title">手机端对话流</h3>
+            <p class="card-desc">移动端 SSE 实时回复流，零横向溢出。</p>
+            <div class="card-actions">
+              <a class="btn btn-primary" href="./images/web-mobile-chat.png" download="famlr-mobile-chat.png"
+                >下载原图</a
+              >
+              <a class="btn" href="./images/web-mobile-chat.png" target="_blank" rel="noreferrer">新窗口打开</a>
+            </div>
+          </div>
+        </article>
+      </div>
+    </div>
+
+    <div class="lightbox" id="lightbox" aria-hidden="true">
+      <button class="lightbox-close" id="lightboxClose" type="button" aria-label="关闭预览">×</button>
+      <div class="lightbox-inner">
+        <img id="lightboxImg" src="" alt="" />
+        <div class="lightbox-caption" id="lightboxCaption"></div>
+      </div>
+    </div>
+
+    <script>
+      const lightbox = document.getElementById('lightbox')
+      const lightboxImg = document.getElementById('lightboxImg')
+      const lightboxCaption = document.getElementById('lightboxCaption')
+      const lightboxClose = document.getElementById('lightboxClose')
+
+      function closeLightbox() {
+        lightbox.classList.remove('open')
+        lightbox.setAttribute('aria-hidden', 'true')
+        lightboxImg.src = ''
+      }
+
+      document.querySelectorAll('.thumb-wrap').forEach((element) => {
+        element.addEventListener('click', () => {
+          lightboxImg.src = element.getAttribute('data-src') || ''
+          lightboxCaption.textContent = element.getAttribute('data-title') || ''
+          lightbox.classList.add('open')
+          lightbox.setAttribute('aria-hidden', 'false')
+        })
+      })
+
+      lightboxClose.addEventListener('click', closeLightbox)
+      lightbox.addEventListener('click', (event) => {
+        if (event.target === lightbox) {
+          closeLightbox()
+        }
+      })
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape') {
+          closeLightbox()
+        }
+      })
+    </script>
+  </body>
+</html>
