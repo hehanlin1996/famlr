@@ -791,6 +791,66 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(calls.some(c => c[0] === 'pane' && c[1] === 'close')).toBe(false)
   })
 
+  it('herdrHost accepts the Codex first-run folder trust gate without arrow keys', async () => {
+    let isTrustAccepted = false
+    let enterPresses = 0
+    let downPresses = 0
+    const calls: string[][] = []
+
+    const handlers: Record<string, (sub: string[]) => { stdout: string, stderr: string, exitCode: number }> = {
+      'workspace list': () => ({ stdout: JSON.stringify({ workspaces: [{ workspace_id: 'w1', label: 'famlr' }] }), stderr: '', exitCode: 0 }),
+      'pane list': () => ({ stdout: JSON.stringify({ panes: [{ pane_id: 'w1:p1' }] }), stderr: '', exitCode: 0 }),
+      'tab create': () => ({ stdout: JSON.stringify({ root_pane: { pane_id: 'w1:p2' } }), stderr: '', exitCode: 0 }),
+      'agent get': () => isTrustAccepted
+        ? { stdout: JSON.stringify({ agent: { name: 'famlr-main', pane_id: 'w1:p2', state: 'idle' } }), stderr: '', exitCode: 0 }
+        : { stdout: '', stderr: 'not found', exitCode: 1 },
+      'agent start': () => ({ stdout: '', stderr: '{"error":{"code":"agent_not_ready","message":"blocked during startup"}}', exitCode: 1 }),
+      'agent read': () => ({
+        stdout: JSON.stringify({
+          text: 'Folder access\n/home/he/.famlr/wiki\nTrust this folder? Codex can read, edit, and run files here.\n› 1. Trust and continue\n  2. Back to Agent Command Center',
+        }),
+        stderr: '',
+        exitCode: 0,
+      }),
+      'agent send-keys': (sub) => {
+        if (sub.includes('Enter')) {
+          enterPresses += 1
+          if (enterPresses === 1) {
+            isTrustAccepted = true
+          }
+        }
+        else if (sub.includes('Down')) {
+          downPresses += 1
+        }
+        return { stdout: '{"type":"ok"}', stderr: '', exitCode: 0 }
+      },
+    }
+
+    const herdr = new HerdrHost({
+      sessionName: 'famlr',
+      defaultCwd: temporaryDirectory,
+      spawnServer: () => {},
+      exec: async (_command, arguments_) => {
+        const sub = arguments_.slice(2)
+        calls.push(sub)
+        const keyName = `${sub[0] ?? ''} ${sub[1] ?? ''}`
+        return handlers[keyName]?.(sub) ?? { stdout: '{}', stderr: '', exitCode: 0 }
+      },
+    })
+
+    const pane = await herdr.ensureAgentPane({
+      agentName: 'famlr-main',
+      kind: 'codex',
+      cwd: temporaryDirectory,
+      args: [],
+    })
+
+    expect(pane.state).toBe('idle')
+    expect(enterPresses).toBe(1)
+    expect(downPresses).toBe(0)
+    expect(calls.some(c => c[0] === 'pane' && c[1] === 'close')).toBe(false)
+  })
+
   it('agyDriver prepares args, stages workspace plugin bundle, and updates .gitignore', () => {
     const agy = new AgyDriver()
     const workspaceDirectory = path.join(temporaryDirectory, 'agy-wiki')
