@@ -1,24 +1,95 @@
+<div align="center">
+
 # famlr
+
+**Always-on Personal Agent & Task Orchestrator (BYOC)**
 
 English | [简体中文](./README.zh-CN.md) | [Documentation Wiki](https://hehanlin1996.github.io/famlr/) | [中文文档](https://hehanlin1996.github.io/famlr/zh/)
 
+![Node.js >= 24](https://img.shields.io/badge/Node.js-%3E%3D24.0.0-339933?logo=node.js&logoColor=white)
+![TypeScript](https://img.shields.io/badge/TypeScript-Strict-3178C6?logo=typescript&logoColor=white)
+![VitePress Wiki](https://img.shields.io/badge/Docs-VitePress%20Wiki-646CFF?logo=vitepress&logoColor=white)
+
+<br />
+
+<img src="./docs/public/images/hero-architecture.jpg" alt="famlr Architecture Hero" width="860" />
+
+</div>
+
 `famlr` (short for _Familiar_) is a single-user, self-hosted (BYOC) **Always-on Personal Agent & Task Orchestrator**.
 
-Instead of re-inventing a coding agent loop, `famlr` runs mature interactive coding CLIs (`claude`, `codex`, `agy`, `traex`, `pi`, `dsh`) inside persistent [`Herdr`](https://github.com/hehanlin1996/famlr) or `tmux` terminal panes behind a deterministic, SQLite-backed `Engine` microkernel, a local Unix domain socket bus, and a narrow `famlr-mcp` callback bridge (no fragile terminal screen scraping).
+Instead of re-inventing a coding agent loop, `famlr` runs mature interactive coding CLIs (`claude`, `codex`, `agy`, `traex`, `pi`, `dsh`) inside persistent `Herdr` or `tmux` terminal panes behind a deterministic, SQLite-backed `Engine` microkernel, a local Unix domain socket bus, and a narrow `famlr-mcp` callback bridge (no fragile terminal screen scraping).
+
+---
+
+## How It Works
+
+<div align="center">
+  <img src="./docs/public/images/concept-orchestration.jpg" alt="famlr Split-Plane Orchestration" width="820" />
+</div>
+
+- **Deterministic Control Plane (`famlr daemon`)** — Ingests events from `local`, `cron`, `feishu`, `telemetry`, and custom probe sources; deduplicates triggers in SQLite WAL (`state.db`); enforces policy & approval gates; and guarantees durable outbox & effects delivery.
+- **Intelligent Execution Plane (`Herdr` / `tmux` × Coding CLI × `famlr-mcp`)** — Keeps a foreground `famlr-main` router responsive for instant Q&A and memory updates while dispatching multi-step tasks as isolated `Ticket`s to `worker-<ticket-id>` workspaces (`work/<ticket-id>-<slug>`).
+
+---
+
+## Web Console & Mobile Showcase
+
+`famlr` ships with a built-in React + Vite dashboard (`famlr start` / `famlr web`) featuring real-time SSE updates, Personal Wiki editing, plugin-contributed control panels, and a mobile-ready layout.
+
+### Desktop Console
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/public/images/web-board-desktop.png" alt="Ticket Board" /><br />
+      <sub><strong>Ticket Board</strong> — Kanban & list views across ticket states</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/public/images/web-chat-desktop.png" alt="Local Chat" /><br />
+      <sub><strong>Continuous Chat</strong> — Direct Q&A and ticket follow-ups</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/public/images/web-wiki-desktop.png" alt="Personal Wiki" /><br />
+      <sub><strong>Personal Wiki</strong> — Git-backed identity & memory files</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/public/images/web-control-desktop.png" alt="Control Center" /><br />
+      <sub><strong>Control Center</strong> — Policy, sources, and plugin panels</sub>
+    </td>
+  </tr>
+</table>
+
+### Mobile Viewport (`375×812`)
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="./docs/public/images/web-mobile-inbox.png" alt="Mobile Inbox" width="260" /><br />
+      <sub><strong>Mobile Inbox</strong> — Triage triggers and active tickets on the go</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="./docs/public/images/web-mobile-chat.png" alt="Mobile Chat" width="260" /><br />
+      <sub><strong>Mobile Chat</strong> — Real-time SSE replies in a touch-friendly view</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
 ## Key Features
 
-- **Continuous Chat & Git-Backed Personal Wiki**: Chat via Feishu or local CLI with persistent context. Quick questions and preferences reply directly without creating tickets and are persisted in `wiki/` (`IDENTITY.md`, `USER.md`, `MEMORY.md`, `memory/`, `wiki/`).
-- **Non-Blocking Background Tickets**: Multi-step engineering or research tasks are accepted as `Ticket`s and dispatched to isolated `worker-<ticket-id>` workspaces (`work/<ticket-id>-<slug>`), while the foreground `famlr-main` session stays responsive for concurrent chat, follow-ups, or cancellation.
-- **Multi-Driver & Multi-Terminal Orchestration (`v0.4`–`v0.6`)**: `famlr-main` can route each ticket to `claude`, `codex`, `agy`, `traex`, `pi`, or `dsh` (with optional `model`), backed by per-driver `executorDrivers` policy, host `PATH` detection, and pluggable `HerdrHost` (`herdr`) or `TmuxHost` (`tmux`) backends.
-- **Dual-Layer Config & ESM Plugin System (`v0.6`)**: Static infrastructure lives in `$FAMLR_HOME/famlr.config.json` (with `FAMLR_*` env overrides), while runtime governance lives in SQLite `policy` with hot-reload & rollback. In-process ESM plugins (`~/.famlr/plugins/*/index.{js,mjs}`) can register sources, drivers, terminal hosts, alert channels, and declarative `webPanels`.
-- **Web Dashboard & Live Herdr Terminals (`v0.6`)**: React + Vite local dashboard (`famlr web` / `famlr start`) with Kanban/List Board, Inbox, Goals, Chat, Wiki editor, Control + Plugin Panels, Logs, and real-time **Herdr Terminals** over SSE `pane-delta` streaming with a default **Read-Only Lock**.
-- **Proactive Heartbeat, Tiered Source CRUD & Telemetry Watchdog (`v0.6`)**: Ships with `local`, `cron` (including a 30m `proactive-heartbeat` with quiet hours & silent upkeep), `feishu`, and a built-in `telemetry` watchdog source (`famlr internal source-telemetry`) that inspects dead effects, failed outbox, source errors/staleness, stuck tickets, and daemon logs. Source creation/deletion is governed by `policy.sourceCrudApproval` (default `require_approval`), and `.agents/skills/famlr-self-iterate` provides a closed-loop PR-gated self-iteration workflow with auto-rollback.
+- **Continuous Chat & Git-Backed Personal Wiki**: Chat via Feishu, Web Console, or local CLI with persistent context. Quick questions and preferences reply directly without creating tickets and persist in `wiki/` (`IDENTITY.md`, `USER.md`, `MEMORY.md`, `memory/`, `wiki/`).
+- **Non-Blocking Background Tickets**: Multi-step engineering or research tasks run as `Ticket`s in isolated `worker-<ticket-id>` workspaces (`work/<ticket-id>-<slug>`), while `famlr-main` stays responsive for concurrent chat, follow-ups, or cancellation.
+- **Multi-Driver & Multi-Terminal Orchestration**: Route each ticket to `claude`, `codex`, `agy`, `traex`, `pi`, or `dsh` (with optional `model`), backed by per-driver `executorDrivers` policy, host `PATH` detection, and pluggable `HerdrHost` (`herdr`) or `TmuxHost` (`tmux`) backends.
+- **Dual-Layer Config & ESM Plugin System**: Static infrastructure lives in `$FAMLR_HOME/famlr.config.json` (with `FAMLR_*` env overrides), while runtime governance lives in SQLite `policy` with hot-reload & rollback. ESM plugins can register sources, prompt contributions, and `webPanels`.
+- **Web Dashboard & Live Terminals**: Built-in Web Console with Board, Inbox, Goals, Chat, Wiki, Control + Plugin Panels, Logs, and live terminal panes over SSE with a default **Read-Only Lock**.
+- **Proactive Heartbeat, Tiered Source CRUD & Telemetry Watchdog**: Built-in `local`, `cron` (30m heartbeat with quiet hours), `feishu`, and `telemetry` watchdog sources, plus a PR-gated self-iteration workflow with automatic rollback.
 - **Feishu Integration**: Long-connection event ingestion via `lark-cli`, threaded replies, `OnIt`/`DONE` emoji reactions, owner-only interactive cards, and group chat admission control.
-- **Crash & Restart Recovery**: System state, deduplicated triggers, subscriptions, durable outbox, and effects queue live in SQLite WAL (`state.db`). Restarting `famlr` reconciles live `Herdr` panes without killing active agents, and `famlr attach` lets you inspect or take over any pane live.
-- **Observability**: Built-in `famlr trace` (`--json`), `famlr logs`, and structured lifecycle logging across daemon, supervisor, and sources.
+- **Crash & Restart Recovery**: State, deduplicated triggers, subscriptions, durable outbox, and effects live in SQLite WAL (`state.db`). Restarting `famlr` reconciles live `Herdr` panes without killing active agents, and `famlr attach` lets you inspect or take over any pane live.
+- **Full Observability**: Built-in `famlr trace` (`--json`), `famlr logs`, and structured lifecycle logging across daemon, supervisor, and sources.
 
 ---
 
@@ -27,10 +98,10 @@ Instead of re-inventing a coding agent loop, `famlr` runs mature interactive cod
 ```mermaid
 flowchart TB
   subgraph L1["1. External Sources (SourceSupervisor)"]
-    S_Local["local (CLI)"]
+    S_Local["local (CLI / Web)"]
     S_Feishu["feishu (lark-cli)"]
     S_Cron["cron (Schedule / Heartbeat)"]
-    S_Custom["custom probes"]
+    S_Custom["telemetry & custom probes"]
   end
 
   subgraph L2["2. Deterministic Control Plane (famlr daemon)"]
@@ -39,16 +110,16 @@ flowchart TB
     Effects["Durable Effects & Outbox"]
   end
 
-  subgraph L3["3. Agent Plane (HerdrHost × AgentDriver × CallbackBridge)"]
-    Herdr["Herdr Session (herdr --session famlr)"]
-    Main["famlr-main (Claude / Codex / Agy)"]
+  subgraph L3["3. Agent Plane (TerminalHost × AgentDriver × CallbackBridge)"]
+    Herdr["Terminal Session (herdr / tmux)"]
+    Main["famlr-main (Router Agent)"]
     Exec["worker-<ticketId> (Isolated Workspaces)"]
     Bridge["famlr-mcp + Stop/Notify Hooks"]
   end
 
   subgraph L4["4. Storage & Memory (~/.famlr)"]
     DB[("state.db (SQLite WAL)")]
-    FS["wiki/ (Git) · work/ · sources/ · workflows/"]
+    FS["wiki/ (Git) · work/ · sources/ · runtime/"]
   end
 
   S_Local & S_Feishu & S_Cron & S_Custom <-->|"Triggers / Outbox"| API
@@ -92,7 +163,7 @@ famlr doctor
 ### Manual / From Source
 
 ```bash
-# 1. Install dependencies and build dist/cli/main.js & dist/mcp/bin.js
+# 1. Install dependencies and build dist/ & dist/web/
 pnpm install
 pnpm build
 
@@ -120,29 +191,23 @@ node dist/cli/main.js attach main
 
 ## CLI & Environment Variables
 
-| Command                                                                                         | Description                                                   |
-| ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------- |
-| `famlr init [--owner-open-id <ou_xxx>] [--enable-feishu] [--lark-profile <profile>]`            | Initialize home directory, Git-backed `wiki/`, and `state.db` |
-| `famlr doctor [--json]`                                                                         | Check core runtime dependencies, agent drivers, and daemon    |
-| `famlr start [--host <addr>] [--port <port>] [--no-web]`                                        | Start `daemon` and `web` in background                        |
-| `famlr stop`                                                                                    | Stop `web` and `daemon`                                       |
-| `famlr restart [--host <addr>] [--port <port>] [--no-web]`                                      | Restart `daemon` and `web` (preserving prior host/port)       |
-| `famlr status`                                                                                  | Show unified `daemon` and `web` status                        |
-| `famlr daemon <start [--foreground] \| stop \| restart \| status>`                              | Manage the `famlr` daemon process                             |
-| `famlr send "<message>" [--thread <id>] [--wait \| --no-wait] [--timeout <ms>]`                 | Send a local trigger and optionally wait for replies          |
-| `famlr tickets [list \| show <id> \| stop <id> \| retry <id>]`                                  | Inspect or control background tickets                         |
-| `famlr sources [list \| show <id> \| logs <id> \| enable <id> \| disable <id>]`                 | Manage event sources                                          |
-| `famlr policy [show \| pause \| resume \| history \| rollback <rev>]`                           | View, pause/resume, or roll back policy revisions             |
-| `famlr trace [<id>] [--limit <n>] [--json]`                                                     | Inspect evaluation, ticket, and driver trace timeline         |
-| `famlr logs [<target>] [--lines <n>] [-f \| --follow]`                                          | View daemon or source logs                                    |
-| `famlr web [start [--foreground] \| stop \| restart \| status] [--host <addr>] [--port <port>]` | Manage local Web Dashboard (`http://127.0.0.1:4310`)          |
-| `famlr attach [main \| <ticket-id>]`                                                            | Attach interactively to a running `Herdr` agent pane          |
+| Command                                                               | Description                                                   |
+| :-------------------------------------------------------------------- | :------------------------------------------------------------ |
+| `famlr init [--owner-open-id <ou_xxx>] [--enable-feishu]`             | Initialize home directory, Git-backed `wiki/`, and `state.db` |
+| `famlr doctor [--json]`                                               | Check runtime dependencies, agent drivers, and daemon status  |
+| `famlr start [--host <addr>] [--port <port>] [--no-web]`              | Start `daemon` and `web` in background                        |
+| `famlr stop` / `famlr restart` / `famlr status`                       | Stop, restart, or inspect unified `daemon` and `web` status   |
+| `famlr send "<message>" [--thread <id>]`                              | Send a local trigger and optionally wait for replies          |
+| `famlr tickets [list \| show <id> \| stop <id> \| retry <id>]`        | Inspect or control background tickets                         |
+| `famlr goals [list \| create \| pause \| resume \| achieve]`          | Manage long-running goals                                     |
+| `famlr sources [list \| show <id> \| logs <id> \| enable \| disable]` | Manage event sources                                          |
+| `famlr policy [show \| pause \| resume \| history \| rollback <rev>]` | View, pause/resume, or roll back policy revisions             |
+| `famlr trace [<id>] [--limit <n>] [--json]`                           | Inspect evaluation, ticket, and driver trace timeline         |
+| `famlr logs [<target>] [--lines <n>] [-f \| --follow]`                | View daemon or source logs                                    |
+| `famlr web [start \| stop \| restart \| status]`                      | Manage local Web Dashboard                                    |
+| `famlr attach [main \| <ticket-id>]`                                  | Attach interactively to a running agent terminal pane         |
 
-Environment variables:
-
-- `FAMLR_HOME`: Override the default data directory (`~/.famlr`).
-- `FAMLR_SOCKET`: Override the Unix socket path (`$FAMLR_HOME/famlr.sock`).
-- `FAMLR_HERDR_SESSION`: Override the `Herdr` session name (default `famlr`), useful for running isolated test/verification instances side by side.
+Key environment variables: `FAMLR_HOME` (data directory, default `~/.famlr`), `FAMLR_SOCKET` (Unix socket override), `FAMLR_HERDR_SESSION` (isolated `Herdr` session name), `FAMLR_TERMINAL_HOST`, `FAMLR_DEFAULT_DRIVER`, `FAMLR_ALLOW_TERMINAL_INPUT`. See the [CLI & Env Reference](https://hehanlin1996.github.io/famlr/reference/cli-and-env) for full details.
 
 ---
 
@@ -165,24 +230,29 @@ Environment variables:
 
 ---
 
-## Development & Verification
+## Documentation Wiki
 
-```bash
-pnpm lint       # ESLint (--max-warnings=0)
-pnpm typecheck  # TypeScript check (tsc --noEmit)
-pnpm test       # Vitest suite
-pnpm check      # typecheck + test
-pnpm build      # Build dist/cli/main.js and dist/mcp/bin.js via tsdown
-```
+Full bilingual documentation is hosted on GitHub Pages at **[hehanlin1996.github.io/famlr](https://hehanlin1996.github.io/famlr/)** ([中文版](https://hehanlin1996.github.io/famlr/zh/)):
 
-For isolated end-to-end verification of compiled artifacts (`dist/`), Unix socket bus, `famlr-mcp`, `Herdr`, and `source-feishu` without touching `~/.famlr`, see [`.agents/skills/verify-famlr/SKILL.md`](./.agents/skills/verify-famlr/SKILL.md).
+| Section          | Topics                                                                                                  | Link                                                                         |
+| :--------------- | :------------------------------------------------------------------------------------------------------ | :--------------------------------------------------------------------------- |
+| **User Guide**   | Getting Started, Core Concepts, CLI, Web Console, Sources, Configuration, Operations                    | [Guide](https://hehanlin1996.github.io/famlr/guide/getting-started)          |
+| **Architecture** | System Overview, Data Flow, Security & Isolation, Drivers & Terminals                                   | [Architecture](https://hehanlin1996.github.io/famlr/architecture/overview)   |
+| **Modules**      | `core/` & `store/`, `daemon/` & `bus/` & `mcp/`, `agent/` & `sources/`, `web/` & `config/` & `plugins/` | [Modules](https://hehanlin1996.github.io/famlr/modules/)                     |
+| **Development**  | Contributing, Plugin SDK, Testing & Verification, Self-Iteration Workflow                               | [Development](https://hehanlin1996.github.io/famlr/development/contributing) |
+| **Reference**    | CLI Commands & Environment Variables, `famlr-mcp` Tools & Web HTTP/SSE API                              | [Reference](https://hehanlin1996.github.io/famlr/reference/cli-and-env)      |
 
 ---
 
-## Design Docs
+## Development & Verification
 
-- [v0.1 Architecture & Core Design](./docs/superpowers/specs/2026-11-26-famlr-personal-agent-design.md)
-- [v0.2 Group Chat & DSH Routing](./docs/superpowers/specs/2026-11-27-famlr-v0.2-group-chat-and-dsh-routing-design.md)
-- [v0.3 Context, Reactions, Trace & Wiki](./docs/superpowers/specs/2026-11-27-famlr-v0.3-context-reactions-trace-wiki-design.md)
-- [v0.4 Dynamic Worker Driver Selection](./docs/superpowers/specs/2026-11-28-famlr-v0.4-dynamic-worker-driver-design.md)
-- [v0.6 Platform & Autonomy Design](./docs/superpowers/specs/2026-11-28-famlr-v0.6-platform-and-autonomy-design.md)
+```bash
+pnpm build      # Build TypeScript backend (dist/) and Web frontend (dist/web/)
+pnpm lint       # ESLint (--max-warnings=0) + structure/privacy/UX guardrails
+pnpm typecheck  # TypeScript check (tsc --noEmit)
+pnpm test       # Vitest unit & integration suite
+pnpm check      # typecheck + lint + test
+pnpm docs:build # Build the VitePress Wiki static site (dist/docs/)
+```
+
+For isolated end-to-end verification of compiled artifacts (`dist/`), Unix socket bus, `famlr-mcp`, `Herdr`, and `source-feishu` without touching `~/.famlr`, see [`.agents/skills/verify-famlr/SKILL.md`](./.agents/skills/verify-famlr/SKILL.md).
