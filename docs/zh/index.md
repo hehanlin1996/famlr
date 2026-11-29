@@ -40,6 +40,12 @@ features:
     details: 基于 SQLite WAL、持久化 Outbox、0600 Unix Socket 总线与 Herdr / tmux 双终端宿主，断线重启不丢现场，支持 ESM 插件扩展。
 ---
 
+## 产品宣传视频
+
+<video controls playsinline preload="metadata" poster="/images/hero-architecture.jpg" style="width: 100%; border-radius: 12px; box-shadow: 0 12px 32px rgba(15, 23, 42, 0.14);">
+  <source src="/videos/famlr-promo.mp4" type="video/mp4" />
+</video>
+
 ## 核心优势与解决的痛点
 
 一直想要一个 **真正属于自己的 Personal Agent** —— 不是云端黑盒聊天框，而是 24 小时跑在自己机器上、懂你习惯、能替你长期推进事情的随身伙伴：

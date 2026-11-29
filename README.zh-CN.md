@@ -14,6 +14,12 @@
 
 <img src="./docs/public/images/hero-architecture.jpg" alt="famlr 架构主视觉" width="860" />
 
+<p>
+  <a href="https://hehanlin1996.github.io/famlr/zh/#产品宣传视频"><strong>点击观看 1080p 产品宣传视频（Wiki 首页在线播放）</strong></a>
+  ·
+  <a href="https://hehanlin1996.github.io/famlr/videos/famlr-promo.mp4">MP4 直链下载</a>
+</p>
+
 </div>
 
 `famlr`（取意 _Familiar_，随身伙伴）是一个 **真正属于自己的 Personal Agent** —— 不是云端黑盒聊天框，而是 **24 小时跑在自己机器上、懂你习惯、能替你长期推进事情的随身伙伴**。
