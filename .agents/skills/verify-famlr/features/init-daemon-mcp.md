@@ -4,8 +4,8 @@ Init, daemon, and MCP lets a user initialize an isolated `famlr` home directory,
 
 ## Sub-features
 
-- `init-home` creates `wiki/` (Git-backed, including `USER.md` with `## Repositories` and `wiki/wiki/goals/.gitkeep`, with no obsolete `workflows/` dir), `state.db` (`policy` rev 1 + default `sources` + `goals` table), and runtime directories (`skillsDir` surfaced in prompt workspace paths).
-- `env-doctor` checks core dependencies (`node >= 24`, `node:sqlite`, `git`, `herdr`, `famlr-mcp`) and reports optional drivers (`claude`, `codex`, `agy`), `lark-cli`, and workspace/daemon status via `famlr doctor [--json]`.
+- `init-home` creates `wiki/` (Git-backed, including `USER.md` with `## Repositories` and `wiki/wiki/goals/.gitkeep`, with no obsolete `workflows/` dir), `famlr.config.json`, `state.db` (`policy` rev 1 + default `local`, `cron`, `telemetry`, `feishu` sources + `goals` table), and runtime directories (`logs/sources`, `runtime`, `sources`, `work`); `skillsDir` is resolved from the package's bundled `skills/` directory in prompt workspace paths.
+- `env-doctor` checks core dependencies (`node >= 24`, `node:sqlite`, `git`, `herdr`, `famlr-mcp`) and reports optional drivers (`claude`, `codex`, `agy`, `traex`, `pi`, `dsh`), `lark-cli`, and workspace/daemon status via `famlr doctor [--json]`.
 - `daemon-lifecycle` starts, reports status, restarts, stops cleanly via `famlr.lock`/`famlr.sock` (`0o600`), persists `admin`/`executor` Bus bearer tokens in `runtime/bus-auth.json` (`0o600`) across restarts (writing `admin` token to `runtime/bus.token` at `0o600`, `401`/`403` enforcement), and prunes `attachments/YYYY-MM-DD/` older than 7 days on startup.
 - `mcp-stdio` starts `famlr-mcp` (via `--home`/`--socket` CLI flags or `FAMLR_HOME`/`FAMLR_SOCKET` env vars) over stdio JSON-RPC; exposes all 8 tools to `main`/`cli`, while `FAMLR_ROLE=executor` is restricted to `famlr_report` (returning compact `{ ok, ticketId, state, ended? }`), `famlr_ack`, and `famlr_subscription` (no `unsubscribe`, `ticketId` pinned to `FAMLR_TICKET_ID`).
 - `trace-and-logs` returns structured JSON trace records and recent daemon logs.
