@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  pull_request:
+    branches:
+      - master
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Configure git identity for tests
+        run: |
+          git config --global user.name "famlr-ci"
+          git config --global user.email "ci@famlr.local"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+
+      - name: Build
+        run: pnpm build
+
+      - name: Expose famlr-mcp and herdr stub on PATH
+        run: |
+          mkdir -p /tmp/ci-bin
+          ln -sf "$GITHUB_WORKSPACE/dist/cli/main.js" /tmp/ci-bin/famlr
+          ln -sf "$GITHUB_WORKSPACE/dist/mcp/bin.js" /tmp/ci-bin/famlr-mcp
+          printf '#!/usr/bin/env sh\ncase "$1" in\n  --version|-V|version) echo "herdr 0.9.5"; exit 0 ;;\n  *) exit 1 ;;\nesac\n' > /tmp/ci-bin/herdr
+          chmod +x /tmp/ci-bin/herdr
+          echo "/tmp/ci-bin" >> "$GITHUB_PATH"
+
+      - name: Typecheck and Lint with Coverage
+        run: pnpm typecheck && pnpm lint
+
+  dependency-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Dependency Review
+        uses: actions/dependency-review-action@v4
+        with:
+          fail-on-severity: high

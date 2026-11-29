@@ -465,32 +465,57 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
       }
       expect(launchedDrivers).toEqual(['traex', 'pi', 'dsh'])
 
-      fs.writeFileSync(path.join(famlrHome, 'famlr.config.json'), JSON.stringify({ terminalHost: 'tmux' }), 'utf8')
-      const tmuxTicketDetail = await getTicketDetail({
-        client: {
-          rpc: async (payload: { target?: string }) => {
-            await Promise.resolve()
-            if (payload.target === 'trace') {
-              return { traces: [] }
-            }
-            return {
-              id: 'tkt_tmux_1',
-              slug: 'tmux-1',
-              title: 'Tmux ticket',
-              scope: 'scope',
-              origin: { triggerId: 'tr', triggerIds: ['tr'] },
-              channels: [],
-              inputs: [],
-              undelivered: [],
-              assignments: [],
-              createdAt: '2026-11-29T06:00:00.000Z',
-              updatedAt: '2026-11-29T06:00:00.000Z',
-            }
-          },
-        } as unknown as Parameters<typeof getTicketDetail>[0]['client'],
-        famlrHome,
-      }, 'tkt_tmux_1')
-      expect(tmuxTicketDetail.terminal).toBeNull()
+      const tmuxBinDirectory = makeTemporaryDirectory('famlr-e2e-tmux-bin-')
+      const fakeTmuxPath = path.join(tmuxBinDirectory, 'tmux')
+      fs.writeFileSync(
+        fakeTmuxPath,
+        [
+          '#!/usr/bin/env sh',
+          'if [ "$1" = "list-panes" ]; then',
+          String.raw`  printf "%s\t%s\t%s\t%s\t0\n" "%9" "worker-tkt_tmux_1" "/tmp" "tmux"`,
+          '  exit 0',
+          'fi',
+          'if [ "$1" = "capture-pane" ]; then',
+          String.raw`  printf "tmux-snapshot\n"`,
+          '  exit 0',
+          'fi',
+          'exit 0',
+        ].join('\n'),
+        { mode: 0o755 },
+      )
+      const previousPath = process.env.PATH ?? ''
+      process.env.PATH = `${tmuxBinDirectory}:${previousPath}`
+      try {
+        fs.writeFileSync(path.join(famlrHome, 'famlr.config.json'), JSON.stringify({ terminalHost: 'tmux' }), 'utf8')
+        const tmuxTicketDetail = await getTicketDetail({
+          client: {
+            rpc: async (payload: { target?: string }) => {
+              await Promise.resolve()
+              if (payload.target === 'trace') {
+                return { traces: [] }
+              }
+              return {
+                id: 'tkt_tmux_1',
+                slug: 'tmux-1',
+                title: 'Tmux ticket',
+                scope: 'scope',
+                origin: { triggerId: 'tr', triggerIds: ['tr'] },
+                channels: [],
+                inputs: [],
+                undelivered: [],
+                assignments: [],
+                createdAt: '2026-11-29T06:00:00.000Z',
+                updatedAt: '2026-11-29T06:00:00.000Z',
+              }
+            },
+          } as unknown as Parameters<typeof getTicketDetail>[0]['client'],
+          famlrHome,
+        }, 'tkt_tmux_1')
+        expect(tmuxTicketDetail.terminal).toBe('tmux-snapshot\n')
+      }
+      finally {
+        process.env.PATH = previousPath
+      }
     }
     finally {
       store.close()
