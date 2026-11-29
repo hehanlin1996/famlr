@@ -45,12 +45,22 @@ const AckArgumentsSchema = z.object({
   text: z.string(),
 })
 
+const ReportTicketRequestSchema = z.object({
+  title: z.string().min(1),
+  scope: z.string().min(1),
+  driver: z.string().optional(),
+  model: z.string().optional(),
+  reason: z.string().optional(),
+})
+
 const ReportArgumentsSchema = z.object({
   ticketId: z.string().min(1).optional(),
   state: z.enum(['progress', 'waiting', 'attention', 'ready', 'blocked', 'failed', 'dropped']),
   summary: z.string().default(''),
   question: z.string().optional(),
   silent: z.boolean().optional(),
+  notify: z.boolean().optional(),
+  requestTicket: ReportTicketRequestSchema.optional(),
   at: z.string().optional(),
 })
 
@@ -222,6 +232,8 @@ function createTicketActionTools(
             summary: arguments_.summary,
             question: arguments_.question,
             ...(arguments_.silent !== undefined && { silent: arguments_.silent }),
+            ...(arguments_.notify !== undefined && { notify: arguments_.notify }),
+            ...(arguments_.requestTicket !== undefined && { requestTicket: arguments_.requestTicket }),
             at: arguments_.at ?? new Date().toISOString(),
           },
         })

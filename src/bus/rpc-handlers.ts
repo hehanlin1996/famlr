@@ -212,9 +212,10 @@ function configurePolicy(context: BusRpcContext, request: Extract<RpcRequest, { 
     throw new HttpError(400, 'badRequest', 'policy is required')
   }
   const { store } = context
-  const current = store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
-  const merged = mergePolicyConfig(current, request.policy)
-  const version = store.policyVersions.save(merged, request.actor ?? 'rpc')
+  const nextPolicy = request.replace === true
+    ? PolicyConfigSchema.parse(request.policy)
+    : mergePolicyConfig(store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({}), request.policy)
+  const version = store.policyVersions.save(nextPolicy, request.actor ?? 'rpc')
   context.onPolicyOrSourcesChanged?.()
   return version
 }

@@ -63,6 +63,7 @@ export async function policyRollback(famlrHome: string, revision: number): Promi
     method: 'configure',
     target: 'policy',
     policy: target.value,
+    replace: true,
     actor: `cli:rollback:${revision}`,
   })
   if (rpcResponse)

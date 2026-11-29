@@ -23,9 +23,9 @@ import {
   updatePolicy,
 } from './api-control.ts'
 import {
-  listHerdrPanes,
-  sendHerdrPaneInput,
-  subscribeHerdrPaneStream,
+  listHostSessions,
+  sendHostSessionInput,
+  subscribeHostSessionStream,
 } from './api-herdr.ts'
 import {
   buildOverview,
@@ -377,25 +377,25 @@ async function handleOverviewOrPluginGet(
   return undefined
 }
 
-async function handleHerdrRoute(
+async function handleHostRoute(
   context: RouteContext,
   pathname: string,
   request: http.IncomingMessage,
 ): Promise<unknown> {
   const method = request.method ?? 'GET'
-  if (method === 'GET' && pathname === '/api/herdr/panes') {
-    return listHerdrPanes(context.famlrHome, context.herdrSession)
+  if (method === 'GET' && (pathname === '/api/hosts/sessions' || pathname === '/api/herdr/panes')) {
+    return listHostSessions(context.famlrHome, context.herdrSession)
   }
-  const inputMatch = /^\/api\/herdr\/panes\/([^/]+)\/input$/.exec(pathname)
+  const inputMatch = /^\/api\/(?:hosts\/sessions|herdr\/panes)\/([^/]+)\/input$/.exec(pathname)
   if (inputMatch && method === 'POST') {
-    return sendHerdrPaneInput({
+    return sendHostSessionInput({
       famlrHome: context.famlrHome,
       herdrSession: context.herdrSession,
-      paneId: decodeURIComponent(inputMatch[1]),
+      sessionId: decodeURIComponent(inputMatch[1]),
       body: await readJsonBody(request),
     })
   }
-  throw new ApiError(404, 'notFound', `Unknown herdr endpoint: ${method} ${pathname}`)
+  throw new ApiError(404, 'notFound', `Unknown host endpoint: ${method} ${pathname}`)
 }
 
 async function handleApiRequest(
@@ -410,8 +410,8 @@ async function handleApiRequest(
   if (direct !== undefined) {
     return direct
   }
-  if (pathname.startsWith('/api/herdr/')) {
-    return handleHerdrRoute(context, pathname, request)
+  if (pathname.startsWith('/api/hosts/') || pathname.startsWith('/api/herdr/')) {
+    return handleHostRoute(context, pathname, request)
   }
   if (pathname === API_TICKETS_PATH || pathname.startsWith(API_TICKETS_PREFIX)) {
     return handleTicketRoute(context, pathname, request)
@@ -445,10 +445,11 @@ function isSseRouteHandled(options: {
     subscribeSseEvents({ client: context.client, sseHub }, request, response)
     return true
   }
-  const streamMatch = /^\/api\/herdr\/panes\/([^/]+)\/stream$/.exec(pathname)
+  const streamMatch = /^\/api\/(?:hosts\/sessions|herdr\/panes)\/([^/]+)\/stream$/.exec(pathname)
   if (streamMatch) {
-    subscribeHerdrPaneStream({
-      paneId: decodeURIComponent(streamMatch[1]),
+    subscribeHostSessionStream({
+      famlrHome: context.famlrHome,
+      sessionId: decodeURIComponent(streamMatch[1]),
       herdrSession,
       request,
       response,
@@ -530,9 +531,8 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       }
     }
     sseHub.clients.clear()
-    await new Promise<void>((resolve, reject) => {
-      server.close(error => (error ? reject(error) : resolve()))
-    })
+    server.closeAllConnections()
+    await new Promise<void>((resolve, reject) => server.close(error => (error ? reject(error) : resolve())))
   }
 
   return { server, host, port: address.port, url, close }

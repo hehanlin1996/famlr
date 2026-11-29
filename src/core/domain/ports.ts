@@ -106,7 +106,16 @@ export type DomainEvent
     | { type: 'ticket.updated', ticketId: string, at: string }
     | { type: 'ticket.ended', ticketId: string, reason: NonNullable<Ticket['ended']>['reason'], at: string }
     | { type: 'assignment.started', ticketId: string, assignmentId: string, at: string }
-    | { type: 'assignment.reported', ticketId: string, assignmentId: string, state: ReportState, silent?: boolean, at: string }
+    | {
+      type: 'assignment.reported'
+      ticketId: string
+      assignmentId: string
+      state: ReportState
+      silent?: boolean
+      notify?: boolean
+      requestTicket?: import('./model.ts').WorkerTicketRequest
+      at: string
+    }
     | { type: 'goal.auto_paused', goalId: string, slug: string, consecutiveFailures: number, ticketId: string, at: string }
     | { type: 'reply.enqueued', idempotencyKey: string, ticketId?: string, kind: OutboundMessage['kind'], at: string }
 

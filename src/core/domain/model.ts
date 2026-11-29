@@ -151,11 +151,21 @@ export type ReportState
     | 'failed'
     | 'dropped'
 
+export interface WorkerTicketRequest {
+  title: string
+  scope: string
+  driver?: string
+  model?: string
+  reason?: string
+}
+
 export interface WorkerReport {
   state: ReportState
   summary: string
   question?: string
   silent?: boolean
+  notify?: boolean
+  requestTicket?: WorkerTicketRequest
   at: string
 }
 

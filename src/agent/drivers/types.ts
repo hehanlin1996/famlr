@@ -4,6 +4,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { DriverKindValue } from '../../shared/constants.ts'
 import { resolveExecutable } from '../../shared/runtime.ts'
+import { projectRuntimeSkills } from './skill-injection.ts'
 
 export type DriverKind = 'claude' | 'codex' | 'agy' | 'traex' | 'pi' | 'dsh'
 
@@ -155,8 +156,14 @@ function buildAgentEnvironment(context: DriverLaunchContext): Record<string, str
 export function writeCommonRuntimeFiles(
   context: DriverLaunchContext,
   hooksPayload: unknown,
+  driverKind?: DriverKind,
 ): { mcpConfigPath: string, promptPath: string, hooksPath: string, env: Record<string, string> } {
   fs.mkdirSync(context.runtimeDir, { recursive: true })
+  projectRuntimeSkills({
+    cwd: context.cwd,
+    famlrHome: context.famlrHome,
+    driverKind,
+  })
   const environment = buildAgentEnvironment(context)
   const mcpCommand = context.mcpCommand ?? 'famlr-mcp'
   const mcpArguments = context.mcpArgs ?? []

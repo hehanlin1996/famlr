@@ -62,7 +62,7 @@ export const DEFAULT_PROACTIVE_HEARTBEAT_PROMPT = [
   'Proactive Heartbeat Check:',
   '1. Review active Goals (`famlr_goal({ action: "list" })`) for stalled progress and open Tickets (`famlr_query({ target: "tickets" })`) for long-blocked or waiting items.',
   '2. Check whether any scheduled reminders or Wiki/Memory upkeep items need attention.',
-  '3. If nothing requires action or owner attention, stay silent and finish with `famlr_report({ state: \'ready\', silent: true, summary: \'heartbeat: all clear\' })`.',
+  '3. If nothing requires action or owner attention, stay silent and decide `famlr_route({ triggerId, outcome: { kind: "ignore" } })` without messaging the Owner.',
 ].join(' ')
 
 export const DEFAULT_MEMORY_UPKEEP_JOB: CronJobSpec = CronJobSpecSchema.parse({
