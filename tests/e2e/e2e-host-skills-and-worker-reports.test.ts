@@ -13,6 +13,7 @@ import { WorkerSlots } from '../../src/agent/session/worker-slots.ts'
 import { dispatchBusRpc, isExecutorAllowedRpc } from '../../src/bus/rpc-handlers.ts'
 import {
   buildPolicyView,
+  DomainError,
   Engine,
   MemoryRepositories,
 } from '../../src/core/index.ts'
@@ -733,6 +734,43 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
         scope: 'Missing parent',
         parentTicketId: 'ticket_missing_parent',
       })).toThrow(/unknown parent/i)
+
+      // Cover remaining dispatch/rpc-dispatch branches: unknownTicket 404, non-DomainError rethrow, missing validateRouteDriver/policy, autonomousHops omitted, and ended.byOwner
+      await expect(dispatchBusRpc({ ...rpcContext, validateRouteDriver: undefined }, {
+        method: 'dispatch',
+        action: 'create',
+        title: 'No validator',
+        scope: 'Driver check skipped',
+        driver: 'bad-driver',
+      })).resolves.toMatchObject({ ok: true })
+      const plainErrorEngine = {
+        ...engine,
+        dispatchCreate: () => {
+          throw new Error('unexpected boom')
+        },
+        dispatchFollowup: () => {
+          throw new DomainError('unknownTicket', 'Missing via engine')
+        },
+      } as unknown as Engine
+      await expect(dispatchBusRpc({ ...rpcContext, engine: plainErrorEngine }, {
+        method: 'dispatch',
+        action: 'create',
+        title: 'Boom',
+        scope: 'Rethrow non-DomainError',
+      })).rejects.toThrow(/unexpected boom/)
+      const directTicket = engine.dispatchCreate({ title: 'Direct', scope: 'Direct scope' })
+      await expect(dispatchBusRpc({ ...rpcContext, engine: plainErrorEngine }, {
+        method: 'dispatch',
+        action: 'followup',
+        ticketId: directTicket.id,
+        text: '404 via DomainError',
+      })).rejects.toThrow(/Missing via engine/)
+
+      engine.dispatchFollowup({ ticketId: directTicket.id, text: 'No autonomousHops' })
+      const ownerEnded = store.tickets.get(directTicket.id)!
+      ownerEnded.ended = { reason: 'ready', byOwner: true, at: '2026-11-29T07:08:00.000Z' }
+      store.tickets.save(ownerEnded)
+      expect(() => engine.dispatchFollowup({ ticketId: directTicket.id, text: 'Owner ended' })).toThrow(/stopped/i)
 
       const mainTools = createMcpTools({
         client: {
