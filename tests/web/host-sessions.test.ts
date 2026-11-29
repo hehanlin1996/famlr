@@ -3,7 +3,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { seedDefaultFamlrConfig } from '../../src/config/index.ts'
-import { listHerdrPanes, sendHerdrPaneInput } from '../../src/web/api-herdr.ts'
+import { listHostSessions, sendHostSessionInput } from '../../src/web/api-hosts.ts'
+import { createHerdrHostBridge } from '../../src/web/host-bridge.ts'
 import { applyPaneDelta, buildPaneDelta, isPaneDeltaEfficient } from '../../src/web/pane-delta.ts'
 
 const temporaryDirectories: string[] = []
@@ -45,24 +46,25 @@ describe('web live herdr terminals', () => {
       sendKeys: async () => true,
     }
 
-    const listed = await listHerdrPanes(famlrHome, 'test-session', fakeBridge)
+    const hostBridge = createHerdrHostBridge(fakeBridge)
+    const listed = await listHostSessions(famlrHome, 'test-session', hostBridge)
     expect(listed.available).toBe(true)
     expect(listed.allowTerminalInput).toBe(true)
-    expect(listed.panes).toHaveLength(1)
+    expect(listed.sessions).toHaveLength(1)
 
-    await expect(sendHerdrPaneInput({
+    await expect(sendHostSessionInput({
       famlrHome,
-      paneId: '%1',
+      sessionId: '%1',
       body: { text: 'status' },
-      bridge: fakeBridge,
+      hostBridge,
     })).resolves.toEqual({ ok: true })
 
     fs.writeFileSync(configPath, JSON.stringify({ web: { allowTerminalInput: false } }), 'utf8')
-    await expect(sendHerdrPaneInput({
+    await expect(sendHostSessionInput({
       famlrHome,
-      paneId: '%1',
+      sessionId: '%1',
       body: { text: 'status' },
-      bridge: fakeBridge,
+      hostBridge,
     })).rejects.toMatchObject({ statusCode: 403 })
   })
 })

@@ -1113,7 +1113,7 @@ cmd_smoke_v06() {
   fi
 
   curl -fsS "http://127.0.0.1:${web_port}/api/plugins/panels" >"$out_dir/plugin-panels.json"
-  curl -fsS "http://127.0.0.1:${web_port}/api/herdr/panes" >"$out_dir/herdr-panes.json"
+  curl -fsS "http://127.0.0.1:${web_port}/api/hosts/sessions" >"$out_dir/host-sessions.json"
 
   node --input-type=module -e '
     import fs from "node:fs";
@@ -1121,11 +1121,11 @@ cmd_smoke_v06() {
     if (!Array.isArray(panels.panels) || panels.panels.length < 1) {
       throw new Error("Expected at least 1 builtin plugin panel");
     }
-    const panes = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
-    if (!Array.isArray(panes.panes)) {
-      throw new Error("Expected panes array from /api/herdr/panes");
+    const hosts = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+    if (!Array.isArray(hosts.sessions)) {
+      throw new Error("Expected sessions array from /api/hosts/sessions");
     }
-  ' "$out_dir/plugin-panels.json" "$out_dir/herdr-panes.json"
+  ' "$out_dir/plugin-panels.json" "$out_dir/host-sessions.json"
 
   echo "SMOKE_V06_OK"
 }

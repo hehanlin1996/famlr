@@ -20,14 +20,12 @@ import { noticeFromDomainEvent } from '../../src/daemon/notices.ts'
 import { createMcpTools } from '../../src/mcp/tools.ts'
 import { openSqliteStore, PolicyConfigSchema } from '../../src/store/index.ts'
 import {
-  listHerdrPanes,
   listHostSessions,
-  sendHerdrPaneInput,
   sendHostSessionInput,
-  subscribeHerdrPaneStream,
   subscribeHostSessionStream,
-} from '../../src/web/api-herdr.ts'
-import { createTmuxHostBridge, resolveHostBridge } from '../../src/web/host-bridge.ts'
+} from '../../src/web/api-hosts.ts'
+import { getTicketDetail } from '../../src/web/api-tickets.ts'
+import { createHerdrHostBridge, createTmuxHostBridge, resolveHostBridge } from '../../src/web/host-bridge.ts'
 
 const temporaryDirectories: string[] = []
 
@@ -231,8 +229,13 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
     expect(fs.existsSync(path.join(cwd, '.agents', 'skills', 'stale-link'))).toBe(false)
     expect(fs.existsSync(path.join(cwd, '.agents', 'skills', 'user-custom'))).toBe(true)
 
+    projectRuntimeSkills({ cwd, famlrHome, driverKind: 'agy', bundledSkillsDir: bundled })
+    const agySkillsManifest = JSON.parse(fs.readFileSync(path.join(cwd, '.agents', 'skills.json'), 'utf8')) as { entries: Array<{ path: string }> }
+    expect(agySkillsManifest.entries.map(entry => entry.path)).toEqual([fs.realpathSync(bundled), fs.realpathSync(homeSkills)])
+
     const excludeContent = fs.readFileSync(path.join(cwd, '.git', 'info', 'exclude'), 'utf8')
     expect(excludeContent).toContain('.agents/skills/')
+    expect(excludeContent).toContain('.agents/skills.json')
     expect(excludeContent).toContain('.claude/skills/')
 
     projectRuntimeSkills({ cwd, famlrHome, driverKind: 'claude', bundledSkillsDir: bundled })
@@ -326,19 +329,19 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
       hostBridge: tmuxBridge,
     })).toEqual({ ok: true })
 
-    const fakeHerdrBridge: NonNullable<Parameters<typeof listHerdrPanes>[2]> = {
+    const fakeHerdrBridge = createHerdrHostBridge({
       listPanes: async () => ({ available: true, panes: [{ paneId: 'w1:p0', title: 'main', state: 'idle' }] }),
       readPaneAnsi: async () => 'herdr-out',
       sendInput: async () => true,
       sendKeys: async () => true,
-    }
-    const herdrListed = await listHerdrPanes(famlrHome, undefined, fakeHerdrBridge)
-    expect(herdrListed.panes).toHaveLength(1)
-    expect(await sendHerdrPaneInput({
+    })
+    const herdrListed = await listHostSessions(famlrHome, undefined, fakeHerdrBridge)
+    expect(herdrListed.sessions).toHaveLength(1)
+    expect(await sendHostSessionInput({
       famlrHome,
-      paneId: 'w1:p0',
+      sessionId: 'w1:p0',
       body: { text: 'hi' },
-      bridge: fakeHerdrBridge,
+      hostBridge: fakeHerdrBridge,
     })).toEqual({ ok: true })
 
     const chunks: string[] = []
@@ -355,11 +358,11 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
         return true
       },
     }
-    subscribeHerdrPaneStream({
-      paneId: 'w1:p0',
-      request: fakeRequest as unknown as Parameters<typeof subscribeHerdrPaneStream>[0]['request'],
-      response: fakeResponse as unknown as Parameters<typeof subscribeHerdrPaneStream>[0]['response'],
-      bridge: fakeHerdrBridge,
+    subscribeHostSessionStream({
+      sessionId: 'w1:p0',
+      request: fakeRequest as unknown as Parameters<typeof subscribeHostSessionStream>[0]['request'],
+      response: fakeResponse as unknown as Parameters<typeof subscribeHostSessionStream>[0]['response'],
+      hostBridge: fakeHerdrBridge,
       pollIntervalMs: 60_000,
     })
     subscribeHostSessionStream({
@@ -461,6 +464,33 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
         })
       }
       expect(launchedDrivers).toEqual(['traex', 'pi', 'dsh'])
+
+      fs.writeFileSync(path.join(famlrHome, 'famlr.config.json'), JSON.stringify({ terminalHost: 'tmux' }), 'utf8')
+      const tmuxTicketDetail = await getTicketDetail({
+        client: {
+          rpc: async (payload: { target?: string }) => {
+            await Promise.resolve()
+            if (payload.target === 'trace') {
+              return { traces: [] }
+            }
+            return {
+              id: 'tkt_tmux_1',
+              slug: 'tmux-1',
+              title: 'Tmux ticket',
+              scope: 'scope',
+              origin: { triggerId: 'tr', triggerIds: ['tr'] },
+              channels: [],
+              inputs: [],
+              undelivered: [],
+              assignments: [],
+              createdAt: '2026-11-29T06:00:00.000Z',
+              updatedAt: '2026-11-29T06:00:00.000Z',
+            }
+          },
+        } as unknown as Parameters<typeof getTicketDetail>[0]['client'],
+        famlrHome,
+      }, 'tkt_tmux_1')
+      expect(tmuxTicketDetail.terminal).toBeNull()
     }
     finally {
       store.close()

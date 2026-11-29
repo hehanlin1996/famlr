@@ -116,6 +116,17 @@ def verify_board_and_modal(page: Page, out_dir: Path) -> None:
     page.locator("#ticket-modal.open").wait_for(state="hidden", timeout=5000)
     page.screenshot(path=str(out_dir / "board.png"), full_page=True)
 
+    # Reopen active ticket and jump to Live Terminal
+    board.locator(".card:not(.is-attn)").first.click()
+    modal.wait_for(state="visible", timeout=8000)
+    live_term_btn = modal.locator("#modal-terminal-btn")
+    live_term_btn.wait_for(state="visible", timeout=5000)
+    live_term_btn.click()
+    page.locator("#ticket-modal.open").wait_for(state="hidden", timeout=5000)
+    page.locator("#view-terminals").wait_for(state="visible", timeout=8000)
+    page.locator('.nav-btn[data-view="board"]').click()
+    board.wait_for(state="visible", timeout=8000)
+
 
 def verify_inbox(page: Page, out_dir: Path) -> None:
     inbox_nav = page.locator('.nav-btn[data-view="inbox"]')
@@ -161,6 +172,11 @@ def verify_goals(page: Page, out_dir: Path) -> None:
     goals = page.locator("#view-goals")
     goals.wait_for(state="visible", timeout=8000)
 
+    # Filter pills: Active -> Paused -> All
+    goals.locator('.split-list .pills button[data-filter="active"]').click()
+    goals.locator('.split-list .pills button[data-filter="paused"]').click()
+    goals.locator('.split-list .pills button[data-filter="all"]').click()
+
     # Create new goal via + New form
     page.locator("#create-goal-btn").click()
     form = page.locator("#new-goal-form")
@@ -170,7 +186,7 @@ def verify_goals(page: Page, out_dir: Path) -> None:
     wait_toast(page)
     goals.locator(".split-list .split-item").filter(has_text="Browser E2E Goal").first.wait_for(state="visible", timeout=8000)
 
-    # Edit & save inline Goal Wiki
+    # Edit & save inline Goal Wiki, then verify reload persistence
     wiki_ta = page.locator("#goal-wiki-ta")
     wiki_ta.wait_for(state="visible", timeout=5000)
     current_wiki = wiki_ta.input_value()
@@ -178,19 +194,28 @@ def verify_goals(page: Page, out_dir: Path) -> None:
     goals.locator(".split-detail .layer .panel-hdr button.btn-terra").click()
     wait_toast(page)
 
+    page.reload(wait_until="domcontentloaded")
+    page.locator('.nav-btn[data-view="goals"]').click()
+    goals.wait_for(state="visible", timeout=8000)
+    goals.locator(".split-list .split-item").filter(has_text="Browser E2E Goal").first.click()
+    page.wait_for_function(
+        "() => (document.querySelector('#goal-wiki-ta')?.value ?? '').includes('Verified in Playwright')",
+        timeout=8000,
+    )
+
     # Pause -> Resume -> Capture -> Cancel
     detail = goals.locator(".split-detail")
-    detail.locator("button", has_text="Pause").click()
+    detail.locator('button[data-action="pause"]').click()
     wait_toast(page)
     assert_text(goals.locator(".split-list .split-item.selected"), "paused")
 
-    detail.locator("button", has_text="Resume").click()
+    detail.locator('button[data-action="resume"]').click()
     wait_toast(page)
     assert_text(goals.locator(".split-list .split-item.selected"), "active")
 
     page.screenshot(path=str(out_dir / "goals.png"), full_page=True)
 
-    detail.locator("button", has_text="Cancel").click()
+    detail.locator('button[data-action="cancel"]').click()
     wait_toast(page)
     assert_text(goals.locator(".split-list .split-item.selected"), "cancelled")
 
@@ -247,6 +272,11 @@ def verify_wiki(page: Page, out_dir: Path) -> None:
     wiki = page.locator("#view-wiki")
     wiki.wait_for(state="visible", timeout=8000)
 
+    identity_item = page.locator("#wiki-list .wiki-item", has_text="IDENTITY.md").first
+    identity_item.wait_for(state="visible", timeout=8000)
+    identity_item.click()
+    assert_text(page.locator("#wiki-name"), "IDENTITY.md")
+
     user_md_item = page.locator("#wiki-list .wiki-item", has_text="USER.md").first
     user_md_item.wait_for(state="visible", timeout=8000)
     user_md_item.click()
@@ -257,6 +287,16 @@ def verify_wiki(page: Page, out_dir: Path) -> None:
     editor.fill(original.rstrip() + "\n<!-- verify-web-browser -->\n")
     page.locator("#wiki-save-btn").click()
     wait_toast(page)
+
+    # Reload and verify Wiki persistence
+    page.reload(wait_until="domcontentloaded")
+    page.locator('.nav-btn[data-view="wiki"]').click()
+    wiki.wait_for(state="visible", timeout=8000)
+    page.locator("#wiki-list .wiki-item", has_text="USER.md").first.click()
+    page.wait_for_function(
+        "() => (document.querySelector('#wiki-editor')?.value ?? '').includes('verify-web-browser')",
+        timeout=8000,
+    )
     page.screenshot(path=str(out_dir / "wiki.png"), full_page=True)
 
 
@@ -300,6 +340,11 @@ def verify_control(page: Page, out_dir: Path) -> None:
         timeout=5000,
     )
 
+    # Ensure no duplicate local rows in Sources
+    local_rows = control.locator(".setting-row strong", has_text="local")
+    if local_rows.count() != 1:
+        raise AssertionError(f"Expected exactly 1 local row in Control view, got {local_rows.count()}")
+
     # Policy Rollback
     rollback_btn = page.locator("#ctrl-rollback-btn")
     rollback_btn.wait_for(state="visible", timeout=5000)
@@ -316,15 +361,32 @@ def verify_terminals(page: Page, out_dir: Path) -> None:
     page.locator('.nav-btn[data-view="terminals"]').click()
     terminals = page.locator("#view-terminals")
     terminals.wait_for(state="visible", timeout=8000)
+    if "herdr" in page.locator("#page-title").inner_text().lower() or "herdr" in terminals.locator(".split-list strong").first.inner_text().lower():
+        raise AssertionError("Expected Host Sessions UI titles to have zero 'Herdr' brand coupling")
 
     lock_btn = page.locator("#terminal-lock-toggle")
     lock_btn.wait_for(state="visible", timeout=5000)
     if page.locator("#terminal-input-box").count() != 0:
         raise AssertionError("Expected terminal input box to be hidden while read-only locked")
 
+    # Verify terminal theme switcher & persistence
+    theme_select = page.locator("#terminal-theme-select")
+    theme_select.wait_for(state="visible", timeout=5000)
+    theme_select.select_option("tokyo-night")
+    page.locator("#view-terminals .ansi-terminal.theme-tokyo-night").wait_for(state="visible", timeout=5000)
+    theme_select.select_option("solarized-light")
+    page.locator("#view-terminals .ansi-terminal.theme-solarized-light").wait_for(state="visible", timeout=5000)
+    if page.evaluate("() => localStorage.getItem('famlr.terminalTheme')") != "solarized-light":
+        raise AssertionError("Expected famlr.terminalTheme to persist in localStorage")
+    theme_select.select_option("warm-dark")
+
+    # Verify Copy Output button & Read-Only Lock toggle
+    page.locator("#view-terminals button", has_text="复制输出").click()
     lock_btn.click()
-    page.wait_for_timeout(200)
+    page.locator("#terminal-input-box").wait_for(state="visible", timeout=5000)
     lock_btn.click()
+    if page.locator("#terminal-input-box").count() != 0:
+        raise AssertionError("Expected terminal input box to hide after re-locking")
     page.screenshot(path=str(out_dir / "terminals.png"), full_page=True)
 
 
@@ -366,6 +428,7 @@ def verify_mobile(browser, url: str, out_dir: Path, page_errors: list[str], cons
         menu_btn.click()
         page.locator(".sidebar.open").wait_for(state="visible", timeout=5000)
         page.locator("#sidebar-backdrop.open").wait_for(state="visible", timeout=5000)
+        page.wait_for_timeout(300)
         page.screenshot(path=str(out_dir / "mobile-drawer.png"), full_page=True)
 
         views = ["board", "inbox", "goals", "chat", "terminals", "wiki", "control", "logs"]
@@ -373,8 +436,10 @@ def verify_mobile(browser, url: str, out_dir: Path, page_errors: list[str], cons
             if index > 0:
                 menu_btn.click()
                 page.locator(".sidebar.open").wait_for(state="visible", timeout=5000)
+                page.wait_for_timeout(250)
             page.locator(f'.nav-btn[data-view="{view_id}"]').click()
             page.locator(f"#view-{view_id}").wait_for(state="visible", timeout=8000)
+            page.wait_for_timeout(250)
             if page.locator(".sidebar.open").count() != 0:
                 raise AssertionError(f"Expected mobile drawer to close after selecting {view_id}")
             overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")

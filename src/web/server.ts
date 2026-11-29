@@ -26,7 +26,7 @@ import {
   listHostSessions,
   sendHostSessionInput,
   subscribeHostSessionStream,
-} from './api-herdr.ts'
+} from './api-hosts.ts'
 import {
   buildOverview,
   followupTicket,
@@ -38,13 +38,7 @@ import {
 import { listWikiFiles, readLogs, readWikiFile, writeWikiFile } from './api-wiki-logs.ts'
 import { ApiError, readJsonBody, sendError, sendJson } from './http-utilities.ts'
 
-export interface WebServerOptions {
-  famlrHome: string
-  host?: string
-  port?: number
-  herdrSession?: string
-  webDir?: string
-}
+export interface WebServerOptions { famlrHome: string, host?: string, port?: number, hostSession?: string, herdrSession?: string, webDir?: string }
 
 export interface WebServerHandle {
   server: http.Server
@@ -57,7 +51,7 @@ export interface WebServerHandle {
 interface RouteContext {
   client: BusClient
   famlrHome: string
-  herdrSession?: string
+  hostSession?: string
 }
 
 const INDEX_HTML_FILE = 'index.html'
@@ -383,14 +377,14 @@ async function handleHostRoute(
   request: http.IncomingMessage,
 ): Promise<unknown> {
   const method = request.method ?? 'GET'
-  if (method === 'GET' && (pathname === '/api/hosts/sessions' || pathname === '/api/herdr/panes')) {
-    return listHostSessions(context.famlrHome, context.herdrSession)
+  if (method === 'GET' && pathname === '/api/hosts/sessions') {
+    return listHostSessions(context.famlrHome, context.hostSession)
   }
-  const inputMatch = /^\/api\/(?:hosts\/sessions|herdr\/panes)\/([^/]+)\/input$/.exec(pathname)
+  const inputMatch = /^\/api\/hosts\/sessions\/([^/]+)\/input$/.exec(pathname)
   if (inputMatch && method === 'POST') {
     return sendHostSessionInput({
       famlrHome: context.famlrHome,
-      herdrSession: context.herdrSession,
+      hostSession: context.hostSession,
       sessionId: decodeURIComponent(inputMatch[1]),
       body: await readJsonBody(request),
     })
@@ -410,7 +404,7 @@ async function handleApiRequest(
   if (direct !== undefined) {
     return direct
   }
-  if (pathname.startsWith('/api/hosts/') || pathname.startsWith('/api/herdr/')) {
+  if (pathname.startsWith('/api/hosts/')) {
     return handleHostRoute(context, pathname, request)
   }
   if (pathname === API_TICKETS_PATH || pathname.startsWith(API_TICKETS_PREFIX)) {
@@ -431,13 +425,13 @@ async function handleApiRequest(
 function isSseRouteHandled(options: {
   context: RouteContext
   sseHub: SseHub
-  herdrSession?: string
+  hostSession?: string
   pathname: string
   method: string
   request: http.IncomingMessage
   response: http.ServerResponse
 }): boolean {
-  const { context, sseHub, herdrSession, pathname, method, request, response } = options
+  const { context, sseHub, hostSession, pathname, method, request, response } = options
   if (method !== 'GET') {
     return false
   }
@@ -445,12 +439,12 @@ function isSseRouteHandled(options: {
     subscribeSseEvents({ client: context.client, sseHub }, request, response)
     return true
   }
-  const streamMatch = /^\/api\/(?:hosts\/sessions|herdr\/panes)\/([^/]+)\/stream$/.exec(pathname)
+  const streamMatch = /^\/api\/hosts\/sessions\/([^/]+)\/stream$/.exec(pathname)
   if (streamMatch) {
     subscribeHostSessionStream({
       famlrHome: context.famlrHome,
       sessionId: decodeURIComponent(streamMatch[1]),
-      herdrSession,
+      hostSession,
       request,
       response,
     })
@@ -463,17 +457,17 @@ function handleHttpRequest(options: {
   context: RouteContext
   webDirectory: string
   sseHub: SseHub
-  herdrSession?: string
+  hostSession?: string
   request: http.IncomingMessage
   response: http.ServerResponse
 }): void {
-  const { context, webDirectory, sseHub, herdrSession, request, response } = options
+  const { context, webDirectory, sseHub, hostSession, request, response } = options
   const method = request.method ?? 'GET'
   const requestUrl = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
   if (method === 'GET' && isStaticAssetServed(webDirectory, requestUrl.pathname, response)) {
     return
   }
-  if (isSseRouteHandled({ context, sseHub, herdrSession, pathname: requestUrl.pathname, method, request, response })) {
+  if (isSseRouteHandled({ context, sseHub, hostSession, pathname: requestUrl.pathname, method, request, response })) {
     return
   }
   if (!requestUrl.pathname.startsWith('/api/')) {
@@ -495,10 +489,11 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
   const requestedPort = options.port ?? 4310
   const client = new BusClient(resolveSocketPath(options.famlrHome), { ignoreEnvToken: true })
   const sseHub = createSseHub(client)
+  const hostSession = options.hostSession ?? options.herdrSession
   const context: RouteContext = {
     client,
     famlrHome: options.famlrHome,
-    herdrSession: options.herdrSession,
+    hostSession,
   }
 
   const server = http.createServer((request, response) => {
@@ -506,7 +501,7 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
       context,
       webDirectory,
       sseHub,
-      herdrSession: options.herdrSession,
+      hostSession,
       request,
       response,
     })
@@ -522,7 +517,6 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
 
   const address = server.address() as AddressInfo
   const url = `http://${host}:${address.port}`
-
   const close = async (): Promise<void> => {
     sseHub.stopChatPoller()
     for (const sseResponse of sseHub.clients) {
@@ -534,6 +528,5 @@ export async function startWebServer(options: WebServerOptions): Promise<WebServ
     server.closeAllConnections()
     await new Promise<void>((resolve, reject) => server.close(error => (error ? reject(error) : resolve())))
   }
-
   return { server, host, port: address.port, url, close }
 }

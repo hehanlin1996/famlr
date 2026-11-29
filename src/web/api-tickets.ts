@@ -7,6 +7,7 @@ import path from 'node:path'
 import { isWaitingForPerson, latestAssignment } from '../core/index.ts'
 import { GoalStatusValue } from '../shared/constants.ts'
 import { resolveHerdrSessionName } from '../shared/runtime.ts'
+import { resolveHostBridge } from './host-bridge.ts'
 import { ApiError, execCommand } from './http-utilities.ts'
 
 export interface OverviewSnapshot {
@@ -73,16 +74,34 @@ export async function listTickets(client: BusClient): Promise<PageResult<Ticket>
   return client.rpc<PageResult<Ticket>>({ method: 'query', target: 'tickets', limit: 200 })
 }
 
-async function readHerdrTerminalSnapshot(
+async function readHostTicketSnapshot(
   ticketId: string,
-  herdrSession?: string,
+  famlrHome: string,
+  hostSession?: string,
 ): Promise<string | null> {
-  const session = resolveHerdrSessionName(herdrSession)
-  const result = await execCommand('herdr', ['--session', session, 'agent', 'read', `worker-${ticketId}`])
-  if (result.exitCode !== 0 || result.stdout.trim() === '') {
+  const targetName = `worker-${ticketId}`
+  try {
+    const bridge = resolveHostBridge(famlrHome)
+    const listed = await bridge.listSessions(hostSession)
+    const match = listed.available
+      ? listed.sessions.find(session => session.agentName === targetName || session.title === targetName)
+      : undefined
+    const snapshot = match ? await bridge.captureSession(match.id, hostSession) : null
+    if (snapshot !== null && snapshot.trim() !== '') {
+      return snapshot
+    }
+    if (bridge.backend === 'herdr') {
+      const session = resolveHerdrSessionName(hostSession)
+      const result = await execCommand('herdr', ['--session', session, 'agent', 'read', targetName])
+      if (result.exitCode === 0 && result.stdout.trim() !== '') {
+        return result.stdout
+      }
+    }
     return null
   }
-  return result.stdout
+  catch {
+    return null
+  }
 }
 
 function resolveTicketWorktreePath(famlrHome: string, ticket: Ticket): string | null {
@@ -136,13 +155,13 @@ async function readTicketTraces(client: BusClient, ticketId: string): Promise<Tr
 }
 
 export async function getTicketDetail(
-  context: { client: BusClient, famlrHome: string, herdrSession?: string },
+  context: { client: BusClient, famlrHome: string, hostSession?: string, herdrSession?: string },
   ticketId: string,
 ): Promise<TicketDetailResponse> {
-  const { client, famlrHome, herdrSession } = context
+  const { client, famlrHome, hostSession, herdrSession } = context
   const ticket = await client.rpc<Ticket>({ method: 'query', target: 'ticket', id: ticketId })
   const [terminal, worktree, traces] = await Promise.all([
-    readHerdrTerminalSnapshot(ticketId, herdrSession),
+    readHostTicketSnapshot(ticketId, famlrHome, hostSession ?? herdrSession),
     readWorktreeDiff(famlrHome, ticket),
     readTicketTraces(client, ticketId),
   ])

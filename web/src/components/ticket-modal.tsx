@@ -76,8 +76,8 @@ function buildSubtitle(ticket: Ticket | undefined, overview: OverviewData): stri
     return ''
   }
   const goal = overview.goals.find(g => g.id === ticket.goalId)
-  const goalSuffix = goal ? ` · Goal: ${goal.slug}` : ''
-  return `${ticket.id} · ${ticketOrigin(ticket)} · ${ticketDriver(ticket, overview)}${goalSuffix}`
+  const goalSuffix = goal ? ` · ${goal.title}` : ''
+  return `${ticketOrigin(ticket)} · ${ticketDriver(ticket, overview)}${goalSuffix}`
 }
 
 function useTicketDetail(ticketId: string | null, onToast: (message: string) => void): {
