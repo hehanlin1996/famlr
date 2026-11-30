@@ -1,3 +1,4 @@
+import type { DriverKind } from '../drivers/index.ts'
 import type {
   AgentPaneState,
   EnsureAgentPaneSpec,
@@ -7,14 +8,22 @@ import type {
   TerminalHost,
 } from './types.ts'
 import process from 'node:process'
-import { AgentPaneStateValue } from '../../shared/constants.ts'
-import { resolveHerdrSessionName } from '../../shared/runtime.ts'
-import { defaultExecCommand } from './types.ts'
+import { AgentPaneStateValue, DriverKindValue } from '../../shared/constants.ts'
+import { resolveHerdrSessionName, sleep } from '../../shared/runtime.ts'
+import {
+  extractStartupGateKey,
+  isInteractiveStartupGate,
+  MAX_INTERACTIVE_GATES,
+  resolveStartupGateKeys,
+} from './startup-gates.ts'
+import { buildShellCommandLine, defaultExecCommand } from './types.ts'
 
 const PROMPT_MARKER_PATTERN = /(?:^|\n)[^\n]*[>$❯#%]\s*$/
 const DEFAULT_QUIESCENCE_MS = 3000
 const SELECT_PANE_CMD = 'select-pane'
 const CAPTURE_PANE_CMD = 'capture-pane'
+const TMUX_GATE_SETTLE_ATTEMPTS = 20
+const TMUX_GATE_SETTLE_INTERVAL_MS = 100
 
 export interface TmuxHostOptions {
   sessionName?: string
@@ -25,19 +34,8 @@ export interface TmuxHostOptions {
   exec?: ExecCommandFunction
 }
 
-function shellQuote(argument: string): string {
-  const escaped = argument.replaceAll('\'', String.raw`'\''`)
-  return `'${escaped}'`
-}
-
-function buildTmuxCommandString(spec: EnsureAgentPaneSpec): string {
-  const environmentPrefix = Object.entries(spec.env ?? {}).map(([k, v]) => `${k}=${shellQuote(v)}`)
-  const commandParts = [spec.kind, ...spec.args].map(part => shellQuote(part))
-  return [...environmentPrefix, ...commandParts].join(' ')
-}
-
 /**
- * TerminalHost backed by `tmux` with heuristic output-quiescence state detection.
+ * TerminalHost backed by `tmux` with heuristic output-quiescence and startup-gate detection.
  */
 export class TmuxHost implements TerminalHost {
   private readonly sessionName: string
@@ -47,6 +45,7 @@ export class TmuxHost implements TerminalHost {
   private readonly now: () => number
   private readonly exec: ExecCommandFunction
   private readonly paneByAgent = new Map<string, string>()
+  private readonly kindByAgent = new Map<string, DriverKind>()
   private readonly outputSnapshot = new Map<string, { text: string, changedAtMs: number }>()
 
   constructor(options: TmuxHostOptions = {}) {
@@ -100,6 +99,33 @@ export class TmuxHost implements TerminalHost {
     return undefined
   }
 
+  private async sendGateKeyGroups(agentName: string, keyGroups: string[][]): Promise<void> {
+    for (const [index, group] of keyGroups.entries()) {
+      if (index > 0) {
+        await sleep(100)
+      }
+      await this.sendKeys(agentName, group)
+    }
+  }
+
+  private async waitForNextTmuxGate(
+    agentName: string,
+    previousGateKey: string,
+  ): Promise<{ rawScreen: string, gateKey: string } | undefined> {
+    for (let attempt = 0; attempt < TMUX_GATE_SETTLE_ATTEMPTS; attempt += 1) {
+      const rawScreen = await this.readOutput(agentName, 40)
+      const gateKey = extractStartupGateKey(rawScreen)
+      if (gateKey === undefined) {
+        return undefined
+      }
+      if (gateKey !== previousGateKey) {
+        return { rawScreen, gateKey }
+      }
+      await sleep(TMUX_GATE_SETTLE_INTERVAL_MS)
+    }
+    return undefined
+  }
+
   async ensureSession(): Promise<void> {
     const sessionProbe = await this.runTmux(['has-session', '-t', this.sessionName], true)
     if (sessionProbe.exitCode === 0) {
@@ -109,6 +135,7 @@ export class TmuxHost implements TerminalHost {
   }
 
   async ensureAgentPane(spec: EnsureAgentPaneSpec): Promise<PaneInfo> {
+    this.kindByAgent.set(spec.agentName, spec.kind)
     await this.ensureSession()
     const existingPaneId = await this.findPaneIdByAgent(spec.agentName)
     if (existingPaneId !== undefined) {
@@ -121,7 +148,7 @@ export class TmuxHost implements TerminalHost {
       }
     }
 
-    const command = buildTmuxCommandString(spec)
+    const command = buildShellCommandLine(spec.kind, spec.args, spec.env)
     const created = await this.runTmux([
       'new-window',
       '-d',
@@ -175,6 +202,11 @@ export class TmuxHost implements TerminalHost {
     const previous = this.outputSnapshot.get(paneId)
     const currentMs = this.now()
 
+    if (isInteractiveStartupGate(currentText)) {
+      this.outputSnapshot.set(paneId, { text: currentText, changedAtMs: currentMs })
+      return AgentPaneStateValue.Blocked
+    }
+
     if (!previous || previous.text !== currentText) {
       this.outputSnapshot.set(paneId, { text: currentText, changedAtMs: currentMs })
       if (!previous && PROMPT_MARKER_PATTERN.test(currentText)) {
@@ -187,6 +219,27 @@ export class TmuxHost implements TerminalHost {
       return AgentPaneStateValue.Idle
     }
     return AgentPaneStateValue.Working
+  }
+
+  async tryAcceptStartupGate(agentName: string, kind?: DriverKind): Promise<boolean> {
+    const resolvedKind = kind ?? this.kindByAgent.get(agentName) ?? DriverKindValue.Claude
+    let accepted = 0
+    let rawScreen = await this.readOutput(agentName, 40)
+    let gateKey = extractStartupGateKey(rawScreen)
+
+    while (gateKey !== undefined && accepted < MAX_INTERACTIVE_GATES) {
+      accepted += 1
+      await this.sendGateKeyGroups(agentName, resolveStartupGateKeys(rawScreen, resolvedKind))
+      const next = await this.waitForNextTmuxGate(agentName, gateKey)
+      rawScreen = next?.rawScreen ?? ''
+      gateKey = next?.gateKey
+    }
+
+    if (accepted === 0) {
+      return false
+    }
+    const finalScreen = await this.readOutput(agentName, 40)
+    return !isInteractiveStartupGate(finalScreen)
   }
 
   async submitPrompt(agentName: string, text: string): Promise<void> {
@@ -228,9 +281,11 @@ export class TmuxHost implements TerminalHost {
     await this.runTmux(['kill-pane', '-t', paneId], true)
     this.outputSnapshot.delete(paneId)
     for (const [agentName, mappedPaneId] of this.paneByAgent) {
-      if (mappedPaneId === paneId) {
-        this.paneByAgent.delete(agentName)
+      if (mappedPaneId !== paneId) {
+        continue
       }
+      this.paneByAgent.delete(agentName)
+      this.kindByAgent.delete(agentName)
     }
   }
 

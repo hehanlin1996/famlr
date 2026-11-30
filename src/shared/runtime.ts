@@ -6,6 +6,7 @@ import process from 'node:process'
 const DEFAULT_ATTACHMENT_RETENTION_DAYS = 7
 const MS_PER_DAY = 86_400_000
 const DATE_DIRECTORY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/
+const LINUX_ZOMBIE_STAT_PATTERN = /\)\s+Z\b/
 
 export interface PruneExpiredAttachmentsOptions {
   retentionDays?: number
@@ -109,8 +110,21 @@ export function resolveExecutable(command: string): string | undefined {
   return undefined
 }
 
+function isLinuxZombieProcess(pid: number): boolean {
+  if (process.platform !== 'linux') {
+    return false
+  }
+  try {
+    const statContent = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
+    return LINUX_ZOMBIE_STAT_PATTERN.test(statContent)
+  }
+  catch {
+    return false
+  }
+}
+
 /**
- * Checks whether a process with the given PID is currently alive.
+ * Checks whether a process with the given PID is currently alive (and not a defunct zombie).
  */
 export function isProcessAlive(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) {
@@ -118,7 +132,7 @@ export function isProcessAlive(pid: number): boolean {
   }
   try {
     process.kill(pid, 0)
-    return true
+    return !isLinuxZombieProcess(pid)
   }
   catch (error) {
     return (error as NodeJS.ErrnoException).code === 'EPERM'

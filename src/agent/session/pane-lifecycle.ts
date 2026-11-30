@@ -8,11 +8,11 @@ import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { latestAssignment, logStderr } from '../../core/index.ts'
-import { AgentPaneStateValue } from '../../shared/constants.ts'
+import { AgentPaneStateValue, DriverKindValue } from '../../shared/constants.ts'
 import { asDriverKind, resolveExecutorModel } from '../driver.ts'
 import { projectRuntimeSkills } from '../drivers/skill-injection.ts'
 import { composeExecutorPrompt, composeMainPrompt } from '../prompt-composer.ts'
-import { workerAgentName } from './types.ts'
+import { ticketIdFromAgentName, workerAgentName } from './types.ts'
 
 const MAIN_AGENT_NAME = 'famlr-main'
 
@@ -84,7 +84,7 @@ function findSavedSessionId(
 ): string | undefined {
   for (let index = ticket.assignments.length - 1; index >= 0; index -= 1) {
     const entry = ticket.assignments[index]
-    const entryDriver = asDriverKind(entry.driver ?? defaultDriver) ?? 'claude'
+    const entryDriver = asDriverKind(entry.driver ?? defaultDriver) ?? DriverKindValue.Claude
     if (entryDriver !== driverName) {
       continue
     }
@@ -136,6 +136,18 @@ export class PaneLifecycle {
   private prepareMainWorkspace(driverKind: DriverKind, famlrHome: string): void {
     fs.mkdirSync(this.opts.wikiDir, { recursive: true })
     projectRuntimeSkills({ cwd: this.opts.wikiDir, famlrHome, driverKind })
+  }
+
+  getAgentDriverKind(agentName: string): DriverKind {
+    const policy = this.opts.getPolicy()
+    if (agentName === MAIN_AGENT_NAME) {
+      return asDriverKind(policy.defaultMainDriver) ?? DriverKindValue.Claude
+    }
+    const ticketId = ticketIdFromAgentName(agentName)
+    const ticket = ticketId !== undefined && ticketId !== '' ? this.opts.store.tickets.get(ticketId) : undefined
+    const latest = ticket ? latestAssignment(ticket) : undefined
+    const defaultExecutor = asDriverKind(policy.defaultExecutorDriver) ?? DriverKindValue.Claude
+    return asDriverKind(latest?.driver ?? defaultExecutor) ?? DriverKindValue.Claude
   }
 
   syncObservedSessionId(ticketId: string, infoSessionId: string | undefined): void {
@@ -210,7 +222,7 @@ export class PaneLifecycle {
         return
       }
     }
-    const sessionId = policy.defaultMainDriver === 'claude' ? randomUUID() : undefined
+    const sessionId = driver.kind === DriverKindValue.Claude ? randomUUID() : undefined
     const launch = driver.prepareLaunch({
       agentName: MAIN_AGENT_NAME,
       role: 'main',
@@ -256,15 +268,15 @@ export class PaneLifecycle {
   ): Promise<PaneInfo & { driverName: DriverKind }> {
     const agentName = workerAgentName(ticket.id)
     const policy = this.opts.getPolicy()
-    const defaultDriver = asDriverKind(policy.defaultExecutorDriver) ?? 'claude'
-    const driverName = asDriverKind(assignment.driver ?? defaultDriver) ?? 'claude'
+    const defaultDriver = asDriverKind(policy.defaultExecutorDriver) ?? DriverKindValue.Claude
+    const driverName = asDriverKind(assignment.driver ?? defaultDriver) ?? DriverKindValue.Claude
     const resumeSessionId = findSavedSessionId(ticket, driverName, defaultDriver)
     const driver = this.getDriver(driverName)
     const model = resolveExecutorModel(policy, driverName, assignment.model)
     const famlrHome = this.getFamlrHome()
     const cwd = assignment.cwd ?? path.join(famlrHome, 'work', `${ticket.id}-${ticket.slug}`)
     fs.mkdirSync(cwd, { recursive: true })
-    const shouldPreassignSessionId = driverName === 'claude' && (resumeSessionId === undefined || resumeSessionId === '')
+    const shouldPreassignSessionId = driverName === DriverKindValue.Claude && (resumeSessionId === undefined || resumeSessionId === '')
     const sessionId = shouldPreassignSessionId ? randomUUID() : undefined
 
     const launch = driver.prepareLaunch({

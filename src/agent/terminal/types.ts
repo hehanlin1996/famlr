@@ -38,6 +38,7 @@ export interface TerminalHost {
   ensureAgentPane: (spec: EnsureAgentPaneSpec) => Promise<PaneInfo>
   getAgentState: (agentName: string) => Promise<AgentPaneState>
   getAgentInfo?: (agentName: string) => Promise<PaneInfo | undefined>
+  tryAcceptStartupGate?: (agentName: string, kind?: DriverKind) => Promise<boolean>
   submitPrompt: (agentName: string, text: string) => Promise<void>
   sendKeys: (agentName: string, keys: string[]) => Promise<void>
   readOutput: (agentName: string, lines?: number) => Promise<string>
@@ -66,6 +67,21 @@ export function normalizePaneState(value: unknown): AgentPaneState {
     return value as AgentPaneState
   }
   return AgentPaneStateValue.Unknown
+}
+
+export function shellQuoteArgument(argument: string): string {
+  const escaped = argument.replaceAll('\'', String.raw`'\''`)
+  return `'${escaped}'`
+}
+
+export function buildShellCommandLine(
+  command: string,
+  arguments_: string[],
+  environment?: Record<string, string>,
+): string {
+  const environmentPrefix = Object.entries(environment ?? {}).map(([k, v]) => `${k}=${shellQuoteArgument(v)}`)
+  const commandParts = [command, ...arguments_].map(part => shellQuoteArgument(part))
+  return [...environmentPrefix, ...commandParts].join(' ')
 }
 
 export async function defaultExecCommand(

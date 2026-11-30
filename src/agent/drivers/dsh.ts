@@ -19,6 +19,9 @@ export class DshDriver implements AgentDriver {
     if (context.autonomous !== false) {
       arguments_.push('--approval-policy', 'never')
     }
+    if (context.model !== undefined && context.model !== '') {
+      arguments_.push('--model', context.model)
+    }
 
     return {
       herdrKind: DriverKindValue.Dsh,
