@@ -164,17 +164,16 @@ function makeWorkerTicketFixture(id: string, nowIso: string, driver?: DriverKind
     id: `asgn_${id}`,
     ...(driver !== undefined && { driver }),
     state: 'running',
-    assignedAt: nowIso,
+    createdAt: nowIso,
   }
   const ticket: Ticket = {
     id,
     slug: `slug-${id}`,
     title: `Worker ${id}`,
     scope: 'Verify worker startup gate resolution',
-    mandate: { source: 'local' },
     origin: { triggerId: `trg_${id}`, triggerIds: [`trg_${id}`] },
     channels: [{ source: 'local', thread: { source: 'local', id: `th_${id}` } }],
-    inputs: [{ id: `inp_${id}`, kind: 'trigger', at: nowIso, text: `run ${id}` }],
+    inputs: [{ id: `inp_${id}`, kind: 'trigger', at: nowIso, text: `run ${id}`, isOwner: true }],
     undelivered: [`inp_${id}`],
     assignments: [assignment],
     createdAt: nowIso,
@@ -418,9 +417,9 @@ describe('e2E: main agent startup gates, managed Herdr panes, and DeliveryQueue 
         defaultExecutorDriver: kind,
       })
       store.policyVersions.save(policy, 'test')
-      store.sources.save({ id: 'local', kind: 'on_demand', enabled: true, config: {} })
+      store.sources.save({ id: 'local', title: 'Local', kind: 'on_demand', command: 'echo', mode: 'auto', enabled: true, config: {} })
       const outbox = new DurableOutbox(store)
-      const effects = new EffectsQueue(store, { now: () => new Date(nowMs).toISOString() })
+      const effects = new EffectsQueue(store, { now: () => nowMs })
 
       const paneStates = new Map<string, 'missing' | 'blocked' | 'working' | 'idle'>([['famlr-main', 'missing']])
       let mainRespawnState: 'blocked' | 'working' = 'blocked'
@@ -489,6 +488,7 @@ describe('e2E: main agent startup gates, managed Herdr panes, and DeliveryQueue 
         },
         drivers: createBuiltinDrivers(),
         famlrHome: homeDirectory,
+        defaultCwd: homeDirectory,
         wikiDir: path.join(homeDirectory, 'wiki'),
         runtimeDir: path.join(homeDirectory, 'runtime'),
         socketPath: path.join(homeDirectory, 'famlr.sock'),

@@ -521,11 +521,11 @@ describe('main agent startup hang reproduction across all 6 drivers', () => {
         defaultExecutorDriver: kind,
       })
       store.policyVersions.save(policy, 'test')
-      store.sources.save({ id: 'local', kind: 'on_demand', enabled: true, config: {} })
+      store.sources.save({ id: 'local', title: 'Local', kind: 'on_demand', command: 'echo', mode: 'auto', enabled: true, config: {} })
 
       const outbox = new DurableOutbox(store)
-      const effects = new EffectsQueue(store, { now: () => new Date(nowMs).toISOString() })
-      let currentState: 'missing' | 'blocked' | 'working' | 'unknown' | 'idle' = 'missing'
+      const effects = new EffectsQueue(store, { now: () => nowMs })
+      const paneHolder: { state: 'missing' | 'blocked' | 'working' | 'unknown' | 'idle' } = { state: 'missing' }
       const submitted: string[] = []
 
       let manager!: SessionManager
@@ -558,27 +558,28 @@ describe('main agent startup hang reproduction across all 6 drivers', () => {
         host: {
           ensureSession: async () => {},
           ensureAgentPane: async () => {
-            currentState = kind === 'claude' || kind === 'pi' ? 'blocked' : 'working'
-            return { paneId: 'w1:p2', agentName: 'famlr-main', state: currentState }
+            paneHolder.state = kind === 'claude' || kind === 'pi' ? 'blocked' : 'working'
+            return { paneId: 'w1:p2', agentName: 'famlr-main', state: paneHolder.state }
           },
-          getAgentState: async () => currentState,
-          getAgentInfo: async () => (currentState === 'missing'
+          getAgentState: async () => paneHolder.state,
+          getAgentInfo: async () => (paneHolder.state === 'missing'
             ? undefined
-            : { paneId: 'w1:p2', agentName: 'famlr-main', state: currentState }),
+            : { paneId: 'w1:p2', agentName: 'famlr-main', state: paneHolder.state }),
           submitPrompt: async (_agentName, text) => {
             submitted.push(text)
-            currentState = 'working'
+            paneHolder.state = 'working'
           },
           sendKeys: async () => {},
           readOutput: async () => '',
           reportMetadata: async () => {},
           closePane: async () => {
-            currentState = 'missing'
+            paneHolder.state = 'missing'
           },
           attachCommand: () => ['herdr', 'attach'],
         },
         drivers: createBuiltinDrivers(),
         famlrHome: baseDirectory,
+        defaultCwd: baseDirectory,
         wikiDir: path.join(baseDirectory, 'wiki'),
         runtimeDir: path.join(baseDirectory, 'runtime'),
         socketPath: path.join(baseDirectory, 'famlr.sock'),
@@ -594,11 +595,11 @@ describe('main agent startup hang reproduction across all 6 drivers', () => {
 
       expect(submitted).toHaveLength(0)
 
-      if (currentState === 'working') {
-        currentState = 'unknown'
+      if (paneHolder.state === 'working') {
+        paneHolder.state = 'unknown'
         await manager.pollAgents()
       }
-      currentState = 'idle'
+      paneHolder.state = 'idle'
       await manager.pollAgents()
 
       expect(submitted, `driver=${kind} should flush queued initial candidate once main settles to idle`).toHaveLength(1)
@@ -676,9 +677,9 @@ describe('main agent startup hang reproduction across all 6 drivers', () => {
           defaultExecutorDriver: kind,
         })
         store.policyVersions.save(policy, 'test')
-        store.sources.save({ id: 'local', kind: 'on_demand', enabled: true, config: {} })
+        store.sources.save({ id: 'local', title: 'Local', kind: 'on_demand', command: 'echo', mode: 'auto', enabled: true, config: {} })
         const outbox = new DurableOutbox(store)
-        const effects = new EffectsQueue(store, { now: () => new Date(nowMs).toISOString() })
+        const effects = new EffectsQueue(store, { now: () => nowMs })
 
         const tmuxHost = new TmuxHost({
           sessionName,
@@ -716,6 +717,7 @@ describe('main agent startup hang reproduction across all 6 drivers', () => {
           host: tmuxHost,
           drivers: createBuiltinDrivers(),
           famlrHome: homeDirectory,
+          defaultCwd: homeDirectory,
           wikiDir: path.join(homeDirectory, 'wiki'),
           runtimeDir: path.join(homeDirectory, 'runtime'),
           socketPath: path.join(homeDirectory, 'famlr.sock'),
