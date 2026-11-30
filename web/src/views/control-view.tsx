@@ -13,7 +13,7 @@ interface ControlViewProperties {
 }
 
 const WORKER_COUNTS = [1, 2, 3, 4, 6, 8]
-const DRIVER_OPTIONS = ['claude', 'codex', 'agy']
+const DRIVER_OPTIONS = ['claude', 'codex', 'agy', 'traex', 'pi', 'dsh']
 const ACCEPT_MODES = ['off', 'observe', 'auto']
 
 function PolicyPanel(properties: Readonly<{

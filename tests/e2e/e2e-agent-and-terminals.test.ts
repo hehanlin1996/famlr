@@ -475,15 +475,24 @@ describe('e2E: agent drivers & helpers', () => {
     expect(agyNoGit.args).toContain('--dangerously-skip-permissions')
     expect(agyNoGit.args).not.toContain('--resume')
 
-    const claudeMinimal = drivers.claude.prepareLaunch(makeLaunchContext())
+    const claudeMinimal = drivers.claude.prepareLaunch(makeLaunchContext({ autonomous: false }))
     expect(claudeMinimal.args).not.toContain('--resume')
     expect(claudeMinimal.args).not.toContain('--model')
+    expect(claudeMinimal.args).not.toContain('--dangerously-skip-permissions')
 
-    const traexMinimal = drivers.traex.prepareLaunch(makeLaunchContext())
+    const traexMinimal = drivers.traex.prepareLaunch(makeLaunchContext({ autonomous: false }))
     expect(traexMinimal.args[0]).toBe('-c')
+    const traexAuto = drivers.traex.prepareLaunch(makeLaunchContext())
+    expect(traexAuto.args).toContain('--dangerously-bypass-approvals-and-sandbox')
 
-    const piMinimal = drivers.pi.prepareLaunch(makeLaunchContext())
+    const piMinimal = drivers.pi.prepareLaunch(makeLaunchContext({ autonomous: false }))
     expect(piMinimal.args).toEqual(['--append-system-prompt', piMinimal.promptPath])
+    const piAuto = drivers.pi.prepareLaunch(makeLaunchContext())
+    expect(piAuto.args).toEqual(['--append-system-prompt', piAuto.promptPath, '--approve'])
+
+    const dshWithModel = drivers.dsh.prepareLaunch(makeLaunchContext({ model: 'deepseek-chat' }))
+    expect(dshWithModel.args).toContain('--model')
+    expect(dshWithModel.args).toContain('deepseek-chat')
   })
 })
 

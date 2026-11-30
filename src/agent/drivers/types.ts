@@ -102,6 +102,18 @@ export function resolveExecutorModel(
   return undefined
 }
 
+/**
+ * Returns deduplicated `[cwd, realpath(cwd)]` so workspace trust configs cover symlinked paths.
+ */
+export function resolveTrustedPaths(cwd: string): string[] {
+  try {
+    return [...new Set([cwd, fs.realpathSync(cwd)])]
+  }
+  catch {
+    return [cwd]
+  }
+}
+
 export interface DriverLaunchContext {
   agentName: string
   role: 'main' | 'executor'

@@ -2,6 +2,26 @@ import type { AgentDriver, DriverKind, DriverLaunchContext, DriverLaunchSpec } f
 import { DriverKindValue } from '../../shared/constants.ts'
 import { hookCommand, writeCommonRuntimeFiles } from './types.ts'
 
+function buildClaudeHooksPayload(context: DriverLaunchContext, isAutonomous: boolean): Record<string, unknown> {
+  return {
+    ...(isAutonomous && { skipDangerousModePermissionPrompt: true }),
+    hooks: {
+      Stop: [
+        {
+          matcher: '',
+          hooks: [{ type: 'command', command: hookCommand(context, 'stop') }],
+        },
+      ],
+      Notification: [
+        {
+          matcher: '',
+          hooks: [{ type: 'command', command: hookCommand(context, 'notification') }],
+        },
+      ],
+    },
+  }
+}
+
 /**
  * Generates launch specs, mcp.json, prompt.md, and Stop/Notification hooks for Claude Code.
  */
@@ -9,33 +29,8 @@ export class ClaudeDriver implements AgentDriver {
   readonly kind: DriverKind = DriverKindValue.Claude
 
   prepareLaunch(context: DriverLaunchContext): DriverLaunchSpec {
-    const hooksPayload = {
-      hooks: {
-        Stop: [
-          {
-            matcher: '',
-            hooks: [
-              {
-                type: 'command',
-                command: hookCommand(context, 'stop'),
-              },
-            ],
-          },
-        ],
-        Notification: [
-          {
-            matcher: '',
-            hooks: [
-              {
-                type: 'command',
-                command: hookCommand(context, 'notification'),
-              },
-            ],
-          },
-        ],
-      },
-    }
-
+    const isAutonomous = context.autonomous !== false
+    const hooksPayload = buildClaudeHooksPayload(context, isAutonomous)
     const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, hooksPayload)
     const arguments_: string[] = []
 
@@ -54,9 +49,10 @@ export class ClaudeDriver implements AgentDriver {
       hooksPath,
       '--append-system-prompt-file',
       promptPath,
-      '--dangerously-skip-permissions',
     )
-
+    if (isAutonomous) {
+      arguments_.push('--dangerously-skip-permissions')
+    }
     if (context.model !== undefined && context.model !== '') {
       arguments_.push('--model', context.model)
     }

@@ -8,9 +8,18 @@ import { isIdleCloseableState, ticketIdFromAgentName } from './types.ts'
 
 const MAIN_AGENT_NAME = 'famlr-main'
 const DEFAULT_SUBMIT_GRACE_MS = 2500
+const SESSION_LOG_SCOPE = 'session'
 
 function shouldQueueForState(state: AgentPaneState, activeTurnCount: number): boolean {
-  return state === 'working' || state === AgentPaneStateValue.Blocked || (state === 'unknown' && activeTurnCount > 0)
+  return (
+    state === AgentPaneStateValue.Working
+    || state === AgentPaneStateValue.Blocked
+    || (state === AgentPaneStateValue.Unknown && activeTurnCount > 0)
+  )
+}
+
+function isSettledState(state: AgentPaneState): boolean {
+  return state === AgentPaneStateValue.Idle || state === AgentPaneStateValue.Done
 }
 
 async function readPolledAgentInfo(
@@ -102,10 +111,65 @@ export class DeliveryQueue {
     return Date.now() - submittedAt < graceMs
   }
 
+  private async tryUnblockStartupIfNeeded(
+    agentName: string,
+    state: AgentPaneState,
+    activeTurnCount: number,
+  ): Promise<AgentPaneState> {
+    if (
+      state !== AgentPaneStateValue.Blocked
+      || activeTurnCount > 0
+      || !this.opts.host.tryAcceptStartupGate
+    ) {
+      return state
+    }
+    const kind = this.panes.getAgentDriverKind(agentName)
+    const isUnblocked = await this.opts.host.tryAcceptStartupGate(agentName, kind)
+    if (!isUnblocked) {
+      return state
+    }
+    const refreshed = await this.opts.host.getAgentState(agentName)
+    this.lastObservedState.set(agentName, refreshed)
+    return refreshed
+  }
+
+  private async submitMainPendingWhenReady(pending: PendingDelivery[]): Promise<void> {
+    await this.panes.ensureMainPane()
+    const state = await this.tryUnblockStartupIfNeeded(
+      MAIN_AGENT_NAME,
+      await this.opts.host.getAgentState(MAIN_AGENT_NAME),
+      0,
+    )
+    this.lastObservedState.set(MAIN_AGENT_NAME, state)
+    if (shouldQueueForState(state, 0)) {
+      this.pendingMessages.set(MAIN_AGENT_NAME, pending)
+      return
+    }
+    await this.submitBatch(MAIN_AGENT_NAME, pending)
+  }
+
+  private async handleSettledPollState(
+    agentName: string,
+    activeCount: number,
+    pendingCount: number,
+  ): Promise<void> {
+    if (activeCount > 0) {
+      if (this.isWithinSubmitGrace(agentName)) {
+        this.lastObservedState.set(agentName, AgentPaneStateValue.Working)
+        return
+      }
+      await this.completeTurnAndFlush(agentName)
+      return
+    }
+    if (pendingCount > 0) {
+      await this.completeTurnAndFlush(agentName)
+    }
+  }
+
   private logMissingAgentPane(agentName: string, ticketId: string | undefined): void {
     const active = this.activeTurns.get(agentName) ?? []
     const pending = this.pendingMessages.get(agentName)
-    logStderr('session', 'agent.pane_missing', {
+    logStderr(SESSION_LOG_SCOPE, 'agent.pane_missing', {
       agentName,
       ...(ticketId !== undefined && ticketId !== '' && { ticketId }),
       activeTurnCount: active.length,
@@ -135,9 +199,8 @@ export class DeliveryQueue {
       this.recordCompletedTurnItems(active)
       const pending = this.pendingMessages.get(agentName)
       if (pending && pending.length > 0) {
-        await this.panes.ensureMainPane()
         this.pendingMessages.delete(agentName)
-        await this.submitBatch(agentName, pending)
+        await this.submitMainPendingWhenReady(pending)
       }
     }
   }
@@ -159,7 +222,7 @@ export class DeliveryQueue {
       text: fallback.text,
       at: this.now(),
     })
-    logStderr('session', 'main.notice.fallback_reply', {
+    logStderr(SESSION_LOG_SCOPE, 'main.notice.fallback_reply', {
       ticketId: fallback.ticketId,
       kind: fallback.purpose,
     })
@@ -186,6 +249,13 @@ export class DeliveryQueue {
   private recordCompletedTurnItems(active: PendingDelivery[]): void {
     for (const item of active) {
       this.recordCompletedItem(item)
+    }
+  }
+
+  private getTurnCounts(agentName: string): { activeCount: number, pendingCount: number } {
+    return {
+      activeCount: this.activeTurns.get(agentName)?.length ?? 0,
+      pendingCount: this.pendingMessages.get(agentName)?.length ?? 0,
     }
   }
 
@@ -221,10 +291,11 @@ export class DeliveryQueue {
     }
 
     const activeTurnCount = this.activeTurns.get(agentName)?.length ?? 0
+    state = await this.tryUnblockStartupIfNeeded(agentName, state, activeTurnCount)
 
     if (shouldQueueForState(state, activeTurnCount)) {
       this.pushPending(agentName, delivery)
-      logStderr('session', 'deliver.queued', {
+      logStderr(SESSION_LOG_SCOPE, 'deliver.queued', {
         agentName,
         state,
         activeTurnCount,
@@ -244,7 +315,7 @@ export class DeliveryQueue {
     const queued = this.pendingMessages.get(agentName) ?? []
     this.pendingMessages.delete(agentName)
     const batch = [...queued, delivery]
-    logStderr('session', 'deliver.submit', {
+    logStderr(SESSION_LOG_SCOPE, 'deliver.submit', {
       agentName,
       state,
       activeTurnCount,
@@ -265,7 +336,7 @@ export class DeliveryQueue {
     await this.opts.host.submitPrompt(agentName, combinedText)
     this.observedWorking.delete(agentName)
     this.lastSubmittedAt.set(agentName, Date.now())
-    this.lastObservedState.set(agentName, 'working')
+    this.lastObservedState.set(agentName, AgentPaneStateValue.Working)
     this.blockedAlerted.delete(agentName)
 
     const existingActive = this.activeTurns.get(agentName) ?? []
@@ -304,11 +375,10 @@ export class DeliveryQueue {
   }
 
   async pollSingleAgent(agentName: string): Promise<void> {
-    const previous = this.lastObservedState.get(agentName)
-    const { state: next, sessionId } = await readPolledAgentInfo(this.opts.host, agentName)
-    this.lastObservedState.set(agentName, next)
+    const { state: polledState, sessionId } = await readPolledAgentInfo(this.opts.host, agentName)
+    this.lastObservedState.set(agentName, polledState)
 
-    if (next === AgentPaneStateValue.Missing) {
+    if (polledState === AgentPaneStateValue.Missing) {
       await this.handleMissingPolledAgent(agentName)
       return
     }
@@ -318,19 +388,19 @@ export class DeliveryQueue {
       this.panes.syncObservedSessionId(ticketId, sessionId)
     }
 
-    if (next === 'working') {
+    const { activeCount, pendingCount } = this.getTurnCounts(agentName)
+    const next = await this.tryUnblockStartupIfNeeded(agentName, polledState, activeCount)
+
+    if (next === AgentPaneStateValue.Working) {
       this.observedWorking.add(agentName)
+      return
     }
     if (next === AgentPaneStateValue.Blocked) {
       this.emitBlockedAlert(agentName, ticketId)
       return
     }
-    if (previous === 'working' && (next === 'idle' || next === 'done')) {
-      if (this.isWithinSubmitGrace(agentName)) {
-        this.lastObservedState.set(agentName, 'working')
-        return
-      }
-      await this.completeTurnAndFlush(agentName)
+    if (isSettledState(next)) {
+      await this.handleSettledPollState(agentName, activeCount, pendingCount)
     }
   }
 
@@ -350,7 +420,8 @@ export class DeliveryQueue {
     if (pending && pending.length > 0) {
       this.pendingMessages.delete(agentName)
       if (agentName === MAIN_AGENT_NAME) {
-        await this.panes.ensureMainPane()
+        await this.submitMainPendingWhenReady(pending)
+        return
       }
       await this.submitBatch(agentName, pending)
       return

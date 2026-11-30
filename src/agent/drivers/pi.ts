@@ -1,6 +1,16 @@
 import type { AgentDriver, DriverKind, DriverLaunchContext, DriverLaunchSpec } from './types.ts'
+import fs from 'node:fs'
+import path from 'node:path'
 import { DriverKindValue } from '../../shared/constants.ts'
+import { ensureGitInfoExclude } from './skill-injection.ts'
 import { writeCommonRuntimeFiles } from './types.ts'
+
+function stagePiProjectMcpConfig(cwd: string, mcpConfigPath: string): void {
+  const piDirectory = path.join(cwd, '.pi')
+  fs.mkdirSync(piDirectory, { recursive: true })
+  fs.copyFileSync(mcpConfigPath, path.join(piDirectory, 'mcp.json'))
+  ensureGitInfoExclude(cwd)
+}
 
 /**
  * Generates launch specs, mcp.json, and prompt.md for `pi` coding assistant.
@@ -10,7 +20,12 @@ export class PiDriver implements AgentDriver {
 
   prepareLaunch(context: DriverLaunchContext): DriverLaunchSpec {
     const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, {})
+    stagePiProjectMcpConfig(context.cwd, mcpConfigPath)
+
     const arguments_: string[] = ['--append-system-prompt', promptPath]
+    if (context.autonomous !== false) {
+      arguments_.push('--approve')
+    }
 
     if (context.resumeSessionId !== undefined && context.resumeSessionId !== '') {
       arguments_.push('--session', context.resumeSessionId)

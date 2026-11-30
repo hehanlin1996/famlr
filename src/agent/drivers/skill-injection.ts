@@ -8,7 +8,7 @@ const AGENTS_DIR_NAME = '.agents'
 const AGENTS_SKILLS_REL = path.join(AGENTS_DIR_NAME, SKILLS_DIR_NAME)
 const AGENTS_SKILLS_JSON_REL = path.join(AGENTS_DIR_NAME, 'skills.json')
 const CLAUDE_SKILLS_REL = path.join('.claude', SKILLS_DIR_NAME)
-const EXCLUDE_ENTRIES = ['.agents/skills/', '.agents/skills.json', '.claude/skills/', '.agents/plugins/famlr/']
+const EXCLUDE_ENTRIES = ['.agents/skills/', '.agents/skills.json', '.claude/skills/', '.agents/plugins/famlr/', '.pi/']
 
 function findBundledSkillsDirectory(): string | undefined {
   let current = path.dirname(new URL(import.meta.url).pathname)
@@ -59,7 +59,7 @@ function resolveGitDirectory(cwd: string): string | undefined {
   return path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath)
 }
 
-function ensureGitInfoExclude(cwd: string): void {
+export function ensureGitInfoExclude(cwd: string): void {
   const gitDirectory = resolveGitDirectory(cwd)
   if (gitDirectory === undefined) {
     return
