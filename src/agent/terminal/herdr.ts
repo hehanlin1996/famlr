@@ -338,7 +338,7 @@ export class HerdrHost implements TerminalHost {
       PANE_COMMAND,
       'run',
       paneId,
-      buildShellCommandLine(spec.kind, spec.args),
+      buildShellCommandLine(spec.kind, spec.args, spec.env),
     ], true)
     if (runResult.exitCode !== 0) {
       await this.closePane(paneId)

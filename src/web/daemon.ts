@@ -2,8 +2,10 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
+import { loadFamlrConfig } from '../config/index.ts'
+import { assertWebBindAllowed, WEB_AUTH_ENV_VAR } from '../shared/permissions.ts'
 import { isProcessAlive, sleep, stripAgentEnvironment } from '../shared/runtime.ts'
-import { startWebServer } from './server.ts'
+import { resolveConfiguredWebAuthToken, startWebServer } from './server.ts'
 
 export interface WebLockData {
   pid: number
@@ -25,6 +27,7 @@ export interface WebStatusResult {
 export interface WebDaemonOptions {
   host?: string
   port?: number
+  authToken?: string
 }
 
 const DEFAULT_WEB_HOST = '127.0.0.1'
@@ -159,6 +162,7 @@ export async function runWebForeground(famlrHome: string, options?: WebDaemonOpt
     famlrHome,
     host: options?.host,
     port: options?.port,
+    authToken: options?.authToken,
   })
 
   writeWebLock(famlrHome, {
@@ -189,6 +193,51 @@ export async function runWebForeground(famlrHome: string, options?: WebDaemonOpt
   return 0
 }
 
+function resolveBackgroundBindTarget(famlrHome: string, options?: WebDaemonOptions): {
+  host: string
+  port: number
+  resolvedToken?: string
+} {
+  const config = loadFamlrConfig(famlrHome)
+  const host = options?.host ?? config.web.host ?? DEFAULT_WEB_HOST
+  const port = options?.port ?? config.web.port ?? DEFAULT_WEB_PORT
+  const resolvedToken = resolveConfiguredWebAuthToken(famlrHome, options?.authToken)
+  assertWebBindAllowed(host, resolvedToken)
+  return { host, port, resolvedToken }
+}
+
+function spawnBackgroundWebProcess(parameters: {
+  famlrHome: string
+  cliEntryPath: string
+  host: string
+  port: number
+  resolvedToken?: string
+}): void {
+  const { famlrHome, cliEntryPath, host, port, resolvedToken } = parameters
+  fs.mkdirSync(path.join(famlrHome, 'logs'), { recursive: true })
+  const logFd = fs.openSync(path.join(famlrHome, 'logs', 'web.log'), 'a')
+  try {
+    const childEnvironment: NodeJS.ProcessEnv = {
+      ...stripAgentEnvironment(process.env),
+      FAMLR_HOME: famlrHome,
+      ...(resolvedToken !== undefined && { [WEB_AUTH_ENV_VAR]: resolvedToken }),
+    }
+    const child = spawn(
+      process.execPath,
+      [cliEntryPath, '--home', famlrHome, 'web', 'start', '--foreground', '--host', host, '--port', String(port)],
+      {
+        detached: true,
+        stdio: ['ignore', logFd, logFd],
+        env: childEnvironment,
+      },
+    )
+    child.unref()
+  }
+  finally {
+    fs.closeSync(logFd)
+  }
+}
+
 export async function webStartBackground(
   famlrHome: string,
   cliEntryPath: string,
@@ -199,26 +248,8 @@ export async function webStartBackground(
     return current
   }
 
-  const host = options?.host ?? DEFAULT_WEB_HOST
-  const port = options?.port ?? DEFAULT_WEB_PORT
-
-  fs.mkdirSync(path.join(famlrHome, 'logs'), { recursive: true })
-  const logFd = fs.openSync(path.join(famlrHome, 'logs', 'web.log'), 'a')
-  try {
-    const child = spawn(
-      process.execPath,
-      [cliEntryPath, '--home', famlrHome, 'web', 'start', '--foreground', '--host', host, '--port', String(port)],
-      {
-        detached: true,
-        stdio: ['ignore', logFd, logFd],
-        env: { ...stripAgentEnvironment(process.env), FAMLR_HOME: famlrHome },
-      },
-    )
-    child.unref()
-  }
-  finally {
-    fs.closeSync(logFd)
-  }
+  const target = resolveBackgroundBindTarget(famlrHome, options)
+  spawnBackgroundWebProcess({ famlrHome, cliEntryPath, ...target })
 
   const deadline = Date.now() + START_TIMEOUT_MS
   while (Date.now() < deadline) {
@@ -264,5 +295,6 @@ export async function webRestartBackground(
   return webStartBackground(famlrHome, cliEntryPath, {
     host: options?.host ?? previous.host ?? undefined,
     port: options?.port ?? previous.port ?? undefined,
+    authToken: options?.authToken,
   })
 }

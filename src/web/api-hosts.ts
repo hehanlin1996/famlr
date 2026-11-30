@@ -2,8 +2,9 @@ import type http from 'node:http'
 import type { HostBackendKind, HostCapabilitiesDto, HostSessionDto } from '../shared/web-contract.ts'
 import type { HostSessionBridge } from './host-bridge.ts'
 import { loadFamlrConfig } from '../config/index.ts'
+import { WebHostInputRequestSchema } from '../shared/web-contract.ts'
 import { createHerdrHostBridge, resolveHostBridge } from './host-bridge.ts'
-import { ApiError } from './http-utilities.ts'
+import { ApiError, parseSchemaBody } from './http-utilities.ts'
 import { buildPaneDelta, isPaneDeltaEfficient } from './pane-delta.ts'
 
 export interface HostSessionsResponse {
@@ -32,10 +33,9 @@ export async function listHostSessions(
 }
 
 function parsePaneInputBody(body: Record<string, unknown>): { text: string, keys: string[] } {
-  const text = typeof body.text === 'string' ? body.text : ''
-  const keys = Array.isArray(body.keys)
-    ? body.keys.filter((item): item is string => typeof item === 'string' && item !== '')
-    : []
+  const parsed = parseSchemaBody(WebHostInputRequestSchema, body)
+  const text = parsed.text ?? ''
+  const keys = (parsed.keys ?? []).filter(item => item !== '')
   if (text === '' && keys.length === 0) {
     throw new ApiError(400, 'badRequest', 'text or keys is required')
   }

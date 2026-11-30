@@ -19,17 +19,18 @@ export {
   type WebStatusResult,
   webStop,
 } from './daemon.ts'
-export { startWebServer, type WebServerHandle, type WebServerOptions } from './server.ts'
+export { resolveConfiguredWebAuthToken, startWebServer, type WebServerHandle, type WebServerOptions } from './server.ts'
 
 interface ParsedWebFlags {
   host?: string
   port?: number
+  authToken?: string
   foreground: boolean
 }
 
-function parseRequiredHost(raw: string | undefined): string {
+function parseRequiredOption(raw: string | undefined, usage: string): string {
   if (raw === undefined || raw === '') {
-    throw new Error('Usage: famlr web [start [--foreground] | stop | restart | status] [--host <addr>] [--port <port>]')
+    throw new Error(usage)
   }
   return raw
 }
@@ -42,9 +43,12 @@ function parsePortNumber(raw: string | undefined): number {
   return parsed
 }
 
+const WEB_USAGE = 'Usage: famlr web [start [--foreground] | stop | restart | status] [--host <addr>] [--port <port>] [--auth-token <token>]'
+
 function parseWebFlags(arguments_: string[]): ParsedWebFlags {
   let host: string | undefined
   let port: number | undefined
+  let authToken: string | undefined
   let isForeground = false
 
   for (let index = 0; index < arguments_.length; index += 1) {
@@ -54,7 +58,7 @@ function parseWebFlags(arguments_: string[]): ParsedWebFlags {
       continue
     }
     if (token === '--host') {
-      host = parseRequiredHost(arguments_.at(index + 1))
+      host = parseRequiredOption(arguments_.at(index + 1), WEB_USAGE)
       index += 1
       continue
     }
@@ -63,10 +67,15 @@ function parseWebFlags(arguments_: string[]): ParsedWebFlags {
       index += 1
       continue
     }
+    if (token === '--auth-token') {
+      authToken = parseRequiredOption(arguments_.at(index + 1), WEB_USAGE)
+      index += 1
+      continue
+    }
     throw new Error(`Unknown web option: ${token}`)
   }
 
-  return { host, port, foreground: isForeground }
+  return { host, port, authToken, foreground: isForeground }
 }
 
 function writeJson(payload: unknown): void {
@@ -95,18 +104,23 @@ export async function runWebCommand(
   }
   if (sub === 'start') {
     const flags = parseWebFlags(rest)
+    const webOptions = { host: flags.host, port: flags.port, authToken: flags.authToken }
     if (flags.foreground) {
-      return runWebForeground(famlrHome, { host: flags.host, port: flags.port })
+      return runWebForeground(famlrHome, webOptions)
     }
-    writeJson(await webStartBackground(famlrHome, cliEntryPath, { host: flags.host, port: flags.port }))
+    writeJson(await webStartBackground(famlrHome, cliEntryPath, webOptions))
     return 0
   }
   if (sub === 'restart') {
     const flags = parseWebFlags(rest)
-    writeJson(await webRestartBackground(famlrHome, cliEntryPath, { host: flags.host, port: flags.port }))
+    writeJson(await webRestartBackground(famlrHome, cliEntryPath, {
+      host: flags.host,
+      port: flags.port,
+      authToken: flags.authToken,
+    }))
     return 0
   }
 
   const flags = parseWebFlags(arguments_)
-  return runWebForeground(famlrHome, { host: flags.host, port: flags.port })
+  return runWebForeground(famlrHome, { host: flags.host, port: flags.port, authToken: flags.authToken })
 }

@@ -171,7 +171,7 @@ export function parseInlineMarkdown(text: string): MarkdownInline[] {
       index = matched.nextIndex
     }
     else {
-      pushPlainText(nodes, text[index] ?? '')
+      pushPlainText(nodes, text[index])
       index += 1
     }
   }
@@ -243,19 +243,16 @@ function isTableDelimiterRow(line: string): boolean {
     return false
   }
   const cells = splitTableCells(line)
-  if (cells.length === 0) {
-    return false
-  }
-  return cells.every(cell => /^:?-{3,}:?$/.test(cell))
+  return cells.length > 0 && cells.every(cell => /^:?-{3,}:?$/.test(cell))
 }
 
 function parseFencedCodeBlock(lines: string[], startIndex: number): { block: MarkdownBlock, nextIndex: number } {
-  const opener = lines[startIndex]?.trimStart() ?? ''
+  const opener = lines[startIndex].trimStart()
   const language = opener.slice(FENCE_PREFIX.length).trim()
   const codeLines: string[] = []
   let index = startIndex + 1
   while (index < lines.length) {
-    const current = lines[index] ?? ''
+    const current = lines[index]
     if (current.trimStart().startsWith(FENCE_PREFIX)) {
       return {
         block: { type: 'code', language, code: codeLines.join('\n') },
@@ -275,7 +272,7 @@ function parseBlockquote(lines: string[], startIndex: number): { block: Markdown
   const innerLines: string[] = []
   let index = startIndex
   while (index < lines.length) {
-    const line = lines[index] ?? ''
+    const line = lines[index]
     if (!line.trimStart().startsWith('>')) {
       break
     }
@@ -293,7 +290,7 @@ function parseListBlock(lines: string[], startIndex: number, isOrdered: boolean)
   const items: MarkdownInline[][] = []
   let index = startIndex
   while (index < lines.length) {
-    const line = lines[index] ?? ''
+    const line = lines[index]
     const itemText = isOrdered ? extractOrderedListItem(line) : extractUnorderedListItem(line)
     if (itemText === null) {
       break
@@ -308,12 +305,12 @@ function parseListBlock(lines: string[], startIndex: number, isOrdered: boolean)
 }
 
 function parseTableBlock(lines: string[], startIndex: number): { block: MarkdownBlock, nextIndex: number } {
-  const headerCells = splitTableCells(lines[startIndex] ?? '')
+  const headerCells = splitTableCells(lines[startIndex])
   const headers = headerCells.map(cell => parseInlineMarkdown(cell))
   const rows: MarkdownInline[][][] = []
   let index = startIndex + 2
   while (index < lines.length) {
-    const line = lines[index] ?? ''
+    const line = lines[index]
     if (line.trim() === '' || !line.includes('|')) {
       break
     }
@@ -328,7 +325,7 @@ function parseTableBlock(lines: string[], startIndex: number): { block: Markdown
 }
 
 function isTableStart(lines: string[], index: number): boolean {
-  const line = lines[index] ?? ''
+  const line = lines[index]
   const nextLine = lines[index + 1] ?? ''
   return line.includes('|') && nextLine !== '' && isTableDelimiterRow(nextLine)
 }
@@ -338,7 +335,7 @@ function isListLine(line: string): boolean {
 }
 
 function isBlockBoundary(lines: string[], index: number): boolean {
-  const line = lines[index] ?? ''
+  const line = lines[index]
   const trimmed = line.trim()
   if (trimmed === '' || trimmed.startsWith(FENCE_PREFIX) || trimmed.startsWith('>')) {
     return true
@@ -356,7 +353,7 @@ function parseParagraph(lines: string[], startIndex: number): { block: MarkdownB
     if (index > startIndex && isBlockBoundary(lines, index)) {
       break
     }
-    paragraphLines.push(parseInlineMarkdown(lines[index] ?? ''))
+    paragraphLines.push(parseInlineMarkdown(lines[index]))
     index += 1
   }
   return {
@@ -366,7 +363,7 @@ function parseParagraph(lines: string[], startIndex: number): { block: MarkdownB
 }
 
 function parseBlockAt(lines: string[], index: number): { block: MarkdownBlock, nextIndex: number } {
-  const line = lines[index] ?? ''
+  const line = lines[index]
   if (line.trimStart().startsWith(FENCE_PREFIX)) {
     return parseFencedCodeBlock(lines, index)
   }
@@ -399,7 +396,7 @@ function parseMarkdownLines(lines: string[]): MarkdownBlock[] {
   const blocks: MarkdownBlock[] = []
   let index = 0
   while (index < lines.length) {
-    if ((lines[index] ?? '').trim() === '') {
+    if (lines[index].trim() === '') {
       index += 1
     }
     else {
@@ -443,7 +440,7 @@ function closeUnclosedMarker(line: string, marker: string): string {
   if (parts.length % 2 === 1) {
     return line
   }
-  const tail = parts.at(-1) ?? ''
+  const tail = parts.at(-1)!
   return tail.trim() === '' ? line : `${line}${marker}`
 }
 
@@ -453,7 +450,7 @@ export function prepareStreamingMarkdown(source: string): string {
     return source
   }
   const lastIndex = lines.length - 1
-  let lastLine = closeTrailingPartialLink(lines[lastIndex] ?? '')
+  let lastLine = closeTrailingPartialLink(lines[lastIndex])
   lastLine = closeUnclosedMarker(lastLine, '`')
   lastLine = closeUnclosedMarker(lastLine, DOUBLE_STAR)
   lastLine = closeUnclosedMarker(lastLine, DOUBLE_TILDE)

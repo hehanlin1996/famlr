@@ -1,7 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { readLastLogLines, resolveLogPath } from '../shared/logs.ts'
-import { ApiError, execCommand } from './http-utilities.ts'
+import { WebWikiWriteRequestSchema } from '../shared/web-contract.ts'
+import { ApiError, execCommand, parseSchemaBody } from './http-utilities.ts'
 
 const VALID_LOG_TARGETS = new Set(['daemon', 'feishu', 'cron'])
 const INVALID_WIKI_PATH_MESSAGE = 'Invalid wiki file path'
@@ -81,13 +82,14 @@ export async function writeWikiFile(
   famlrHome: string,
   body: Record<string, unknown>,
 ): Promise<{ ok: true, path: string, committed: boolean }> {
-  if (typeof body.content !== 'string') {
-    throw new ApiError(400, 'badRequest', 'content must be a string')
+  const normalizedBody = {
+    path: typeof body.path === 'string' ? body.path : undefined,
+    content: body.content,
   }
-  const relativePath = typeof body.path === 'string' ? body.path : undefined
-  const { wikiDirectory, resolvedPath, posixRelative } = resolveSafeWikiPath(famlrHome, relativePath)
+  const parsed = parseSchemaBody(WebWikiWriteRequestSchema, normalizedBody)
+  const { wikiDirectory, resolvedPath, posixRelative } = resolveSafeWikiPath(famlrHome, parsed.path)
   fs.mkdirSync(path.dirname(resolvedPath), { recursive: true })
-  fs.writeFileSync(resolvedPath, body.content, 'utf8')
+  fs.writeFileSync(resolvedPath, parsed.content, 'utf8')
 
   let isCommitted = false
   if (fs.existsSync(path.join(wikiDirectory, '.git'))) {

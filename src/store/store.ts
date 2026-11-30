@@ -15,7 +15,7 @@ import type {
 import type { PolicyConfig, SourceHealth, SourceRecord } from './policy.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
-import { migrateGoalsSchema, migrateMemoryUpkeepPrompt } from './migrations.ts'
+import { migrateGoalsSchema, migrateMemoryUpkeepPrompt, migrateOutboxChannelIndex } from './migrations.ts'
 import { PolicyConfigSchema, SourceRecordSchema } from './policy.ts'
 import { initializeSchema } from './schema.ts'
 import { Versions } from './versions.ts'
@@ -36,11 +36,39 @@ export interface SourceRepo {
 
 export type { GoalRepo } from '../core/index.ts'
 
+export interface TriggerQueryOptions {
+  limit?: number
+  offset?: number
+  source?: string
+  threadId?: string
+}
+
 export interface StoreQueries {
   tickets: (options?: { limit?: number, offset?: number, ended?: boolean }) => PageResult<Ticket>
-  triggers: (options?: { limit?: number, offset?: number, source?: string }) => PageResult<Trigger>
+  triggers: (options?: TriggerQueryOptions) => PageResult<Trigger>
   decisions: (options?: { limit?: number, offset?: number, threadKey?: string }) => PageResult<Decision>
   threads: (options?: { limit?: number, offset?: number }) => PageResult<Thread>
+}
+
+function buildTriggerWhereClause(options: TriggerQueryOptions): { whereSql: string, bindings: Array<string | null> } {
+  const clauses: string[] = []
+  const bindings: Array<string | null> = []
+  if (options.source !== undefined && options.source !== '') {
+    clauses.push('source = ?')
+    bindings.push(options.source)
+  }
+  if (options.threadId !== undefined && options.threadId !== '') {
+    const sourceFilter = options.source !== undefined && options.source !== '' ? options.source : null
+    clauses.push(
+      `(json_extract(payload, '$.channel.thread.id') = ?`
+      + ` OR EXISTS (SELECT 1 FROM json_each(payload, '$.threads')`
+      + ` WHERE json_extract(value, '$.id') = ?`
+      + ` AND (? IS NULL OR json_extract(value, '$.source') = ?)))`,
+    )
+    bindings.push(options.threadId, options.threadId, sourceFilter, sourceFilter)
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+  return { whereSql, bindings }
 }
 
 /**
@@ -65,6 +93,7 @@ export class SqliteStore implements Repositories {
   constructor(databasePath: string) {
     this.db = new DatabaseSync(databasePath)
     migrateGoalsSchema(this.db)
+    migrateOutboxChannelIndex(this.db)
     initializeSchema(this.db)
 
     this.triggers = this.buildTriggersRepo()
@@ -355,20 +384,16 @@ export class SqliteStore implements Repositories {
     return { items: rows.map(r => JSON.parse(r.payload) as Ticket), total: totalRow.total }
   }
 
-  private queryTriggers(options: { limit?: number, offset?: number, source?: string } = {}): PageResult<Trigger> {
+  private queryTriggers(options: TriggerQueryOptions = {}): PageResult<Trigger> {
     const limit = options.limit ?? 50
     const offset = options.offset ?? 0
-    const hasSource = options.source !== undefined
-    const totalRow = hasSource
-      ? (this.db.prepare('SELECT COUNT(*) AS total FROM triggers WHERE source = ?').get(options.source!) as { total: number })
-      : (this.db.prepare('SELECT COUNT(*) AS total FROM triggers').get() as { total: number })
-    const rows = hasSource
-      ? (this.db
-          .prepare('SELECT payload FROM triggers WHERE source = ? ORDER BY at DESC LIMIT ? OFFSET ?')
-          .all(options.source!, limit, offset) as unknown as Array<{ payload: string }>)
-      : (this.db
-          .prepare('SELECT payload FROM triggers ORDER BY at DESC LIMIT ? OFFSET ?')
-          .all(limit, offset) as unknown as Array<{ payload: string }>)
+    const { whereSql, bindings } = buildTriggerWhereClause(options)
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS total FROM triggers ${whereSql}`)
+      .get(...bindings) as { total: number }
+    const rows = this.db
+      .prepare(`SELECT payload FROM triggers ${whereSql} ORDER BY at DESC LIMIT ? OFFSET ?`)
+      .all(...bindings, limit, offset) as unknown as Array<{ payload: string }>
     return { items: rows.map(r => JSON.parse(r.payload) as Trigger), total: totalRow.total }
   }
 

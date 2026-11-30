@@ -4,6 +4,12 @@ import { BusClient } from '../../bus/client.ts'
 import { resolveSocketPath } from '../../shared/runtime.ts'
 import { openSqliteStore } from '../../store/index.ts'
 
+const OFFLINE_SOCKET_ERROR_CODES: ReadonlySet<string> = new Set([
+  'ENOENT',
+  'ECONNREFUSED',
+  'ENOTSOCK',
+])
+
 export async function tryBusRpc<T>(
   famlrHome: string,
   request: Parameters<BusClient['rpc']>[0],
@@ -17,7 +23,7 @@ export async function tryBusRpc<T>(
   }
   catch (error) {
     const code = (error as NodeJS.ErrnoException).code
-    if (code === 'ENOENT' || code === 'ECONNREFUSED') {
+    if (code !== undefined && OFFLINE_SOCKET_ERROR_CODES.has(code)) {
       return undefined
     }
     throw error
