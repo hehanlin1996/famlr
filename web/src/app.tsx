@@ -2,7 +2,7 @@ import type { ReactElement } from 'react'
 import type { TranslationKey } from './i18n.ts'
 import type { ChatMessage, Lang, OverviewData, ViewId } from './types.ts'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { apiFetch } from './api.ts'
+import { apiFetch, buildSseUrl } from './api.ts'
 import { Sidebar } from './components/sidebar.tsx'
 import { TicketModal } from './components/ticket-modal.tsx'
 import { persistLang, resolveInitialLang, translate } from './i18n.ts'
@@ -147,7 +147,7 @@ function useOverviewState(showToast: (message: string) => void): {
     })
     document.addEventListener('visibilitychange', handleVisibility)
 
-    const source = new EventSource('/api/events')
+    const source = new EventSource(buildSseUrl('/api/events'))
     source.addEventListener('overview', (event) => {
       try {
         setOverview(JSON.parse((event as MessageEvent<string>).data) as OverviewData)

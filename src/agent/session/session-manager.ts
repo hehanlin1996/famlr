@@ -125,9 +125,19 @@ export class SessionManager implements AssessorPort, ExecutorPort {
     )
   }
 
+  private isCandidateStillPending(candidate: Candidate): boolean {
+    if (this.delivery.cancelledEvals.has(candidate.evalId)) {
+      return false
+    }
+    if (candidate.triggerIds.length === 0 || candidate.triggerIds[0] === '') {
+      return true
+    }
+    return this.opts.engine.candidate(candidate.triggerIds[0])?.evalId === candidate.evalId
+  }
+
   private async handleDeliverCandidate(candidate: Candidate): Promise<void> {
     await this.withAgentLock(MAIN_AGENT_NAME, async () => {
-      if (this.delivery.cancelledEvals.has(candidate.evalId)) {
+      if (!this.isCandidateStillPending(candidate)) {
         return
       }
       const triggers: Trigger[] = []
@@ -147,6 +157,18 @@ export class SessionManager implements AssessorPort, ExecutorPort {
         triggerId: candidate.triggerIds[0],
       })
     })
+  }
+
+  private async isPostCrashAlreadyStartedReplay(
+    agentName: string,
+    payload: StartPayload,
+    context: { assignmentState: string, pendingInputCount: number },
+  ): Promise<boolean> {
+    if (payload.resume === true || context.pendingInputCount > 0 || context.assignmentState !== 'running') {
+      return false
+    }
+    const paneState = await this.opts.host.getAgentState(agentName)
+    return paneState !== AgentPaneStateValue.Missing
   }
 
   private async handleStartTicket(payload: StartPayload): Promise<void> {
@@ -171,6 +193,15 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       }
 
       try {
+        if (
+          await this.isPostCrashAlreadyStartedReplay(agentName, payload, {
+            assignmentState: assignment.state,
+            pendingInputCount: pendingInputs.length,
+          })
+        ) {
+          return
+        }
+
         const pane = await this.panes.ensureWorkerPane(ticket, assignment)
 
         this.panes.persistAssignmentPane(ticket.id, assignment.id, pane)

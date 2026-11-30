@@ -1,18 +1,19 @@
 import type { SessionManager } from '../agent/session/index.ts'
 import type { TerminalHost } from '../agent/terminal-host.ts'
 import type { FamlrConfig } from '../config/index.ts'
-import type { ChannelReference, DomainEvent, Engine, Goal } from '../core/index.ts'
+import type { ChannelReference, DomainEvent, Engine, Goal, PolicyView } from '../core/index.ts'
 import type { PluginRegistry } from '../plugins/index.ts'
-import type { PolicyConfig, SourceRecord, SqliteStore } from '../store/index.ts'
+import type { DurableOutbox, PolicyConfig, SourceRecord, SqliteStore } from '../store/index.ts'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { asDriverKind, resolveExecutorModel } from '../agent/driver.ts'
 import { HerdrHost, TmuxHost } from '../agent/terminal-host.ts'
-import { buildPolicyView, logStderr } from '../core/index.ts'
+import { buildPolicyView, Engine as EngineImpl, logStderr } from '../core/index.ts'
 import { TerminalHostKind } from '../shared/constants.ts'
 import { isProcessAlive } from '../shared/runtime.ts'
-import { EffectsQueue, PolicyConfigSchema } from '../store/index.ts'
+import { cascadeDisableGoalSources, EffectsQueue, PolicyConfigSchema } from '../store/index.ts'
+import { noticeFromDomainEvent } from './notices.ts'
 
 export function ensureGoalWikiFile(wikiDirectory: string | undefined, goal: Goal): void {
   if (wikiDirectory === undefined || wikiDirectory === '') {
@@ -196,6 +197,58 @@ export function logDomainEvent(event: DomainEvent, getPolicy: () => PolicyConfig
       ticketId: event.ticketId,
     })
   }
+}
+
+export function createDaemonEngine(arguments_: {
+  store: SqliteStore
+  outbox: DurableOutbox
+  effects: EffectsQueue
+  sessionManager: SessionManager
+  evalWindowMs?: number
+  getPolicy: () => PolicyConfig
+  getPolicyView: () => PolicyView
+  scheduleImmediatePass: () => void
+  onDomainEvent?: (event: DomainEvent) => void
+}): Engine {
+  const { store, outbox, effects, sessionManager, getPolicy, getPolicyView } = arguments_
+  return new EngineImpl({
+    repo: store,
+    policy: {
+      isPaused: () => getPolicyView().isPaused(),
+      policyRevision: () => getPolicyView().policyRevision(),
+      isOwner: actor => getPolicyView().isOwner(actor),
+      canControlTicket: (actor, ticket) => getPolicyView().canControlTicket(actor, ticket),
+      resolveScope: (source, meta) => getPolicyView().resolveScope(source, meta),
+      gate: (trigger, context) => getPolicyView().gate(trigger, context),
+      admitsInferred: rules => getPolicyView().admitsInferred(rules),
+      revalidate: (mandate, fallbackActor) => getPolicyView().revalidate(mandate, fallbackActor),
+      sourceMode: source => getPolicyView().sourceMode(source),
+      maxConcurrentExecutors: () => getPolicyView().maxConcurrentExecutors(),
+      stallWatchdog: () => ({ maxNudges: getPolicy().maxStallNudges, nudgeDelayMs: getPolicy().stallNudgeDelayMs }),
+    },
+    assessor: sessionManager,
+    executor: sessionManager,
+    outbox,
+    config: {
+      evalWindowMs: arguments_.evalWindowMs ?? 50,
+      evalTimeoutMs: () => getPolicy().evalTimeoutMs,
+    },
+    events: (event) => {
+      logDomainEvent(event, getPolicy)
+      if (event.type === EVENT_GOAL_AUTO_PAUSED) {
+        cascadeDisableGoalSources(store, event.goalId, 'daemon:goal:auto_pause')
+      }
+      const notice = noticeFromDomainEvent(event, store)
+      if (notice) {
+        effects.enqueue(EFFECT_MAIN_NOTICE, notice.key, {
+          text: notice.text,
+          ...(notice.fallback && { fallback: notice.fallback }),
+        })
+      }
+      store.afterCommit(() => arguments_.scheduleImmediatePass())
+      arguments_.onDomainEvent?.(event)
+    },
+  })
 }
 
 export function createEngineProxy(getEngine: () => Engine): ConstructorParameters<typeof SessionManager>[0]['engine'] {

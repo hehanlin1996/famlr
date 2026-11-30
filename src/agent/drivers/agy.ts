@@ -58,14 +58,30 @@ function readGlobalAgySettings(): Record<string, unknown> {
   }
 }
 
-function buildAgySettings(options: { cwd: string, model?: string, isAutonomous: boolean }): Record<string, unknown> {
+function readMcpServersFromFile(mcpConfigPath: string): Record<string, unknown> {
+  const raw = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8')) as unknown
+  return asPlainRecord(asPlainRecord(raw).mcpServers)
+}
+
+function buildAgySettings(options: {
+  cwd: string
+  mcpConfigPath: string
+  model?: string
+  isAutonomous: boolean
+}): Record<string, unknown> {
   const baseSettings = readGlobalAgySettings()
   const existingTrusted = Array.isArray(baseSettings.trustedWorkspaces)
     ? baseSettings.trustedWorkspaces.filter((item): item is string => typeof item === 'string')
     : []
+  const existingMcpServers = asPlainRecord(baseSettings.mcpServers)
+  const famlrMcpServers = readMcpServersFromFile(options.mcpConfigPath)
   const nextSettings: Record<string, unknown> = {
     ...baseSettings,
     trustedWorkspaces: [...new Set([...existingTrusted, ...resolveTrustedPaths(options.cwd)])],
+    mcpServers: {
+      ...existingMcpServers,
+      ...famlrMcpServers,
+    },
   }
   if (options.isAutonomous) {
     const existingSecurity = asPlainRecord(baseSettings.security)
@@ -88,8 +104,8 @@ function buildAgySettings(options: { cwd: string, model?: string, isAutonomous: 
 }
 
 /**
- * Generates launch specs and workspace plugin bundle (`mcp_config.json`, `hooks.json`,
- * and `rules/AGENTS.md`) for Antigravity CLI (`agy`).
+ * Generates launch specs, `agy-settings.json` (including `mcpServers.famlr`), and workspace plugin
+ * bundle (`mcp_config.json`, `hooks.json`, and `rules/AGENTS.md`) for Antigravity CLI (`agy`).
  */
 export class AgyDriver implements AgentDriver {
   readonly kind: DriverKind = DriverKindValue.Agy
@@ -110,10 +126,15 @@ export class AgyDriver implements AgentDriver {
       },
     }
 
-    const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, hooksPayload)
+    const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, hooksPayload, DriverKindValue.Agy)
     const isAutonomous = context.autonomous !== false
     const settingsPath = path.join(context.runtimeDir, 'agy-settings.json')
-    const settingsPayload = buildAgySettings({ cwd: context.cwd, model: context.model, isAutonomous })
+    const settingsPayload = buildAgySettings({
+      cwd: context.cwd,
+      mcpConfigPath,
+      model: context.model,
+      isAutonomous,
+    })
     fs.writeFileSync(settingsPath, `${JSON.stringify(settingsPayload, null, 2)}\n`, 'utf8')
     writeAgyPluginBundle({
       cwd: context.cwd,

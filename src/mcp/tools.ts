@@ -1,14 +1,16 @@
 import type { BusClient } from '../bus/client.ts'
 import type { GoalStatus, Ticket } from '../core/index.ts'
+import type { McpToolName } from '../shared/permissions.ts'
 import { z } from 'zod'
 import {
   ChannelRefSchema as ChannelReferenceSchema,
   DecisionOutcomeSchema,
   ThreadRefSchema as ThreadReferenceSchema,
 } from '../bus/protocol.ts'
+import { isMcpToolAllowed } from '../shared/permissions.ts'
 import { SourceRecordSchema } from '../store/index.ts'
 
-export type McpRole = 'main' | 'executor' | 'cli'
+export type { McpRole } from '../shared/permissions.ts'
 
 export interface McpToolDefinition<TArguments = unknown> {
   name: string
@@ -16,6 +18,10 @@ export interface McpToolDefinition<TArguments = unknown> {
   schema: z.ZodType<TArguments>
   inputSchema: Record<string, unknown>
   handler: (arguments_: TArguments) => Promise<unknown>
+}
+
+interface BuiltinMcpToolDefinition<TArguments = unknown> extends McpToolDefinition<TArguments> {
+  name: McpToolName
 }
 
 export interface CreateMcpToolsOptions {
@@ -62,7 +68,7 @@ const ReportArgumentsSchema = z.object({
   notify: z.boolean().optional(),
   requestTicket: ReportTicketRequestSchema.optional(),
   wakeAt: z.string().optional().describe('ISO time to be woken up again. Only valid with state "waiting".'),
-  wakeInSec: z.number().int().positive().max(604_800).optional().describe('Seconds until Famlr wakes you up again. Only valid with state "waiting".'),
+  wakeInSec: z.number().int().min(1).max(604_800).optional().describe('Seconds until Famlr wakes you up again. Only valid with state "waiting".'),
   at: z.string().optional(),
 })
 
@@ -95,11 +101,13 @@ const QueryArgumentsSchema = z.object({
     'versions',
   ]),
   id: z.string().optional(),
-  limit: z.number().int().positive().max(500).optional(),
+  limit: z.number().int().min(1).max(500).optional(),
   offset: z.number().int().nonnegative().optional(),
   ended: z.boolean().optional(),
   source: z.string().optional(),
+  threadId: z.string().min(1).optional(),
   threadKey: z.string().optional(),
+  channelKey: z.string().min(1).optional(),
 })
 
 const ConfigureArgumentsSchema = z.object({
@@ -142,17 +150,71 @@ const GOAL_STATUS_BY_ACTION: Readonly<Record<'pause' | 'resume' | 'achieve' | 'c
   cancel: 'cancelled',
 }
 
+function normalizeAdditionalProperties(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return sanitizeSchemaNode(value)
+  }
+  const recordValue = value as Record<string, unknown>
+  return Object.keys(recordValue).length === 0 ? true : sanitizeSchemaNode(recordValue)
+}
+
+function normalizeSchemaEntry(key: string, value: unknown): [string, unknown] | undefined {
+  if (key === '$schema' || key === 'propertyNames') {
+    return undefined
+  }
+  if (key === 'const') {
+    return ['enum', [value]]
+  }
+  if (key === 'exclusiveMinimum' && typeof value === 'number') {
+    return ['minimum', value + 1]
+  }
+  if (key === 'additionalProperties') {
+    return ['additionalProperties', normalizeAdditionalProperties(value)]
+  }
+  return [key, sanitizeSchemaNode(value)]
+}
+
+function sanitizeSchemaNode(node: unknown): unknown {
+  if (Array.isArray(node)) {
+    return node.map(item => sanitizeSchemaNode(item))
+  }
+  if (typeof node !== 'object' || node === null) {
+    return node
+  }
+  const record = node as Record<string, unknown>
+  if (Object.keys(record).length === 0) {
+    return { description: 'Arbitrary JSON value' }
+  }
+  const output: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(record)) {
+    const normalized = normalizeSchemaEntry(key, value)
+    if (normalized !== undefined) {
+      output[normalized[0]] = normalized[1]
+    }
+  }
+  return output
+}
+
+/**
+ * Converts a Zod schema into a strict Draft-07 compatible JSON Schema accepted by all
+ * MCP clients and LLM function-calling validators (Claude, Codex/OpenAI, Gemini/agy, pi, dsh, traex).
+ */
+export function toMcpInputSchema(schema: z.ZodType): Record<string, unknown> {
+  const raw = z.toJSONSchema(schema, { target: 'draft-7' })
+  return sanitizeSchemaNode(raw) as Record<string, unknown>
+}
+
 function defineTool<TArguments>(definition: {
-  name: string
+  name: McpToolName
   description: string
   schema: z.ZodType<TArguments>
   handler: (arguments_: TArguments) => Promise<unknown>
-}): McpToolDefinition<TArguments> {
+}): BuiltinMcpToolDefinition<TArguments> {
   return {
     name: definition.name,
     description: definition.description,
     schema: definition.schema,
-    inputSchema: z.toJSONSchema(definition.schema),
+    inputSchema: toMcpInputSchema(definition.schema),
     handler: definition.handler,
   }
 }
@@ -174,7 +236,7 @@ function resolveTicketId(options: {
   return resolved
 }
 
-function createReplyTool(client: BusClient, defaultTicketId: string | undefined): McpToolDefinition {
+function createReplyTool(client: BusClient, defaultTicketId: string | undefined): BuiltinMcpToolDefinition {
   return defineTool({
     name: 'famlr_reply',
     description: 'Send an outbound reply through DurableOutbox (resolving channel from ticket if omitted).',
@@ -207,14 +269,14 @@ function createReplyTool(client: BusClient, defaultTicketId: string | undefined)
         },
       })
     },
-  }) as McpToolDefinition
+  }) as BuiltinMcpToolDefinition
 }
 
 function createTicketActionTools(
   client: BusClient,
   defaultTicketId: string | undefined,
   isExecutor: boolean,
-): McpToolDefinition[] {
+): BuiltinMcpToolDefinition[] {
   return [
     defineTool({
       name: 'famlr_route',
@@ -243,14 +305,14 @@ function createTicketActionTools(
         }),
     }),
     createReportTool(client, defaultTicketId, isExecutor),
-  ] as McpToolDefinition[]
+  ] as BuiltinMcpToolDefinition[]
 }
 
 function createReportTool(
   client: BusClient,
   defaultTicketId: string | undefined,
   isExecutor: boolean,
-): McpToolDefinition {
+): BuiltinMcpToolDefinition {
   return defineTool({
     name: 'famlr_report',
     description: 'Report worker assignment progress or terminal/attention state for a ticket.',
@@ -279,14 +341,14 @@ function createReportTool(
         ...(updated.ended !== undefined && { ended: updated.ended }),
       }
     },
-  }) as McpToolDefinition
+  }) as BuiltinMcpToolDefinition
 }
 
 function createSubscriptionTool(options: {
   client: BusClient
   defaultTicketId: string | undefined
   isExecutor: boolean
-}): McpToolDefinition {
+}): BuiltinMcpToolDefinition {
   const { client, defaultTicketId, isExecutor } = options
   return defineTool({
     name: 'famlr_subscription',
@@ -314,7 +376,7 @@ function createSubscriptionTool(options: {
         reason: arguments_.reason,
       })
     },
-  }) as McpToolDefinition
+  }) as BuiltinMcpToolDefinition
 }
 
 function createManagementTools(options: {
@@ -322,7 +384,7 @@ function createManagementTools(options: {
   defaultTicketId: string | undefined
   defaultActor: string
   isExecutor: boolean
-}): McpToolDefinition[] {
+}): BuiltinMcpToolDefinition[] {
   const { client, defaultTicketId, defaultActor, isExecutor } = options
   return [
     createSubscriptionTool({ client, defaultTicketId, isExecutor }),
@@ -339,7 +401,9 @@ function createManagementTools(options: {
           offset: arguments_.offset,
           ended: arguments_.ended,
           source: arguments_.source,
+          threadId: arguments_.threadId,
           threadKey: arguments_.threadKey,
+          channelKey: arguments_.channelKey,
         }),
     }),
     defineTool({
@@ -357,10 +421,10 @@ function createManagementTools(options: {
           reason: arguments_.reason,
         }),
     }),
-  ] as McpToolDefinition[]
+  ] as BuiltinMcpToolDefinition[]
 }
 
-function createGoalTool(client: BusClient): McpToolDefinition {
+function createGoalTool(client: BusClient): BuiltinMcpToolDefinition {
   return defineTool({
     name: 'famlr_goal',
     description: 'Create, inspect, pause, resume, achieve, or cancel a long-running Goal (with atomic cascade).',
@@ -389,18 +453,12 @@ function createGoalTool(client: BusClient): McpToolDefinition {
         channel: arguments_.channel,
       })
     },
-  }) as McpToolDefinition
+  }) as BuiltinMcpToolDefinition
 }
-
-const EXECUTOR_ALLOWED_TOOLS = new Set([
-  'famlr_report',
-  'famlr_ack',
-  'famlr_subscription',
-])
 
 /**
  * Builds the famlr_* MCP tools forwarding RPCs over BusClient, enforcing role-based
- * least privilege when `role === 'executor'`.
+ * least privilege through the shared `MCP_TOOL_ACCESS_MATRIX`.
  */
 export function createMcpTools(options: CreateMcpToolsOptions): McpToolDefinition[] {
   const { client } = options
@@ -408,7 +466,7 @@ export function createMcpTools(options: CreateMcpToolsOptions): McpToolDefinitio
   const defaultTicketId = options.ticketId !== undefined && options.ticketId !== '' ? options.ticketId : undefined
   const defaultActor = options.role !== undefined && options.role !== '' ? `mcp:${options.role}` : 'mcp'
 
-  const allTools = [
+  const allTools: BuiltinMcpToolDefinition[] = [
     ...createTicketActionTools(client, defaultTicketId, isExecutor),
     ...createManagementTools({ client, defaultTicketId, defaultActor, isExecutor }),
     createGoalTool(client),
@@ -431,10 +489,8 @@ export function createMcpTools(options: CreateMcpToolsOptions): McpToolDefinitio
           model: arguments_.model,
           channel: arguments_.channel,
         }),
-    }) as McpToolDefinition,
+    }) as BuiltinMcpToolDefinition,
   ]
 
-  return isExecutor
-    ? allTools.filter(tool => EXECUTOR_ALLOWED_TOOLS.has(tool.name))
-    : allTools
+  return allTools.filter(tool => isMcpToolAllowed(tool.name, options.role))
 }

@@ -1,10 +1,19 @@
 {
   "compilerOptions": {
     "target": "ES2024",
+    "jsx": "react-jsx",
+    "lib": [
+      "ES2024",
+      "DOM",
+      "DOM.Iterable"
+    ],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "resolveJsonModule": true,
-    "types": ["node"],
+    "types": [
+      "node",
+      "vite/client"
+    ],
     "allowImportingTsExtensions": true,
     "strict": true,
     "noEmit": true,
@@ -14,5 +23,16 @@
     "verbatimModuleSyntax": true,
     "skipLibCheck": true
   },
-  "include": ["src/**/*.ts", "tests/**/*.ts", "tsdown.config.ts", "vitest.config.ts", "vitest.e2e.config.ts", "vite.config.ts", "docs/.vitepress/config.mts"]
+  "include": [
+    "src/**/*.ts",
+    "web/src/**/*.ts",
+    "web/src/**/*.tsx",
+    "tests/**/*.ts",
+    "tests/**/*.tsx",
+    "tsdown.config.ts",
+    "vitest.config.ts",
+    "vitest.e2e.config.ts",
+    "vite.config.ts",
+    "docs/.vitepress/config.mts"
+  ]
 }

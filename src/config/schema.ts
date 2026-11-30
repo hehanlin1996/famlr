@@ -19,6 +19,7 @@ export const WebConfigSchema = z.object({
   host: z.string().min(1).default(DEFAULT_WEB_HOST),
   port: z.number().int().positive().max(65_535).default(4310),
   allowTerminalInput: z.boolean().default(true),
+  authToken: z.string().min(1).optional(),
 })
 
 export const LimitsConfigSchema = z.object({

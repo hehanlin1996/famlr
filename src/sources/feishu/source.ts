@@ -365,16 +365,24 @@ async function loadFeishuDaemonConfig(client: BusClient): Promise<FeishuSourceCo
   }
 }
 
+function resolveFeishuCliSocketPath(argv: string[]): string {
+  const socketIndex = argv.indexOf('--socket')
+  const explicitSocket = socketIndex === -1 ? undefined : argv[socketIndex + 1]
+  if (explicitSocket !== undefined) {
+    return explicitSocket
+  }
+  if (process.env.FAMLR_SOCKET !== undefined) {
+    return process.env.FAMLR_SOCKET
+  }
+  const defaultHome = process.env.FAMLR_HOME ?? path.join(process.env.HOME ?? '.', '.famlr')
+  return path.join(defaultHome, 'famlr.sock')
+}
+
 /**
  * CLI entrypoint for `famlr internal source-feishu` invoked by `SourceSupervisor`.
  */
 export async function runFeishuSourceCli(argv: string[] = process.argv.slice(2)): Promise<number> {
-  const socketIndex = argv.indexOf('--socket')
-  const socketPath
-    = (socketIndex === -1 ? undefined : argv[socketIndex + 1])
-      ?? process.env.FAMLR_SOCKET
-      ?? path.join(process.env.FAMLR_HOME ?? path.join(process.env.HOME ?? '.', '.famlr'), 'famlr.sock')
-
+  const socketPath = resolveFeishuCliSocketPath(argv)
   const client = new BusClient(socketPath)
   const config = await loadFeishuDaemonConfig(client)
   if (!config) {
@@ -394,22 +402,38 @@ export async function runFeishuSourceCli(argv: string[] = process.argv.slice(2))
       resolveDone()
     },
   })
-  await daemon.start()
 
+  let isStarted = false
   let isStopping = false
-  const shutdown = (): void => {
+  let hasStopRequest = false
+  const triggerStop = (): void => {
     if (isStopping) {
       return
     }
     isStopping = true
     void daemon.stop().finally(resolveDone)
   }
-  process.once('SIGINT', shutdown)
-  process.once('SIGTERM', shutdown)
+  const shutdown = (): void => {
+    hasStopRequest = true
+    if (isStarted) {
+      triggerStop()
+    }
+  }
+  process.on('SIGINT', shutdown)
+  process.on('SIGTERM', shutdown)
 
-  await donePromise
-  process.off('SIGINT', shutdown)
-  process.off('SIGTERM', shutdown)
+  try {
+    await daemon.start()
+    isStarted = true
+    if (hasStopRequest) {
+      triggerStop()
+    }
+    await donePromise
+  }
+  finally {
+    process.off('SIGINT', shutdown)
+    process.off('SIGTERM', shutdown)
+  }
 
   if (fatalError) {
     throw fatalError

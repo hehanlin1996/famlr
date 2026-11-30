@@ -4,6 +4,7 @@ export { asRecord, asString, optionalNonEmptyString, parseJsonRecord } from './j
 export { Later } from './later.ts'
 export { formatLogLine, logStderr } from './log.ts'
 export { readLastLogLines, resolveLogPath } from './logs.ts'
+export * from './permissions.ts'
 export {
   isProcessAlive,
   pruneExpiredAttachments,

@@ -1,6 +1,6 @@
 import type { OutboundMessage, OutboxPort } from '../core/index.ts'
 import type { SqliteStore } from './store.ts'
-import { logStderr, threadKey } from '../shared/index.ts'
+import { logStderr, OutboxStatusValue, threadKey } from '../shared/index.ts'
 
 const SELECT_OUTBOX_BY_ID_SQL = 'SELECT * FROM outbox WHERE id = ?'
 
@@ -26,6 +26,14 @@ export interface OutboxRow {
   updatedAt: string
 }
 
+export interface OutboxListOptions {
+  source?: string
+  channelKey?: string
+  excludeWithdrawn?: boolean
+  limit?: number
+  offset?: number
+}
+
 interface RawOutboxRow {
   id: string
   source: string
@@ -42,6 +50,24 @@ interface RawOutboxRow {
 }
 
 const MAX_BLOCKING_FAILURES = 3
+
+function buildOutboxListWhere(options: OutboxListOptions): { whereSql: string, bindings: string[] } {
+  const clauses: string[] = []
+  const bindings: string[] = []
+  if (options.source !== undefined && options.source !== '') {
+    clauses.push('source = ?')
+    bindings.push(options.source)
+  }
+  if (options.channelKey !== undefined && options.channelKey !== '') {
+    clauses.push('channel_key = ?')
+    bindings.push(options.channelKey)
+  }
+  if (options.excludeWithdrawn === true) {
+    clauses.push('status != \'withdrawn\'')
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
+  return { whereSql, bindings }
+}
 
 /**
  * Durable SQLite-backed outbox implementing OutboxPort with per-(ticketId, channelKey) FIFO ordering.
@@ -169,7 +195,7 @@ export class DurableOutbox implements OutboxPort {
       }
 
       return candidates.map(row =>
-        this.mapRow({ ...row, status: 'sending', updated_at: nowIso }),
+        this.mapRow({ ...row, status: OutboxStatusValue.Sending, updated_at: nowIso }),
       )
     })
   }
@@ -192,14 +218,14 @@ export class DurableOutbox implements OutboxPort {
         throw new Error(`Unknown outbox message: ${id}`)
       }
 
-      if (outcome.status === 'sent') {
+      if (outcome.status === OutboxStatusValue.Sent) {
         this.store.db
           .prepare('UPDATE outbox SET status = \'sent\', last_error = NULL, updated_at = ? WHERE id = ?')
           .run(nowIso, id)
         return
       }
 
-      if (outcome.status === 'gone') {
+      if (outcome.status === OutboxStatusValue.Gone) {
         this.store.db
           .prepare('UPDATE outbox SET status = \'gone\', last_error = ?, updated_at = ? WHERE id = ?')
           .run(outcome.reason, nowIso, id)
@@ -207,14 +233,14 @@ export class DurableOutbox implements OutboxPort {
       }
 
       const nextAttempts = row.attempts + 1
-      const nextStatus: OutboxStatus = nextAttempts >= MAX_BLOCKING_FAILURES ? 'failed' : 'pending'
+      const nextStatus: OutboxStatus = nextAttempts >= MAX_BLOCKING_FAILURES ? OutboxStatusValue.Failed : OutboxStatusValue.Pending
       const backoffMs = Math.min(300_000, 5000 * 2 ** row.attempts)
       this.store.db
         .prepare(
           'UPDATE outbox SET status = ?, attempts = ?, next_attempt_at = ?, last_error = ?, updated_at = ? WHERE id = ?',
         )
         .run(nextStatus, nextAttempts, ts + backoffMs, outcome.error, nowIso, id)
-      if (nextStatus === 'failed') {
+      if (nextStatus === OutboxStatusValue.Failed) {
         failedLogContext = {
           source: row.source,
           ticketId: row.ticket_id ?? undefined,
@@ -235,27 +261,21 @@ export class DurableOutbox implements OutboxPort {
   }
 
   /**
-   * Lists outbox rows (most recent first) for inspection/querying.
+   * Lists outbox rows (most recent first) with optional SQL-level `source` and `channelKey` filtering.
    */
-  list(options: { source?: string, limit?: number, offset?: number } = {}): {
+  list(options: OutboxListOptions = {}): {
     items: OutboxRow[]
     total: number
   } {
     const limit = options.limit ?? 50
     const offset = options.offset ?? 0
-    const hasSource = options.source !== undefined
-    const totalRow = hasSource
-      ? (this.store.db.prepare('SELECT COUNT(*) AS total FROM outbox WHERE source = ?').get(options.source!) as {
-          total: number
-        })
-      : (this.store.db.prepare('SELECT COUNT(*) AS total FROM outbox').get() as { total: number })
-    const rows = hasSource
-      ? (this.store.db
-          .prepare('SELECT * FROM outbox WHERE source = ? ORDER BY rowid DESC LIMIT ? OFFSET ?')
-          .all(options.source!, limit, offset) as unknown as RawOutboxRow[])
-      : (this.store.db
-          .prepare('SELECT * FROM outbox ORDER BY rowid DESC LIMIT ? OFFSET ?')
-          .all(limit, offset) as unknown as RawOutboxRow[])
+    const { whereSql, bindings } = buildOutboxListWhere(options)
+    const totalRow = this.store.db
+      .prepare(`SELECT COUNT(*) AS total FROM outbox ${whereSql}`)
+      .get(...bindings) as { total: number }
+    const rows = this.store.db
+      .prepare(`SELECT * FROM outbox ${whereSql} ORDER BY rowid DESC LIMIT ? OFFSET ?`)
+      .all(...bindings, limit, offset) as unknown as RawOutboxRow[]
     return {
       items: rows.map(r => this.mapRow(r)),
       total: totalRow.total,

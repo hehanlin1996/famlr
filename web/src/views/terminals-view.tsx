@@ -3,7 +3,7 @@ import type { HostBackendKind, HostSessionDto, PaneDeltaSegmentDto } from '../..
 import type { TerminalThemeId } from '../components/ansi-terminal.tsx'
 import type { TranslateFunction } from '../i18n.ts'
 import { useCallback, useEffect, useState } from 'react'
-import { apiFetch } from '../api.ts'
+import { apiFetch, buildSseUrl } from '../api.ts'
 import { AnsiTerminal, stripAnsiSequences, TERMINAL_THEMES } from '../components/ansi-terminal.tsx'
 
 interface TerminalsViewProperties {
@@ -63,21 +63,33 @@ function applyPaneDeltaClient(previous: string, segments: PaneDeltaSegmentDto[])
   return parts.join('')
 }
 
+function parseTerminalSseFrame<T>(raw: string): T | null {
+  try {
+    return JSON.parse(raw) as T
+  }
+  catch {
+    return null
+  }
+}
+
 function useHostSessionStream(sessionId: string | undefined): string {
   const [content, setContent] = useState('')
   useEffect(() => {
     if (sessionId === undefined || sessionId === '') {
       return
     }
-    const source = new EventSource(`/api/hosts/sessions/${encodeURIComponent(sessionId)}/stream`)
+    const source = new EventSource(buildSseUrl(`/api/hosts/sessions/${encodeURIComponent(sessionId)}/stream`))
     source.addEventListener('snapshot', (event) => {
-      const payload = JSON.parse((event as MessageEvent<string>).data) as { text?: string }
-      setContent(payload.text ?? '')
+      const payload = parseTerminalSseFrame<{ text?: string }>((event as MessageEvent<string>).data)
+      if (payload !== null) {
+        setContent(payload.text ?? '')
+      }
     })
     source.addEventListener('delta', (event) => {
-      const payload = JSON.parse((event as MessageEvent<string>).data) as { segments?: PaneDeltaSegmentDto[] }
-      const segments = payload.segments ?? []
-      setContent(previous => applyPaneDeltaClient(previous, segments))
+      const payload = parseTerminalSseFrame<{ segments?: PaneDeltaSegmentDto[] }>((event as MessageEvent<string>).data)
+      if (payload !== null) {
+        setContent(previous => applyPaneDeltaClient(previous, payload.segments ?? []))
+      }
     })
     return () => {
       source.close()

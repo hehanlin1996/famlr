@@ -3,6 +3,7 @@ import type { TranslateFunction } from '../i18n.ts'
 import type { OverviewData, Ticket, TicketDetail, TraceEntry } from '../types.ts'
 import { useCallback, useEffect, useState } from 'react'
 import { apiFetch } from '../api.ts'
+import { sanitizeUserText, truncateText } from '../card-format.ts'
 import { ticketDriver, ticketOrigin, ticketSummary } from '../types.ts'
 
 interface TicketModalProperties {
@@ -15,11 +16,25 @@ interface TicketModalProperties {
   onToast: (message: string) => void
 }
 
-function formatTraceRows(traces: TraceEntry[] | undefined): string[] {
+function formatTriggerTextPreview(rawText: string | undefined): string {
+  if (rawText === undefined || rawText.trim() === '') {
+    return '(empty)'
+  }
+  const cleaned = sanitizeUserText(rawText)
+  const effective = cleaned === '' ? rawText.replaceAll(/\s+/g, ' ').trim() : cleaned
+  return truncateText(effective, 140)
+}
+
+export function formatTraceRows(traces: TraceEntry[] | undefined): string[] {
   return (traces ?? []).flatMap((entry) => {
-    const items = [`• [${entry.at}] trigger ${entry.source}: ${entry.textPreview}`]
+    const triggerAt = entry.trigger.at === '' ? '-' : entry.trigger.at
+    const triggerSource = entry.trigger.source === '' ? 'unknown' : entry.trigger.source
+    const preview = formatTriggerTextPreview(entry.trigger.text)
+    const items = [`• [${triggerAt}] trigger ${triggerSource}: ${preview}`]
     if (entry.decision) {
-      items.push(`• [${entry.decision.at}] decision: ${entry.decision.kind}`)
+      const decisionAt = entry.decision.at === '' ? '-' : entry.decision.at
+      const decisionKind = entry.decision.kind === '' ? 'unknown' : entry.decision.kind
+      items.push(`• [${decisionAt}] decision: ${decisionKind}`)
     }
     return items
   })
@@ -114,7 +129,7 @@ function ModalHeader(properties: Readonly<{
   const { subtitle, title, canOpenTerminal, t, onOpenTerminal, onRetry, onStop, onClose } = properties
   return (
     <div className="sheet-hdr">
-      <div>
+      <div className="modal-meta">
         <div className="modal-sub" id="modal-sub">{subtitle}</div>
         <h2 className="modal-title" id="modal-title">{title}</h2>
       </div>

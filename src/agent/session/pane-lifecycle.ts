@@ -20,10 +20,36 @@ interface MainLaunchSpec {
   driver: string
   model: string | null
   paneId?: string
+  socketPath?: string
+  mcpCommand?: string | null
 }
 
 function mainLaunchSpecPath(runtimeDirectory: string): string {
   return path.join(runtimeDirectory, MAIN_AGENT_NAME, 'launch.json')
+}
+
+function mainMcpConfigPath(runtimeDirectory: string): string {
+  return path.join(runtimeDirectory, MAIN_AGENT_NAME, 'mcp.json')
+}
+
+function parseOptionalMcpCommand(value: unknown): string | null | undefined {
+  if (typeof value === 'string' || value === null) {
+    return value
+  }
+  return undefined
+}
+
+function parseMainLaunchSpecRecord(record: Record<string, unknown>): MainLaunchSpec | undefined {
+  if (typeof record.driver !== 'string') {
+    return undefined
+  }
+  return {
+    driver: record.driver,
+    model: typeof record.model === 'string' ? record.model : null,
+    paneId: typeof record.paneId === 'string' ? record.paneId : undefined,
+    socketPath: typeof record.socketPath === 'string' ? record.socketPath : undefined,
+    mcpCommand: parseOptionalMcpCommand(record.mcpCommand),
+  }
 }
 
 function readMainLaunchSpec(runtimeDirectory: string): MainLaunchSpec | undefined {
@@ -36,15 +62,7 @@ function readMainLaunchSpec(runtimeDirectory: string): MainLaunchSpec | undefine
     if (parsed === null || typeof parsed !== 'object') {
       return undefined
     }
-    const record = parsed as Record<string, unknown>
-    if (typeof record.driver !== 'string') {
-      return undefined
-    }
-    return {
-      driver: record.driver,
-      model: typeof record.model === 'string' ? record.model : null,
-      paneId: typeof record.paneId === 'string' ? record.paneId : undefined,
-    }
+    return parseMainLaunchSpecRecord(parsed as Record<string, unknown>)
   }
   catch {
     return undefined
@@ -60,21 +78,39 @@ function writeMainLaunchSpec(runtimeDirectory: string, spec: MainLaunchSpec): vo
   fs.renameSync(temporaryPath, target)
 }
 
-function isMainSpecMismatched(
-  saved: MainLaunchSpec | undefined,
-  policy: PolicyConfig,
-  paneId: string,
+function isMainRuntimeMismatched(
+  saved: MainLaunchSpec,
+  expected: { runtimeDir: string, socketPath: string, mcpCommand?: string },
 ): boolean {
+  if (!fs.existsSync(mainMcpConfigPath(expected.runtimeDir))) {
+    return true
+  }
+  if (saved.socketPath !== undefined && saved.socketPath !== expected.socketPath) {
+    return true
+  }
+  const expectedMcpCommand = expected.mcpCommand ?? null
+  return saved.mcpCommand !== undefined && saved.mcpCommand !== expectedMcpCommand
+}
+
+function isMainSpecMismatched(options: {
+  saved: MainLaunchSpec | undefined
+  policy: PolicyConfig
+  paneId: string
+  runtimeDir: string
+  socketPath: string
+  mcpCommand?: string
+}): boolean {
+  const { saved, policy, paneId, runtimeDir, socketPath, mcpCommand } = options
   if (!saved) {
     return true
   }
-  if (saved.driver !== policy.defaultMainDriver) {
+  if (saved.driver !== policy.defaultMainDriver || saved.model !== (policy.defaultMainModel ?? null)) {
     return true
   }
-  if (saved.model !== (policy.defaultMainModel ?? null)) {
+  if (saved.paneId === undefined || saved.paneId !== paneId) {
     return true
   }
-  return saved.paneId !== undefined && saved.paneId !== paneId
+  return isMainRuntimeMismatched(saved, { runtimeDir, socketPath, mcpCommand })
 }
 
 function findSavedSessionId(
@@ -117,6 +153,33 @@ export class PaneLifecycle {
   private getDriver(kindName: string): AgentDriver {
     const resolved = asDriverKind(kindName)
     return resolved ? this.opts.drivers[resolved] : this.opts.drivers.claude
+  }
+
+  private isRunningMainMismatched(paneId: string, policy = this.opts.getPolicy()): boolean {
+    const saved = readMainLaunchSpec(this.opts.runtimeDir)
+    return isMainSpecMismatched({
+      saved,
+      policy,
+      paneId,
+      runtimeDir: this.opts.runtimeDir,
+      socketPath: this.opts.socketPath,
+      mcpCommand: this.opts.mcpCommand,
+    })
+  }
+
+  private async canReuseOrDeferMainPane(policy: PolicyConfig): Promise<boolean> {
+    if (!this.opts.host.getAgentInfo) {
+      const state = await this.opts.host.getAgentState(MAIN_AGENT_NAME)
+      return state !== AgentPaneStateValue.Missing
+    }
+    const info = await this.opts.host.getAgentInfo(MAIN_AGENT_NAME)
+    if (!info || info.state === AgentPaneStateValue.Missing) {
+      return false
+    }
+    if (!this.isRunningMainMismatched(info.paneId, policy)) {
+      return true
+    }
+    return !(await this.closeMainPaneIfIdle(info))
   }
 
   private maybePersistInfoSession(
@@ -182,8 +245,7 @@ export class PaneLifecycle {
       this.mainRecyclePending = false
       return
     }
-    const saved = readMainLaunchSpec(this.opts.runtimeDir)
-    if (this.mainRecyclePending || isMainSpecMismatched(saved, this.opts.getPolicy(), info.paneId)) {
+    if (this.mainRecyclePending || this.isRunningMainMismatched(info.paneId)) {
       await this.closeMainPaneIfIdle(info)
     }
   }
@@ -194,8 +256,7 @@ export class PaneLifecycle {
       this.mainRecyclePending = false
       return
     }
-    const saved = readMainLaunchSpec(this.opts.runtimeDir)
-    if (isMainSpecMismatched(saved, this.opts.getPolicy(), info.paneId)) {
+    if (this.isRunningMainMismatched(info.paneId)) {
       await this.closeMainPaneIfIdle(info)
     }
   }
@@ -206,21 +267,8 @@ export class PaneLifecycle {
     const famlrHome = this.getFamlrHome()
     this.prepareMainWorkspace(driver.kind, famlrHome)
 
-    const info = await this.opts.host.getAgentInfo?.(MAIN_AGENT_NAME)
-    if (info && info.state !== AgentPaneStateValue.Missing) {
-      const saved = readMainLaunchSpec(this.opts.runtimeDir)
-      if (!isMainSpecMismatched(saved, policy, info.paneId)) {
-        return
-      }
-      if (!(await this.closeMainPaneIfIdle(info))) {
-        return
-      }
-    }
-    else if (!this.opts.host.getAgentInfo) {
-      const state = await this.opts.host.getAgentState(MAIN_AGENT_NAME)
-      if (state !== AgentPaneStateValue.Missing) {
-        return
-      }
+    if (await this.canReuseOrDeferMainPane(policy)) {
+      return
     }
     const sessionId = driver.kind === DriverKindValue.Claude ? randomUUID() : undefined
     const launch = driver.prepareLaunch({
@@ -254,6 +302,8 @@ export class PaneLifecycle {
       driver: policy.defaultMainDriver,
       model: policy.defaultMainModel ?? null,
       paneId: pane.paneId,
+      socketPath: this.opts.socketPath,
+      mcpCommand: this.opts.mcpCommand ?? null,
     })
     this.mainRecyclePending = false
     await this.opts.host.reportMetadata(pane.paneId, {
