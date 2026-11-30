@@ -13,7 +13,7 @@ interface ControlViewProperties {
 }
 
 const WORKER_COUNTS = [1, 2, 3, 4, 6, 8]
-const DRIVER_OPTIONS = ['claude', 'codex', 'agy']
+const DRIVER_OPTIONS = ['claude', 'codex', 'agy', 'traex', 'pi', 'dsh']
 const ACCEPT_MODES = ['off', 'observe', 'auto']
 
 function PolicyPanel(properties: Readonly<{
@@ -32,6 +32,12 @@ function PolicyPanel(properties: Readonly<{
         <span>{t('control.maxWorkers')}</span>
         <select className="select-clean" id="ctrl-max-workers" value={String(config.maxWorkers ?? 3)} onChange={event => onUpdatePolicy({ maxWorkers: Number(event.target.value) })}>
           {WORKER_COUNTS.map(n => <option key={n} value={n}>{n}</option>)}
+        </select>
+      </div>
+      <div className="setting-row">
+        <span>{t('control.mainDriver')}</span>
+        <select className="select-clean" id="ctrl-main-driver" value={config.defaultMainDriver ?? 'claude'} onChange={event => onUpdatePolicy({ defaultMainDriver: event.target.value })}>
+          {DRIVER_OPTIONS.map(d => <option key={d} value={d}>{d}</option>)}
         </select>
       </div>
       <div className="setting-row">

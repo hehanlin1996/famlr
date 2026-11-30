@@ -99,3 +99,23 @@ CREATE INDEX IF NOT EXISTS idx_goals_status_updated ON goals (status, updated_at
 `)
   return { migrated: true }
 }
+
+/**
+ * Idempotently ensures the outbox `(source, channel_key)` index exists on upgraded databases.
+ */
+export function migrateOutboxChannelIndex(database: DatabaseSync): { migrated: boolean } {
+  const outboxTable = database
+    .prepare('SELECT name FROM sqlite_master WHERE type = \'table\' AND name = \'outbox\'')
+    .get() as { name: string } | undefined
+  if (!outboxTable) {
+    return { migrated: false }
+  }
+  const existing = database
+    .prepare('SELECT name FROM sqlite_master WHERE type = \'index\' AND name = \'idx_outbox_source_channel\'')
+    .get() as { name: string } | undefined
+  if (existing) {
+    return { migrated: false }
+  }
+  database.exec('CREATE INDEX IF NOT EXISTS idx_outbox_source_channel ON outbox (source, channel_key);')
+  return { migrated: true }
+}

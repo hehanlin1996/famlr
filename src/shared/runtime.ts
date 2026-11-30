@@ -1,3 +1,5 @@
+import { Buffer } from 'node:buffer'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -6,6 +8,12 @@ import process from 'node:process'
 const DEFAULT_ATTACHMENT_RETENTION_DAYS = 7
 const MS_PER_DAY = 86_400_000
 const DATE_DIRECTORY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/
+const LINUX_ZOMBIE_STAT_PATTERN = /\)\s+Z\b/
+
+/**
+ * Maximum safe Unix domain socket path byte length across macOS (`104` bytes) and Linux (`108` bytes).
+ */
+export const MAX_UNIX_SOCKET_PATH_BYTES = 100
 
 export interface PruneExpiredAttachmentsOptions {
   retentionDays?: number
@@ -50,8 +58,21 @@ export function resolveFamlrHome(
   return path.resolve(homeDirectory ?? environment.FAMLR_HOME ?? path.join(os.homedir(), '.famlr'))
 }
 
+function resolveShortSocketDirectory(): string {
+  const systemTemporary = os.tmpdir()
+  if (Buffer.byteLength(systemTemporary) <= 56) {
+    return systemTemporary
+  }
+  if (fs.existsSync('/tmp')) {
+    return '/tmp'
+  }
+  return systemTemporary
+}
+
 /**
  * Resolves the Unix domain socket path from an explicit override, `FAMLR_SOCKET`, or `<famlrHome>/famlr.sock`.
+ * Automatically falls back to a deterministic short hashed path under a short temporary root when
+ * `<famlrHome>/famlr.sock` exceeds `MAX_UNIX_SOCKET_PATH_BYTES` (macOS/Linux `sun_path` kernel limit).
  */
 export function resolveSocketPath(
   famlrHome: string,
@@ -73,7 +94,12 @@ export function resolveSocketPath(
       return resolvedEnvironmentSocket
     }
   }
-  return path.join(resolvedHome, 'famlr.sock')
+  const defaultSocketPath = path.join(resolvedHome, 'famlr.sock')
+  if (Buffer.byteLength(defaultSocketPath) <= MAX_UNIX_SOCKET_PATH_BYTES) {
+    return defaultSocketPath
+  }
+  const homeDigest = createHash('sha256').update(resolvedHome).digest('hex').slice(0, 16)
+  return path.join(resolveShortSocketDirectory(), `famlr-${homeDigest}.sock`)
 }
 
 function isExecutableFile(candidate: string): boolean {
@@ -109,8 +135,21 @@ export function resolveExecutable(command: string): string | undefined {
   return undefined
 }
 
+function isLinuxZombieProcess(pid: number): boolean {
+  if (process.platform !== 'linux') {
+    return false
+  }
+  try {
+    const statContent = fs.readFileSync(`/proc/${pid}/stat`, 'utf8')
+    return LINUX_ZOMBIE_STAT_PATTERN.test(statContent)
+  }
+  catch {
+    return false
+  }
+}
+
 /**
- * Checks whether a process with the given PID is currently alive.
+ * Checks whether a process with the given PID is currently alive (and not a defunct zombie).
  */
 export function isProcessAlive(pid: number): boolean {
   if (!Number.isSafeInteger(pid) || pid <= 0) {
@@ -118,7 +157,7 @@ export function isProcessAlive(pid: number): boolean {
   }
   try {
     process.kill(pid, 0)
-    return true
+    return !isLinuxZombieProcess(pid)
   }
   catch (error) {
     return (error as NodeJS.ErrnoException).code === 'EPERM'

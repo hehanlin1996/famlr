@@ -1,10 +1,22 @@
 import type { AddressInfo } from 'node:net'
+import type { WebRouteAccess } from '../shared/permissions.ts'
 import fs from 'node:fs'
 import http from 'node:http'
 import path from 'node:path'
 import process from 'node:process'
 import { BusClient } from '../bus/client.ts'
+import { loadFamlrConfig } from '../config/index.ts'
+import {
+  assertWebBindAllowed,
+  verifyWebAccess,
+  WEB_AUTH_ENV_VAR,
+  WEB_AUTH_HEADER_NAME,
+} from '../shared/permissions.ts'
 import { resolveSocketPath } from '../shared/runtime.ts'
+import {
+  WebTicketFollowupRequestSchema,
+  WebTicketStopRequestSchema,
+} from '../shared/web-contract.ts'
 import {
   drainLocalChatReplies,
   listChatMessages,
@@ -36,9 +48,24 @@ import {
   stopTicket,
 } from './api-tickets.ts'
 import { listWikiFiles, readLogs, readWikiFile, writeWikiFile } from './api-wiki-logs.ts'
-import { ApiError, readJsonBody, sendError, sendJson } from './http-utilities.ts'
+import {
+  ApiError,
+  attachWebAuthCookie,
+  readJsonBody,
+  sendError,
+  sendJson,
+  sendUnauthorized,
+} from './http-utilities.ts'
 
-export interface WebServerOptions { famlrHome: string, host?: string, port?: number, hostSession?: string, herdrSession?: string, webDir?: string }
+export interface WebServerOptions {
+  famlrHome: string
+  host?: string
+  port?: number
+  authToken?: string
+  hostSession?: string
+  herdrSession?: string
+  webDir?: string
+}
 
 export interface WebServerHandle {
   server: http.Server
@@ -52,15 +79,26 @@ interface RouteContext {
   client: BusClient
   famlrHome: string
   hostSession?: string
+  sseHub: SseHub
+}
+
+interface WebRouteMatchContext {
+  context: RouteContext
+  request: http.IncomingMessage
+  response: http.ServerResponse
+  url: URL
+  params: string[]
+}
+
+interface WebRouteDefinition {
+  method: string
+  pattern: RegExp
+  access?: WebRouteAccess
+  kind?: 'json' | 'sse'
+  handler: (matchContext: WebRouteMatchContext) => Promise<unknown> | unknown
 }
 
 const INDEX_HTML_FILE = 'index.html'
-const API_TICKETS_PATH = '/api/tickets'
-const API_TICKETS_PREFIX = `${API_TICKETS_PATH}/`
-const API_GOALS_PATH = '/api/goals'
-const API_POLICY_PATH = '/api/policy'
-const API_SOURCES_PATH = '/api/sources'
-
 const UTF8_CHARSET_SUFFIX = '; charset=utf-8'
 
 const STATIC_MIME_TYPES: Record<string, string> = {
@@ -227,284 +265,256 @@ function subscribeSseEvents(
 }
 
 async function handleTicketAction(
-  context: { client: BusClient, ticketId: string, action: string },
+  client: BusClient,
+  target: { ticketId: string, action: string },
   request: http.IncomingMessage,
 ): Promise<unknown> {
-  const { client, ticketId, action } = context
   const body = await readJsonBody(request)
-  if (action === 'stop') {
-    const rawReason = body.reason
-    const reason = typeof rawReason === 'string' && rawReason.trim() !== '' ? rawReason.trim() : undefined
-    return stopTicket(client, ticketId, reason)
+  if (target.action === 'stop') {
+    const parsed = WebTicketStopRequestSchema.parse({
+      reason: typeof body.reason === 'string' ? body.reason : undefined,
+    })
+    return stopTicket(client, target.ticketId, parsed.reason)
   }
-  if (action === 'retry') {
-    return retryTicket(client, ticketId)
+  if (target.action === 'retry') {
+    return retryTicket(client, target.ticketId)
   }
-  if (action === 'followup') {
-    return followupTicket(client, ticketId, typeof body.text === 'string' ? body.text : '')
+  if (target.action === 'followup') {
+    const parsed = WebTicketFollowupRequestSchema.parse({
+      text: typeof body.text === 'string' ? body.text : '',
+    })
+    return followupTicket(client, target.ticketId, parsed.text)
   }
-  throw new ApiError(404, 'notFound', `Unknown ticket action: ${action}`)
+  throw new ApiError(404, 'notFound', `Unknown ticket action: ${target.action}`)
 }
 
-async function handleTicketRoute(
-  context: RouteContext,
-  pathname: string,
-  request: http.IncomingMessage,
-): Promise<unknown> {
-  const method = request.method ?? 'GET'
-  if (method === 'GET' && pathname === API_TICKETS_PATH) {
-    return listTickets(context.client)
+/**
+ * Single declarative route table for the Web console.
+ * Every API/SSE route defaults to `access: 'owner'` so newly added management endpoints
+ * automatically inherit Web gateway authentication.
+ */
+const WEB_ROUTES: readonly WebRouteDefinition[] = [
+  {
+    method: 'GET',
+    pattern: /^\/api\/events$/,
+    kind: 'sse',
+    handler: ({ context, request, response }) => {
+      subscribeSseEvents({ client: context.client, sseHub: context.sseHub }, request, response)
+    },
+  },
+  {
+    method: 'GET',
+    pattern: /^\/api\/hosts\/sessions\/([^/]+)\/stream$/,
+    kind: 'sse',
+    handler: ({ context, request, response, params }) => {
+      subscribeHostSessionStream({
+        famlrHome: context.famlrHome,
+        sessionId: params[0],
+        hostSession: context.hostSession,
+        request,
+        response,
+      })
+    },
+  },
+  { method: 'GET', pattern: /^\/api\/overview$/, handler: async ({ context }) => buildOverview(context.client) },
+  { method: 'GET', pattern: /^\/api\/plugins\/panels$/, handler: async ({ context }) => getPluginPanels(context.client) },
+  { method: 'GET', pattern: /^\/api\/hosts\/sessions$/, handler: async ({ context }) => listHostSessions(context.famlrHome, context.hostSession) },
+  {
+    method: 'POST',
+    pattern: /^\/api\/hosts\/sessions\/([^/]+)\/input$/,
+    handler: async ({ context, request, params }) => sendHostSessionInput({
+      famlrHome: context.famlrHome,
+      hostSession: context.hostSession,
+      sessionId: params[0],
+      body: await readJsonBody(request),
+    }),
+  },
+  { method: 'GET', pattern: /^\/api\/tickets$/, handler: async ({ context }) => listTickets(context.client) },
+  { method: 'GET', pattern: /^\/api\/tickets\/([^/]+)$/, handler: async ({ context, params }) => getTicketDetail(context, params[0]) },
+  {
+    method: 'POST',
+    pattern: /^\/api\/tickets\/([^/]+)\/([^/]+)$/,
+    handler: async ({ context, request, params }) =>
+      handleTicketAction(context.client, { ticketId: params[0], action: params[1] }, request),
+  },
+  { method: 'GET', pattern: /^\/api\/goals$/, handler: async ({ context }) => listGoals(context.client) },
+  { method: 'POST', pattern: /^\/api\/goals$/, handler: async ({ context, request }) => createGoal(context.client, await readJsonBody(request)) },
+  {
+    method: 'POST',
+    pattern: /^\/api\/goals\/([^/]+)\/status$/,
+    handler: async ({ context, request, params }) => updateGoalStatus(context.client, params[0], await readJsonBody(request)),
+  },
+  { method: 'GET', pattern: /^\/api\/policy$/, handler: async ({ context }) => getPolicy(context.client) },
+  { method: 'POST', pattern: /^\/api\/policy$/, handler: async ({ context, request }) => updatePolicy(context.client, await readJsonBody(request)) },
+  { method: 'POST', pattern: /^\/api\/policy\/rollback$/, handler: async ({ context, request }) => rollbackPolicy(context.client, await readJsonBody(request)) },
+  { method: 'GET', pattern: /^\/api\/sources$/, handler: async ({ context }) => listSources(context.client) },
+  {
+    method: 'POST',
+    pattern: /^\/api\/sources\/([^/]+)\/toggle$/,
+    handler: async ({ context, request, params }) => toggleSource(context.client, params[0], await readJsonBody(request)),
+  },
+  { method: 'GET', pattern: /^\/api\/wiki$/, handler: ({ context }) => listWikiFiles(context.famlrHome) },
+  { method: 'GET', pattern: /^\/api\/wiki\/file$/, handler: ({ context, url }) => readWikiFile(context.famlrHome, url.searchParams.get('path')) },
+  { method: 'PUT', pattern: /^\/api\/wiki\/file$/, handler: async ({ context, request }) => writeWikiFile(context.famlrHome, await readJsonBody(request)) },
+  {
+    method: 'GET',
+    pattern: /^\/api\/logs$/,
+    handler: ({ context, url }) => readLogs(context.famlrHome, url.searchParams.get('target'), url.searchParams.get('lines')),
+  },
+  {
+    method: 'GET',
+    pattern: /^\/api\/chat\/messages$/,
+    handler: async ({ context, url }) => listChatMessages(context.client, normalizeChatThread(url.searchParams.get('thread'))),
+  },
+  { method: 'POST', pattern: /^\/api\/chat$/, handler: async ({ context, request }) => sendChat(context.client, await readJsonBody(request)) },
+]
+
+function isRequestAuthorized(
+  requiredAccess: WebRouteAccess,
+  authContext: {
+    configuredToken?: string
+    request: http.IncomingMessage
+    url: URL
+    response: http.ServerResponse
+  },
+): boolean {
+  const { configuredToken, request, url, response } = authContext
+  const customHeader = request.headers[WEB_AUTH_HEADER_NAME]
+  const check = verifyWebAccess({
+    requiredAccess,
+    configuredToken,
+    authorizationHeader: typeof request.headers.authorization === 'string' ? request.headers.authorization : undefined,
+    customTokenHeader: typeof customHeader === 'string' ? customHeader : undefined,
+    cookieHeader: typeof request.headers.cookie === 'string' ? request.headers.cookie : undefined,
+    queryToken: url.searchParams.get('token'),
+  })
+  if (configuredToken !== undefined && check.shouldSetCookie) {
+    attachWebAuthCookie(response, configuredToken)
   }
-  const segments = pathname.slice(API_TICKETS_PREFIX.length).split('/').filter(Boolean)
-  if (method === 'GET' && segments.length === 1) {
-    return getTicketDetail(context, decodeURIComponent(segments[0]))
-  }
-  if (method === 'POST' && segments.length === 2) {
-    return handleTicketAction({ client: context.client, ticketId: decodeURIComponent(segments[0]), action: segments[1] }, request)
-  }
-  throw new ApiError(404, 'notFound', `Unknown ticket endpoint: ${method} ${pathname}`)
+  return check.allowed
 }
 
-async function handleGoalRoute(
-  client: BusClient,
-  pathname: string,
-  request: http.IncomingMessage,
-): Promise<unknown> {
-  const method = request.method ?? 'GET'
-  if (pathname === API_GOALS_PATH && method === 'GET') {
-    return listGoals(client)
-  }
-  if (pathname === API_GOALS_PATH && method === 'POST') {
-    return createGoal(client, await readJsonBody(request))
-  }
-  const match = /^\/api\/goals\/([^/]+)\/status$/.exec(pathname)
-  if (match && method === 'POST') {
-    return updateGoalStatus(client, decodeURIComponent(match[1]), await readJsonBody(request))
-  }
-  throw new ApiError(404, 'notFound', `Unknown goal endpoint: ${method} ${pathname}`)
-}
-
-async function handlePolicyRoute(
-  client: BusClient,
-  pathname: string,
-  request: http.IncomingMessage,
-): Promise<unknown> {
-  const method = request.method ?? 'GET'
-  if (pathname === API_POLICY_PATH && method === 'GET') {
-    return getPolicy(client)
-  }
-  if (pathname === API_POLICY_PATH && method === 'POST') {
-    return updatePolicy(client, await readJsonBody(request))
-  }
-  if (pathname === '/api/policy/rollback' && method === 'POST') {
-    return rollbackPolicy(client, await readJsonBody(request))
-  }
-  throw new ApiError(404, 'notFound', `Unknown policy endpoint: ${method} ${pathname}`)
-}
-
-async function handleSourceRoute(
-  client: BusClient,
-  pathname: string,
-  request: http.IncomingMessage,
-): Promise<unknown> {
-  const method = request.method ?? 'GET'
-  if (pathname === API_SOURCES_PATH && method === 'GET') {
-    return listSources(client)
-  }
-  const match = /^\/api\/sources\/([^/]+)\/toggle$/.exec(pathname)
-  if (match && method === 'POST') {
-    return toggleSource(client, decodeURIComponent(match[1]), await readJsonBody(request))
-  }
-  throw new ApiError(404, 'notFound', `Unknown source endpoint: ${method} ${pathname}`)
-}
-
-async function handleChatRoute(
-  context: RouteContext,
-  request: http.IncomingMessage,
-  url: URL,
-): Promise<unknown> {
-  const method = request.method ?? 'GET'
-  if (method === 'GET' && url.pathname === '/api/chat/messages') {
-    return listChatMessages(context.client, normalizeChatThread(url.searchParams.get('thread')))
-  }
-  if (method === 'POST' && url.pathname === '/api/chat') {
-    return sendChat(context.client, await readJsonBody(request))
-  }
-  throw new ApiError(404, 'notFound', `Unknown endpoint: ${method} ${url.pathname}`)
-}
-
-async function handleWikiOrLogsOrChat(
-  context: RouteContext,
-  request: http.IncomingMessage,
-  url: URL,
-): Promise<unknown> {
-  const method = request.method ?? 'GET'
-  const { pathname } = url
-  if (method === 'GET' && pathname === '/api/wiki') {
-    return listWikiFiles(context.famlrHome)
-  }
-  if (pathname === '/api/wiki/file') {
-    return method === 'PUT'
-      ? writeWikiFile(context.famlrHome, await readJsonBody(request))
-      : readWikiFile(context.famlrHome, url.searchParams.get('path'))
-  }
-  if (method === 'GET' && pathname === '/api/logs') {
-    return readLogs(context.famlrHome, url.searchParams.get('target'), url.searchParams.get('lines'))
-  }
-  return handleChatRoute(context, request, url)
-}
-
-async function handleOverviewOrPluginGet(
-  context: RouteContext,
-  pathname: string,
-  method: string,
-): Promise<unknown> {
-  if (method !== 'GET') {
-    return undefined
-  }
-  if (pathname === '/api/overview') {
-    return buildOverview(context.client)
-  }
-  if (pathname === '/api/plugins/panels') {
-    return getPluginPanels(context.client)
+function findMatchingWebRoute(method: string, pathname: string): {
+  route: WebRouteDefinition
+  params: string[]
+} | undefined {
+  for (const route of WEB_ROUTES) {
+    if (route.method !== method) {
+      continue
+    }
+    const match = route.pattern.exec(pathname)
+    if (match) {
+      return {
+        route,
+        params: match.slice(1).map(segment => decodeURIComponent(segment)),
+      }
+    }
   }
   return undefined
 }
 
-async function handleHostRoute(
-  context: RouteContext,
-  pathname: string,
-  request: http.IncomingMessage,
-): Promise<unknown> {
-  const method = request.method ?? 'GET'
-  if (method === 'GET' && pathname === '/api/hosts/sessions') {
-    return listHostSessions(context.famlrHome, context.hostSession)
+async function dispatchMatchedJsonRoute(
+  route: WebRouteDefinition,
+  matchContext: WebRouteMatchContext,
+): Promise<void> {
+  try {
+    const payload = await route.handler(matchContext)
+    sendJson(matchContext.response, 200, payload)
   }
-  const inputMatch = /^\/api\/hosts\/sessions\/([^/]+)\/input$/.exec(pathname)
-  if (inputMatch && method === 'POST') {
-    return sendHostSessionInput({
-      famlrHome: context.famlrHome,
-      hostSession: context.hostSession,
-      sessionId: decodeURIComponent(inputMatch[1]),
-      body: await readJsonBody(request),
-    })
+  catch (error) {
+    sendError(matchContext.response, error)
   }
-  throw new ApiError(404, 'notFound', `Unknown host endpoint: ${method} ${pathname}`)
 }
 
-async function handleApiRequest(
-  context: RouteContext,
-  request: http.IncomingMessage,
-  url: URL,
-): Promise<unknown> {
-  const method = request.method ?? 'GET'
-  const { pathname } = url
-
-  const direct = await handleOverviewOrPluginGet(context, pathname, method)
-  if (direct !== undefined) {
-    return direct
-  }
-  if (pathname.startsWith('/api/hosts/')) {
-    return handleHostRoute(context, pathname, request)
-  }
-  if (pathname === API_TICKETS_PATH || pathname.startsWith(API_TICKETS_PREFIX)) {
-    return handleTicketRoute(context, pathname, request)
-  }
-  if (pathname.startsWith(API_GOALS_PATH)) {
-    return handleGoalRoute(context.client, pathname, request)
-  }
-  if (pathname.startsWith(API_POLICY_PATH)) {
-    return handlePolicyRoute(context.client, pathname, request)
-  }
-  if (pathname.startsWith(API_SOURCES_PATH)) {
-    return handleSourceRoute(context.client, pathname, request)
-  }
-  return handleWikiOrLogsOrChat(context, request, url)
+function buildRequestUrl(request: http.IncomingMessage): URL {
+  return new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
 }
 
-function isSseRouteHandled(options: {
-  context: RouteContext
-  sseHub: SseHub
-  hostSession?: string
-  pathname: string
-  method: string
-  request: http.IncomingMessage
-  response: http.ServerResponse
-}): boolean {
-  const { context, sseHub, hostSession, pathname, method, request, response } = options
-  if (method !== 'GET') {
-    return false
+function handleStaticAssetRequest(
+  webDirectory: string,
+  authContext: {
+    configuredToken?: string
+    request: http.IncomingMessage
+    url: URL
+    response: http.ServerResponse
+  },
+): void {
+  isRequestAuthorized('public_asset', authContext)
+  if (!isStaticAssetServed(webDirectory, authContext.url.pathname, authContext.response)) {
+    sendJson(authContext.response, 404, { error: { code: 'notFound', message: 'Not found' } })
   }
-  if (pathname === '/api/events') {
-    subscribeSseEvents({ client: context.client, sseHub }, request, response)
-    return true
-  }
-  const streamMatch = /^\/api\/hosts\/sessions\/([^/]+)\/stream$/.exec(pathname)
-  if (streamMatch) {
-    subscribeHostSessionStream({
-      famlrHome: context.famlrHome,
-      sessionId: decodeURIComponent(streamMatch[1]),
-      hostSession,
-      request,
-      response,
-    })
-    return true
-  }
-  return false
 }
 
 function handleHttpRequest(options: {
   context: RouteContext
   webDirectory: string
-  sseHub: SseHub
-  hostSession?: string
+  configuredToken?: string
   request: http.IncomingMessage
   response: http.ServerResponse
 }): void {
-  const { context, webDirectory, sseHub, hostSession, request, response } = options
+  const { context, webDirectory, configuredToken, request, response } = options
   const method = request.method ?? 'GET'
-  const requestUrl = new URL(request.url ?? '/', `http://${request.headers.host ?? 'localhost'}`)
-  if (method === 'GET' && isStaticAssetServed(webDirectory, requestUrl.pathname, response)) {
+  const url = buildRequestUrl(request)
+  const authContext = { configuredToken, request, url, response }
+
+  if (method === 'GET' && !url.pathname.startsWith('/api/')) {
+    handleStaticAssetRequest(webDirectory, authContext)
     return
   }
-  if (isSseRouteHandled({ context, sseHub, hostSession, pathname: requestUrl.pathname, method, request, response })) {
+
+  const matched = findMatchingWebRoute(method, url.pathname)
+  if (!isRequestAuthorized(matched?.route.access ?? 'owner', authContext)) {
+    sendUnauthorized(response)
     return
   }
-  if (!requestUrl.pathname.startsWith('/api/')) {
-    sendJson(response, 404, { error: { code: 'notFound', message: 'Not found' } })
+  if (!matched) {
+    sendJson(response, 404, { error: { code: 'notFound', message: `Unknown endpoint: ${method} ${url.pathname}` } })
     return
   }
-  void handleApiRequest(context, request, requestUrl)
-    .then(payload => sendJson(response, 200, payload))
-    .catch((error: unknown) => sendError(response, error))
+
+  const matchContext: WebRouteMatchContext = { context, request, response, url, params: matched.params }
+  if (matched.route.kind === 'sse') {
+    void matched.route.handler(matchContext)
+    return
+  }
+  void dispatchMatchedJsonRoute(matched.route, matchContext)
+}
+
+export function resolveConfiguredWebAuthToken(
+  famlrHome: string,
+  explicitToken?: string,
+  environment: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  if (explicitToken !== undefined && explicitToken.trim() !== '') {
+    return explicitToken.trim()
+  }
+  const environmentToken = environment[WEB_AUTH_ENV_VAR]
+  if (typeof environmentToken === 'string' && environmentToken.trim() !== '') {
+    return environmentToken.trim()
+  }
+  const config = loadFamlrConfig(famlrHome)
+  return config.web.authToken?.trim()
 }
 
 export async function startWebServer(options: WebServerOptions): Promise<WebServerHandle> {
+  const config = loadFamlrConfig(options.famlrHome)
+  const host = options.host ?? config.web.host
+  const configuredToken = resolveConfiguredWebAuthToken(options.famlrHome, options.authToken)
+  assertWebBindAllowed(host, configuredToken)
+
   const webDirectory = options.webDir ?? findWebAssetDirectory()
   if (webDirectory === undefined) {
     throw new Error('Could not locate web assets directory')
   }
 
-  const host = options.host ?? '127.0.0.1'
-  const requestedPort = options.port ?? 4310
+  const requestedPort = options.port ?? config.web.port
   const client = new BusClient(resolveSocketPath(options.famlrHome), { ignoreEnvToken: true })
   const sseHub = createSseHub(client)
   const hostSession = options.hostSession ?? options.herdrSession
-  const context: RouteContext = {
-    client,
-    famlrHome: options.famlrHome,
-    hostSession,
-  }
+  const context: RouteContext = { client, famlrHome: options.famlrHome, hostSession, sseHub }
 
   const server = http.createServer((request, response) => {
-    handleHttpRequest({
-      context,
-      webDirectory,
-      sseHub,
-      hostSession,
-      request,
-      response,
-    })
+    handleHttpRequest({ context, webDirectory, configuredToken, request, response })
   })
 
   await new Promise<void>((resolve, reject) => {

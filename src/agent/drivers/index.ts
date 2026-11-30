@@ -22,6 +22,7 @@ export {
   type DriverLaunchSpec,
   resolveAvailableExecutorDrivers,
   resolveExecutorModel,
+  resolveTrustedPaths,
   validateExecutorRouteDriver,
 } from './types.ts'
 

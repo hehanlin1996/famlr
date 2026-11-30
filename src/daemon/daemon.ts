@@ -6,26 +6,25 @@ import type { FamlrConfig } from '../config/index.ts'
 import type { ChannelReference, DomainEvent, Engine, PolicyView } from '../core/index.ts'
 import type { PluginRegistry } from '../plugins/index.ts'
 import type { EffectsQueue, PolicyConfig, SqliteStore } from '../store/index.ts'
+import type { DaemonLifecycleState, DaemonPassStats, ScheduledPassReason } from './lifecycle.ts'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
-import {
-  createBuiltinDrivers,
-  validateExecutorRouteDriver,
-} from '../agent/driver.ts'
+import { createBuiltinDrivers, validateExecutorRouteDriver } from '../agent/driver.ts'
 import { SessionManager } from '../agent/session/index.ts'
 import { BusServer } from '../bus/server.ts'
 import { loadFamlrConfig } from '../config/index.ts'
-import { Engine as EngineImpl, logStderr } from '../core/index.ts'
+import { logStderr } from '../core/index.ts'
 import { createBuiltinPlugins, loadPlugins } from '../plugins/index.ts'
-import { pruneExpiredAttachments } from '../shared/runtime.ts'
-import { cascadeDisableGoalSources, DurableOutbox, openSqliteStore } from '../store/index.ts'
+import { pruneExpiredAttachments, resolveSocketPath } from '../shared/runtime.ts'
+import { DurableOutbox, openSqliteStore } from '../store/index.ts'
 import { SourceSupervisor } from '../supervisor/supervisor.ts'
 import { loadOrCreateBusAuthTokens } from './auth-tokens.ts'
 import {
   acquireLockFile,
   buildDaemonStatusPayload,
+  createDaemonEngine,
   createEffectsQueue,
   createEngineProxy,
   createPolicyAccessors,
@@ -33,18 +32,32 @@ import {
   ensureGoalWikiFile,
   findEarliestEvalDeadlineMs,
   ignoreErrors,
-  logDomainEvent,
   releaseLockFile,
   resolveDefaultBlockedAlertChannel,
   resolveSessionManagerPathsAndBins,
   runCrashRecoverySweep,
 } from './helpers.ts'
-import { noticeFromDomainEvent } from './notices.ts'
+import { DaemonPassTracker, DaemonResourceStack } from './lifecycle.ts'
 
 export { pruneExpiredAttachments, type PruneExpiredAttachmentsOptions } from '../shared/runtime.ts'
+export {
+  classifyDaemonPassError,
+  DaemonFatalError,
+  type DaemonLifecycleState,
+  type DaemonPassStats,
+  DaemonPassTracker,
+  DaemonResourceStack,
+  type PassErrorKind,
+  type ScheduledPassReason,
+} from './lifecycle.ts'
 
 const MAIN_NOTICE_EFFECT = 'main.notice'
 const DAEMON_NOT_STARTED_MESSAGE = 'FamlrDaemon is not started'
+const TRANSITIONAL_STATES: ReadonlySet<DaemonLifecycleState> = new Set([
+  'starting',
+  'recovering',
+  'stopping',
+])
 
 export interface FamlrDaemonOptions {
   famlrHome?: string
@@ -63,16 +76,22 @@ export interface FamlrDaemonOptions {
   detectInstalledDrivers?: () => ReadonlySet<DriverKind>
   blockedAlertChannel?: () => ChannelReference | undefined
   onDomainEvent?: (event: DomainEvent) => void
+  onFatalError?: (error: unknown) => void
 }
 
 /**
- * Composition root for the Famlr daemon: lockfile, SQLite store, crash recovery,
- * Engine, EffectsQueue, DurableOutbox, SessionManager, SourceSupervisor, and BusServer.
+ * Composition root for the Famlr daemon (`idle -> starting -> recovering -> running -> stopping -> stopped | failed`).
+ * Every acquired resource registers its teardown on `this.resources` immediately upon acquisition so partial
+ * startup failures and `stop()` unwind the exact same LIFO stack.
  */
 export class FamlrDaemon {
   private readonly opts: FamlrDaemonOptions
   private readonly passIntervalMs: number
+  private readonly resources = new DaemonResourceStack()
+  private readonly passTracker = new DaemonPassTracker()
 
+  private _state: DaemonLifecycleState = 'idle'
+  private _stopPromise?: Promise<void>
   private _store?: SqliteStore
   private _outbox?: DurableOutbox
   private _effects?: EffectsQueue
@@ -86,7 +105,6 @@ export class FamlrDaemon {
   private nextEvalTimer?: NodeJS.Timeout
   private activePass?: Promise<void>
   private rerunRequested = false
-  private started = false
   private signalHandlers?: { sigint: () => void, sigterm: () => void }
   private authTokens?: BusAuthTokens
   private _famlrConfig?: FamlrConfig
@@ -102,12 +120,16 @@ export class FamlrDaemon {
   constructor(options: FamlrDaemonOptions = {}) {
     this.opts = options
     this.famlrHome = options.famlrHome ?? process.env.FAMLR_HOME ?? path.join(os.homedir(), '.famlr')
-    this.socketPath = options.socketPath ?? path.join(this.famlrHome, 'famlr.sock')
+    this.socketPath = resolveSocketPath(this.famlrHome, options.socketPath)
     this.dbPath = options.dbPath ?? path.join(this.famlrHome, 'state.db')
     this.lockPath = path.join(this.famlrHome, 'famlr.lock')
     this.busTokenPath = path.join(this.famlrHome, 'runtime', 'bus.token')
     this.busAuthPath = path.join(this.famlrHome, 'runtime', 'bus-auth.json')
     this.passIntervalMs = options.passIntervalMs ?? 2000
+  }
+
+  private get isRunning(): boolean {
+    return this._state === 'running'
   }
 
   private createSessionManager(arguments_: {
@@ -147,54 +169,6 @@ export class FamlrDaemon {
       detectInstalledDrivers: this.opts.detectInstalledDrivers,
       blockedAlertChannel: this.opts.blockedAlertChannel
         ?? (() => resolveDefaultBlockedAlertChannel(arguments_.store, arguments_.getPolicy, this._famlrConfig)),
-    })
-  }
-
-  private createEngine(arguments_: {
-    store: SqliteStore
-    outbox: DurableOutbox
-    effects: EffectsQueue
-    sessionManager: SessionManager
-    getPolicy: () => PolicyConfig
-    getPolicyView: () => PolicyView
-  }): Engine {
-    const { store, outbox, effects, sessionManager, getPolicy, getPolicyView } = arguments_
-    return new EngineImpl({
-      repo: store,
-      policy: {
-        isPaused: () => getPolicyView().isPaused(),
-        policyRevision: () => getPolicyView().policyRevision(),
-        isOwner: actor => getPolicyView().isOwner(actor),
-        canControlTicket: (actor, ticket) => getPolicyView().canControlTicket(actor, ticket),
-        resolveScope: (source, meta) => getPolicyView().resolveScope(source, meta),
-        gate: (trigger, context) => getPolicyView().gate(trigger, context),
-        admitsInferred: rules => getPolicyView().admitsInferred(rules),
-        revalidate: (mandate, fallbackActor) => getPolicyView().revalidate(mandate, fallbackActor),
-        sourceMode: source => getPolicyView().sourceMode(source),
-        maxConcurrentExecutors: () => getPolicyView().maxConcurrentExecutors(),
-      },
-      assessor: sessionManager,
-      executor: sessionManager,
-      outbox,
-      config: {
-        evalWindowMs: this.opts.evalWindowMs ?? 50,
-        evalTimeoutMs: () => getPolicy().evalTimeoutMs,
-      },
-      events: (event) => {
-        logDomainEvent(event, getPolicy)
-        if (event.type === 'goal.auto_paused') {
-          cascadeDisableGoalSources(store, event.goalId, 'daemon:goal:auto_pause')
-        }
-        const notice = noticeFromDomainEvent(event, store)
-        if (notice) {
-          effects.enqueue(MAIN_NOTICE_EFFECT, notice.key, {
-            text: notice.text,
-            ...(notice.fallback && { fallback: notice.fallback }),
-          })
-        }
-        store.afterCommit(() => this.scheduleImmediatePass())
-        this.opts.onDomainEvent?.(event)
-      },
     })
   }
 
@@ -244,57 +218,45 @@ export class FamlrDaemon {
     })
   }
 
-  private async startRuntime(arguments_: {
-    store: SqliteStore
-    sessionManager: SessionManager
-    busServer: BusServer
-    supervisor: SourceSupervisor
-  }): Promise<void> {
-    const prunedAttachments = pruneExpiredAttachments(this.famlrHome)
-    if (prunedAttachments.length > 0) {
-      logStderr('daemon', 'attachments.pruned', {
-        count: prunedAttachments.length,
-        directories: prunedAttachments,
-      })
-    }
-    runCrashRecoverySweep(arguments_.store)
-    await arguments_.sessionManager.reconcileInterruptedAssignments()
-    await arguments_.sessionManager.syncMainPolicy()
-
-    await arguments_.busServer.listen(this.socketPath)
-    arguments_.supervisor.start()
-
-    this.started = true
-    this.installSignalHandlers()
-    logStderr('daemon', 'startup', {
-      pid: process.pid,
-      famlrHome: this.famlrHome,
-      socketPath: this.socketPath,
-      policyRevision: arguments_.store.policyVersions.revision(),
-    })
-
-    this.scheduleImmediatePass()
-    this.passTimer = setInterval(() => {
-      void this.runPass()
-    }, this.passIntervalMs)
+  private clearAllTimers(): void {
+    clearInterval(this.passTimer)
+    clearTimeout(this.immediateTimer)
+    clearTimeout(this.nextEvalTimer)
+    this.passTimer = undefined
+    this.immediateTimer = undefined
+    this.nextEvalTimer = undefined
   }
 
   private scheduleNextEvalPass(): void {
-    if (!this.started || !this._store)
+    if (!this.isRunning || !this._store) {
       return
-    if (this.nextEvalTimer) {
-      clearTimeout(this.nextEvalTimer)
-      this.nextEvalTimer = undefined
     }
-    const nowMs = Date.now()
+    clearTimeout(this.nextEvalTimer)
+    this.nextEvalTimer = undefined
     const earliestMs = findEarliestEvalDeadlineMs(this._store)
     if (earliestMs < Infinity) {
-      const delayMs = Math.max(1, earliestMs - nowMs + 2)
+      const delayMs = Math.max(1, earliestMs - Date.now() + 2)
       if (delayMs < this.passIntervalMs) {
         this.nextEvalTimer = setTimeout(() => {
           this.nextEvalTimer = undefined
-          void this.runPass()
+          void this.triggerScheduledPass('eval_deadline')
         }, delayMs)
+      }
+    }
+  }
+
+  private async triggerScheduledPass(reason: ScheduledPassReason): Promise<void> {
+    if (!this.isRunning) {
+      return
+    }
+    try {
+      await this.runPass()
+    }
+    catch (error) {
+      const kind = this.passTracker.recordFailure(reason, error)
+      if (kind === 'fatal') {
+        this.opts.onFatalError?.(error)
+        await this.stopWithOutcome('failed')
       }
     }
   }
@@ -316,32 +278,8 @@ export class FamlrDaemon {
     this.signalHandlers = undefined
   }
 
-  private async cleanupOnFailedStart(): Promise<void> {
-    logStderr('daemon', 'startup.failed', { pid: process.pid })
-    this.started = false
-    if (this.passTimer)
-      clearInterval(this.passTimer)
-    if (this.immediateTimer)
-      clearTimeout(this.immediateTimer)
-    if (this.nextEvalTimer)
-      clearTimeout(this.nextEvalTimer)
-    this.passTimer = undefined
-    this.immediateTimer = undefined
-    this.nextEvalTimer = undefined
-    await ignoreErrors(this._supervisor?.stop())
-    await ignoreErrors(this._busServer?.close())
-    await ignoreErrors(this._effects?.waitForInflight())
-    try {
-      this._store?.close()
-    }
-    catch {
-      // ignore
-    }
-    releaseLockFile(this.lockPath)
-    this.removeBusTokenFile()
-  }
-
   private async initializeSubsystems(store: SqliteStore): Promise<{
+    effects: EffectsQueue
     sessionManager: SessionManager
     busServer: BusServer
     supervisor: SourceSupervisor
@@ -356,18 +294,11 @@ export class FamlrDaemon {
     this._outbox = outbox
     const effects = createEffectsQueue(store)
     this._effects = effects
-
     const { getPolicy, getPolicyView } = createPolicyAccessors(store)
 
     let engineReference: Engine
     const engineProxy = createEngineProxy(() => engineReference)
-    const sessionManager = this.createSessionManager({
-      engineProxy,
-      store,
-      effects,
-      outbox,
-      getPolicy,
-    })
+    const sessionManager = this.createSessionManager({ engineProxy, store, effects, outbox, getPolicy })
     this._sessionManager = sessionManager
 
     effects.handle(MAIN_NOTICE_EFFECT, async (payload) => {
@@ -377,13 +308,16 @@ export class FamlrDaemon {
       }
     })
 
-    engineReference = this.createEngine({
+    engineReference = createDaemonEngine({
       store,
       outbox,
       effects,
       sessionManager,
+      evalWindowMs: this.opts.evalWindowMs,
       getPolicy,
       getPolicyView,
+      scheduleImmediatePass: () => this.scheduleImmediatePass(),
+      onDomainEvent: this.opts.onDomainEvent,
     })
     this._engine = engineReference
 
@@ -394,18 +328,48 @@ export class FamlrDaemon {
       busToken: this.authTokens?.admin,
     })
     this._supervisor = supervisor
-
-    const busServer = this.createBusServer({
-      store,
-      outbox,
-      engineReference,
-      supervisor,
-      sessionManager,
-      getPolicyView,
-    })
+    const busServer = this.createBusServer({ store, outbox, engineReference, supervisor, sessionManager, getPolicyView })
     this._busServer = busServer
+    return { effects, sessionManager, busServer, supervisor }
+  }
 
-    return { sessionManager, busServer, supervisor }
+  private async recoverAndActivateRuntime(arguments_: {
+    store: SqliteStore
+    effects: EffectsQueue
+    sessionManager: SessionManager
+    busServer: BusServer
+    supervisor: SourceSupervisor
+  }): Promise<void> {
+    this._state = 'recovering'
+    const prunedAttachments = pruneExpiredAttachments(this.famlrHome)
+    if (prunedAttachments.length > 0) {
+      logStderr('daemon', 'attachments.pruned', { count: prunedAttachments.length, directories: prunedAttachments })
+    }
+    runCrashRecoverySweep(arguments_.store)
+    await arguments_.sessionManager.reconcileInterruptedAssignments()
+    await arguments_.sessionManager.syncMainPolicy()
+
+    this.resources.own('effectsQueue', async () => arguments_.effects.waitForInflight())
+    await arguments_.busServer.listen(this.socketPath)
+    this.resources.own('busServer', async () => arguments_.busServer.close())
+    arguments_.supervisor.start()
+    this.resources.own('sourceSupervisor', async () => arguments_.supervisor.stop())
+    this.installSignalHandlers()
+    this.resources.own('signalHandlers', () => this.removeSignalHandlers())
+
+    this._state = 'running'
+    this.resources.own('schedulerTimers', () => this.clearAllTimers())
+    logStderr('daemon', 'startup', {
+      pid: process.pid,
+      famlrHome: this.famlrHome,
+      socketPath: this.socketPath,
+      policyRevision: arguments_.store.policyVersions.revision(),
+    })
+
+    this.scheduleImmediatePass('startup')
+    this.passTimer = setInterval(() => {
+      void this.triggerScheduledPass('interval')
+    }, this.passIntervalMs)
   }
 
   private prepareBusAuthTokens(): void {
@@ -424,6 +388,60 @@ export class FamlrDaemon {
     catch {
       // ignore cleanup errors
     }
+  }
+
+  private clearSubsystemReferences(): void {
+    this._store = undefined
+    this._outbox = undefined
+    this._effects = undefined
+    this._engine = undefined
+    this._sessionManager = undefined
+    this._supervisor = undefined
+    this._busServer = undefined
+  }
+
+  private async stopWithOutcome(finalState: 'stopped' | 'failed'): Promise<void> {
+    if (this._stopPromise) {
+      await this._stopPromise
+      return
+    }
+    if (!this.isRunning && this.resources.size === 0) {
+      releaseLockFile(this.lockPath)
+      if (this._state === 'idle') {
+        this._state = finalState
+      }
+      return
+    }
+
+    const runShutdown = async (): Promise<void> => {
+      try {
+        this._state = 'stopping'
+        this.rerunRequested = false
+        logStderr('daemon', 'shutdown.start', { pid: process.pid })
+        this.clearAllTimers()
+        if (this.activePass) {
+          await ignoreErrors(this.activePass)
+        }
+        await this.resources.unwindAll('shutdown')
+        this.clearSubsystemReferences()
+        this._state = finalState
+        logStderr('daemon', 'shutdown.complete', { pid: process.pid, finalState })
+      }
+      finally {
+        this._stopPromise = undefined
+      }
+    }
+
+    this._stopPromise = runShutdown()
+    await this._stopPromise
+  }
+
+  get lifecycleState(): DaemonLifecycleState {
+    return this._state
+  }
+
+  get passStats(): Readonly<DaemonPassStats> {
+    return this.passTracker.snapshot()
   }
 
   get store(): SqliteStore {
@@ -445,35 +463,50 @@ export class FamlrDaemon {
   }
 
   async start(): Promise<void> {
-    if (this.started)
+    if (this.isRunning) {
       return
+    }
+    if (TRANSITIONAL_STATES.has(this._state)) {
+      throw new Error(`Cannot start FamlrDaemon while lifecycleState=${this._state}`)
+    }
+
+    this._state = 'starting'
     acquireLockFile(this.lockPath)
+    this.resources.own('lockfile', () => releaseLockFile(this.lockPath))
 
     try {
       this.prepareBusAuthTokens()
+      this.resources.own('busTokenFile', () => this.removeBusTokenFile())
       const store = openSqliteStore(this.dbPath)
       this._store = store
-      const { sessionManager, busServer, supervisor } = await this.initializeSubsystems(store)
-      await this.startRuntime({ store, sessionManager, busServer, supervisor })
+      this.resources.own('sqliteStore', () => store.close())
+
+      const subsystems = await this.initializeSubsystems(store)
+      await this.recoverAndActivateRuntime({ store, ...subsystems })
     }
     catch (error) {
-      await this.cleanupOnFailedStart()
+      logStderr('daemon', 'startup.failed', { pid: process.pid })
+      this._state = 'stopping'
+      this.clearAllTimers()
+      await this.resources.unwindAll('startup_rollback')
+      this.clearSubsystemReferences()
+      this._state = 'failed'
       throw error
     }
   }
 
-  scheduleImmediatePass(): void {
-    if (!this.started || this.immediateTimer) {
+  scheduleImmediatePass(reason: ScheduledPassReason = 'immediate'): void {
+    if (!this.isRunning || this.immediateTimer) {
       return
     }
     this.immediateTimer = setTimeout(() => {
       this.immediateTimer = undefined
-      void this.runPass()
+      void this.triggerScheduledPass(reason)
     }, 0)
   }
 
   async runPass(): Promise<void> {
-    if (!this.started || !this._engine || !this._effects || !this._sessionManager) {
+    if (!this.isRunning || !this._engine || !this._effects || !this._sessionManager) {
       return
     }
     if (this.activePass) {
@@ -482,16 +515,18 @@ export class FamlrDaemon {
       return
     }
 
-    const pass = (async () => {
+    const executePass = (async () => {
       try {
         do {
           this.rerunRequested = false
           this._engine!.evaluateDue()
+          this._engine!.fireDueWakeups()
           await this._effects!.tick()
-          if (!this.started)
+          if (!this.isRunning)
             break
           await this._sessionManager!.pollAgents()
-        } while (this.rerunRequested && this.started)
+        } while (this.rerunRequested && this.isRunning)
+        this.passTracker.recordCompleted()
         this.scheduleNextEvalPass()
       }
       finally {
@@ -499,44 +534,11 @@ export class FamlrDaemon {
       }
     })()
 
-    this.activePass = pass
-    await pass
+    this.activePass = ignoreErrors(executePass)
+    await executePass
   }
 
   async stop(): Promise<void> {
-    if (!this.started) {
-      releaseLockFile(this.lockPath)
-      return
-    }
-    this.started = false
-    logStderr('daemon', 'shutdown.start', { pid: process.pid })
-    this.removeSignalHandlers()
-
-    clearInterval(this.passTimer)
-    clearTimeout(this.immediateTimer)
-    clearTimeout(this.nextEvalTimer)
-    this.passTimer = undefined
-    this.immediateTimer = undefined
-    this.nextEvalTimer = undefined
-
-    if (this.activePass) {
-      await ignoreErrors(this.activePass)
-    }
-
-    await this._supervisor?.stop()
-    await this._busServer?.close()
-    await this._effects?.waitForInflight()
-    this._store?.close()
-    this._store = undefined
-    this._outbox = undefined
-    this._effects = undefined
-    this._engine = undefined
-    this._sessionManager = undefined
-    this._supervisor = undefined
-    this._busServer = undefined
-
-    releaseLockFile(this.lockPath)
-    this.removeBusTokenFile()
-    logStderr('daemon', 'shutdown.complete', { pid: process.pid })
+    await this.stopWithOutcome('stopped')
   }
 }

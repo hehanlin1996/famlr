@@ -3,12 +3,13 @@ import type { DecisionOutcome, Engine, Goal, PolicyView } from '../core/index.ts
 import type { DurableOutbox, GoalCascadeResult, PolicyConfig, SqliteStore } from '../store/index.ts'
 import type { RpcRequest } from './protocol.ts'
 import { Buffer } from 'node:buffer'
-import { randomUUID, timingSafeEqual } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import { ApprovalModeValue, BuiltinSourceId } from '../shared/constants.ts'
+import { isBusRpcAllowed, isConstantTimeTokenMatch } from '../shared/permissions.ts'
 import { buildUpdatedGoalStatus, cascadeDisableGoalSources, mergePolicyConfig, PolicyConfigSchema, queryTraceOnDatabase } from '../store/index.ts'
 import { handleRpcDispatch } from './rpc-dispatch.ts'
 
-export type BusAuthRole = 'admin' | 'executor'
+export type { BusAuthRole } from '../shared/permissions.ts'
 
 export interface BusRpcContext {
   store: SqliteStore
@@ -35,25 +36,14 @@ export class HttpError extends Error {
 }
 
 export function isTokenMatch(a: string, b: string): boolean {
-  const bufferA = Buffer.from(a, 'utf8')
-  const bufferB = Buffer.from(b, 'utf8')
-  if (bufferA.length !== bufferB.length) {
-    return false
-  }
-  return timingSafeEqual(bufferA, bufferB)
+  return isConstantTimeTokenMatch(a, b)
 }
 
-const EXECUTOR_ALLOWED_RPC_METHODS = new Set<RpcRequest['method']>([
-  'report',
-  'ack',
-  'hookEvent',
-])
-
 export function isExecutorAllowedRpc(rpcRequest: RpcRequest): boolean {
-  if (EXECUTOR_ALLOWED_RPC_METHODS.has(rpcRequest.method)) {
-    return true
-  }
-  return rpcRequest.method === 'subscription' && rpcRequest.action !== 'unsubscribe'
+  const action = 'action' in rpcRequest && typeof rpcRequest.action === 'string'
+    ? rpcRequest.action
+    : undefined
+  return isBusRpcAllowed('executor', { method: rpcRequest.method, action })
 }
 
 export async function readJsonBody(request: IncomingMessage): Promise<unknown> {
@@ -172,7 +162,12 @@ function handleRpcQuery(context: BusRpcContext, request: Extract<RpcRequest, { m
   const { store, outbox } = context
   const handlers: Record<Extract<RpcRequest, { method: 'query' }>['target'], () => unknown> = {
     tickets: () => store.query.tickets({ limit: request.limit, offset: request.offset, ended: request.ended }),
-    triggers: () => store.query.triggers({ limit: request.limit, offset: request.offset, source: request.source }),
+    triggers: () => store.query.triggers({
+      limit: request.limit,
+      offset: request.offset,
+      source: request.source,
+      threadId: request.threadId,
+    }),
     decisions: () => store.query.decisions({
       limit: request.limit,
       offset: request.offset,
@@ -191,6 +186,8 @@ function handleRpcQuery(context: BusRpcContext, request: Extract<RpcRequest, { m
     policy: () => store.policyVersions.current() ?? null,
     outbox: () => outbox.list({
       source: request.source,
+      channelKey: request.channelKey,
+      excludeWithdrawn: request.excludeWithdrawn,
       limit: request.limit,
       offset: request.offset,
     }),

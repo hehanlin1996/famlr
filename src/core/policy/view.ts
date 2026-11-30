@@ -65,5 +65,6 @@ export function buildPolicyView(
       revalidateMandate({ policy, sources, isOwner, hasInferredRules, mandate, fallbackActor }),
     sourceMode,
     maxConcurrentExecutors: () => policy.maxWorkers,
+    stallWatchdog: () => ({ maxNudges: policy.maxStallNudges, nudgeDelayMs: policy.stallNudgeDelayMs }),
   }
 }

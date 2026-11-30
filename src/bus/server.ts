@@ -8,6 +8,7 @@ import http from 'node:http'
 import path from 'node:path'
 import { ZodError } from 'zod'
 import { buildPolicyView, DomainError, key, threadKey } from '../core/index.ts'
+import { isBusHttpRouteAllowed } from '../shared/permissions.ts'
 import { PolicyConfigSchema } from '../store/index.ts'
 import {
   CursorPutRequestSchema,
@@ -267,14 +268,10 @@ export class BusServer {
     throw new HttpError(401, 'unauthorized', 'Invalid bearer token')
   }
 
-  private assertExecutorRouteAllowed(authRole: BusAuthRole, method: string, pathname: string): void {
-    if (authRole !== 'executor') {
-      return
+  private assertRouteAllowed(authRole: BusAuthRole, method: string, pathname: string): void {
+    if (!isBusHttpRouteAllowed(authRole, method, pathname)) {
+      throw new HttpError(403, 'forbidden', `Executor token is not authorized for ${method} ${pathname}`)
     }
-    if (method === 'POST' && (pathname === '/v1/rpc' || pathname === '/v1/hooks')) {
-      return
-    }
-    throw new HttpError(403, 'forbidden', `Executor token is not authorized for ${method} ${pathname}`)
   }
 
   private async handlePostRoute(
@@ -317,7 +314,7 @@ export class BusServer {
       const url = new URL(request.url ?? '/', 'http://localhost')
       const pathname = url.pathname
 
-      this.assertExecutorRouteAllowed(authRole, method, pathname)
+      this.assertRouteAllowed(authRole, method, pathname)
 
       if (method === 'POST' && await this.handlePostRoute({ pathname, request, response, authRole })) {
         return

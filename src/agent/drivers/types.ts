@@ -102,6 +102,18 @@ export function resolveExecutorModel(
   return undefined
 }
 
+/**
+ * Returns deduplicated `[cwd, realpath(cwd)]` so workspace trust configs cover symlinked paths.
+ */
+export function resolveTrustedPaths(cwd: string): string[] {
+  try {
+    return [...new Set([cwd, fs.realpathSync(cwd)])]
+  }
+  catch {
+    return [cwd]
+  }
+}
+
 export interface DriverLaunchContext {
   agentName: string
   role: 'main' | 'executor'
@@ -153,6 +165,16 @@ function buildAgentEnvironment(context: DriverLaunchContext): Record<string, str
   return environment
 }
 
+function buildMcpServerEnvironment(baseEnvironment: Record<string, string>): Record<string, string> {
+  const nodeBinDirectory = path.dirname(process.execPath)
+  const currentPath = process.env.PATH ?? ''
+  const segments = currentPath.split(path.delimiter).filter(Boolean)
+  const nextPath = segments.includes(nodeBinDirectory)
+    ? currentPath
+    : [nodeBinDirectory, ...segments].join(path.delimiter)
+  return nextPath === '' ? baseEnvironment : { ...baseEnvironment, PATH: nextPath }
+}
+
 export function writeCommonRuntimeFiles(
   context: DriverLaunchContext,
   hooksPayload: unknown,
@@ -175,9 +197,10 @@ export function writeCommonRuntimeFiles(
   const mcpConfig = {
     mcpServers: {
       famlr: {
+        type: 'stdio',
         command: mcpCommand,
         args: mcpArguments,
-        env: environment,
+        env: buildMcpServerEnvironment(environment),
       },
     },
   }

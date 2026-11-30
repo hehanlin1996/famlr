@@ -1,10 +1,14 @@
 import type http from 'node:http'
+import type { z } from 'zod'
 import { Buffer } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
+import { ZodError } from 'zod'
 import { BusError } from '../bus/client.ts'
+import { WEB_AUTH_COOKIE_NAME } from '../shared/permissions.ts'
 
 const execFileAsync = promisify(execFile)
+const VALIDATION_FAILED_MESSAGE = 'Validation failed'
 
 export class ApiError extends Error {
   readonly statusCode: number
@@ -18,6 +22,23 @@ export class ApiError extends Error {
   }
 }
 
+export function parseSchemaBody<T>(schema: z.ZodType<T>, body: unknown): T {
+  const result = schema.safeParse(body)
+  if (!result.success) {
+    const firstMessage = result.error.issues[0]?.message ?? VALIDATION_FAILED_MESSAGE
+    throw new ApiError(400, 'badRequest', firstMessage)
+  }
+  return result.data
+}
+
+export function attachWebAuthCookie(response: http.ServerResponse, token: string): void {
+  const encoded = encodeURIComponent(token.trim())
+  response.setHeader(
+    'set-cookie',
+    `${WEB_AUTH_COOKIE_NAME}=${encoded}; HttpOnly; Path=/; SameSite=Strict`,
+  )
+}
+
 export function sendJson(response: http.ServerResponse, statusCode: number, payload: unknown): void {
   const body = JSON.stringify(payload)
   response.writeHead(statusCode, {
@@ -28,9 +49,30 @@ export function sendJson(response: http.ServerResponse, statusCode: number, payl
   response.end(body)
 }
 
+export function sendUnauthorized(response: http.ServerResponse): void {
+  response.setHeader('www-authenticate', 'Bearer realm="famlr-web"')
+  sendJson(response, 401, {
+    error: {
+      code: 'unauthorized',
+      message: 'Missing or invalid Web console authentication token',
+    },
+  })
+}
+
 export function sendError(response: http.ServerResponse, error: unknown): void {
   if (error instanceof ApiError) {
     sendJson(response, error.statusCode, { error: { code: error.code, message: error.message } })
+    return
+  }
+  if (error instanceof ZodError) {
+    const firstMessage = error.issues[0]?.message ?? VALIDATION_FAILED_MESSAGE
+    sendJson(response, 400, {
+      error: {
+        code: 'badRequest',
+        message: firstMessage,
+        issues: error.issues,
+      },
+    })
     return
   }
   if (error instanceof BusError) {

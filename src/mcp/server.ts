@@ -1,7 +1,7 @@
 import type { Readable, Writable } from 'node:stream'
 import type { McpToolDefinition } from './tools.ts'
+import { Buffer } from 'node:buffer'
 import process from 'node:process'
-import readline from 'node:readline'
 import { ZodError } from 'zod'
 
 export interface McpServerOptions {
@@ -33,9 +33,29 @@ interface JsonRpcResponse {
   }
 }
 
+interface StreamListeners {
+  onData: (chunk: Buffer | string) => void
+  onEnd: () => void
+  onError: (error: Error) => void
+}
+
+const CONTENT_LENGTH_PREFIX_REGEX = /^Content-Length:\s*(\d+)/i
+
+function findHeaderBoundary(buffer: Buffer): { headerEnd: number, delimiterLength: number } | undefined {
+  const crlfIndex = buffer.indexOf('\r\n\r\n')
+  if (crlfIndex !== -1) {
+    return { headerEnd: crlfIndex, delimiterLength: 4 }
+  }
+  const lfIndex = buffer.indexOf('\n\n')
+  if (lfIndex !== -1) {
+    return { headerEnd: lfIndex, delimiterLength: 2 }
+  }
+  return undefined
+}
+
 /**
- * Minimal newline-delimited JSON-RPC 2.0 MCP stdio server.
- * Guarantees stdout receives only valid JSON-RPC 2.0 lines; diagnostics go to stderr.
+ * Stdio JSON-RPC 2.0 MCP server supporting both newline-delimited JSON (MCP 2024-11-05+)
+ * and `Content-Length` framed JSON-RPC messages.
  */
 export class McpServer {
   private readonly tools = new Map<string, McpToolDefinition>()
@@ -44,7 +64,9 @@ export class McpServer {
   private readonly logError: (message: string) => void
   private readonly serverName: string
   private readonly serverVersion: string
-  private rl?: readline.Interface
+  private useContentLengthFraming = false
+  private readBuffer: Buffer = Buffer.alloc(0)
+  private listeners?: StreamListeners
 
   constructor(options: McpServerOptions) {
     for (const tool of options.tools) {
@@ -58,10 +80,16 @@ export class McpServer {
   }
 
   private writeResponse(response: JsonRpcResponse): void {
-    this.output.write(`${JSON.stringify(response)}\n`)
+    const serialized = JSON.stringify(response)
+    if (this.useContentLengthFraming) {
+      const byteLength = Buffer.byteLength(serialized, 'utf8')
+      this.output.write(`Content-Length: ${byteLength}\r\n\r\n${serialized}`)
+      return
+    }
+    this.output.write(`${serialized}\n`)
   }
 
-  private parseRequestLine(trimmed: string): JsonRpcRequest | undefined {
+  private parseRequestPayload(trimmed: string): JsonRpcRequest | undefined {
     try {
       return JSON.parse(trimmed) as JsonRpcRequest
     }
@@ -76,8 +104,9 @@ export class McpServer {
   }
 
   private validateRequestId(request: JsonRpcRequest): { id: JsonRpcId, shouldRespond: boolean } {
-    const hasId = Object.hasOwn(request, 'id') && request.id !== undefined
-    const id = hasId ? (request.id ?? null) : null
+    const rawId = request.id
+    const hasId = Object.hasOwn(request, 'id') && rawId !== undefined
+    const id: JsonRpcId = hasId ? rawId : null
     if (typeof request.method !== 'string') {
       if (hasId) {
         this.writeResponse({
@@ -91,13 +120,13 @@ export class McpServer {
     return { id, shouldRespond: hasId }
   }
 
-  private async handleLine(line: string): Promise<void> {
-    const trimmed = line.trim()
+  private async handleMessage(rawPayload: string): Promise<void> {
+    const trimmed = rawPayload.trim()
     if (trimmed === '') {
       return
     }
 
-    const request = this.parseRequestLine(trimmed)
+    const request = this.parseRequestPayload(trimmed)
     if (!request) {
       return
     }
@@ -118,6 +147,58 @@ export class McpServer {
     }
   }
 
+  private tryConsumeFramedMessage(): string | 'incomplete' | undefined {
+    const leadingText = this.readBuffer.subarray(0, Math.min(this.readBuffer.length, 64)).toString('utf8').trimStart()
+    if (!leadingText.toLowerCase().startsWith('content-length:')) {
+      return undefined
+    }
+    const boundary = findHeaderBoundary(this.readBuffer)
+    if (!boundary) {
+      return 'incomplete'
+    }
+    const headerBlock = this.readBuffer.subarray(0, boundary.headerEnd).toString('utf8').trim()
+    const match = CONTENT_LENGTH_PREFIX_REGEX.exec(headerBlock)
+    if (!match) {
+      this.readBuffer = this.readBuffer.subarray(boundary.headerEnd + boundary.delimiterLength)
+      return ''
+    }
+    const contentLength = Number(match[1])
+    const bodyStart = boundary.headerEnd + boundary.delimiterLength
+    const bodyEnd = bodyStart + contentLength
+    if (this.readBuffer.length < bodyEnd) {
+      return 'incomplete'
+    }
+    this.useContentLengthFraming = true
+    const payload = this.readBuffer.subarray(bodyStart, bodyEnd).toString('utf8')
+    this.readBuffer = this.readBuffer.subarray(bodyEnd)
+    return payload
+  }
+
+  private drainReadBuffer(shouldFlushRemainder = false): void {
+    while (this.readBuffer.length > 0) {
+      const framed = this.tryConsumeFramedMessage()
+      if (framed === 'incomplete') {
+        return
+      }
+      if (typeof framed === 'string') {
+        void this.handleMessage(framed)
+        continue
+      }
+      const newlineIndex = this.readBuffer.indexOf(0x0A)
+      if (newlineIndex === -1) {
+        if (shouldFlushRemainder) {
+          const remainder = this.readBuffer.toString('utf8')
+          this.readBuffer = Buffer.alloc(0)
+          void this.handleMessage(remainder)
+        }
+        return
+      }
+      const line = this.readBuffer.subarray(0, newlineIndex).toString('utf8')
+      this.readBuffer = this.readBuffer.subarray(newlineIndex + 1)
+      void this.handleMessage(line)
+    }
+  }
+
   private async dispatch(method: string, parameters: Record<string, unknown>): Promise<unknown> {
     switch (method) {
       case 'initialize': {
@@ -131,6 +212,15 @@ export class McpServer {
       }
       case 'ping': {
         return {}
+      }
+      case 'resources/list': {
+        return { resources: [] }
+      }
+      case 'resources/templates/list': {
+        return { resourceTemplates: [] }
+      }
+      case 'prompts/list': {
+        return { prompts: [] }
       }
       case 'tools/list': {
         return {
@@ -181,23 +271,37 @@ export class McpServer {
   }
 
   start(): void {
-    if (this.rl)
+    if (this.listeners) {
       return
-    this.rl = readline.createInterface({
-      input: this.input,
-      crlfDelay: Infinity,
-    })
-    this.rl.on('line', (line) => {
-      void this.handleLine(line)
-    })
-    this.rl.on('error', (error) => {
-      this.logError(`[famlr-mcp] input error: ${error.message}`)
-    })
+    }
+    const listeners: StreamListeners = {
+      onData: (chunk: Buffer | string): void => {
+        const next = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
+        this.readBuffer = this.readBuffer.length === 0 ? next : Buffer.concat([this.readBuffer, next])
+        this.drainReadBuffer(false)
+      },
+      onEnd: (): void => {
+        this.drainReadBuffer(true)
+      },
+      onError: (error: Error): void => {
+        this.logError(`[famlr-mcp] input error: ${error.message}`)
+      },
+    }
+    this.listeners = listeners
+    this.input.on('data', listeners.onData)
+    this.input.on('end', listeners.onEnd)
+    this.input.on('error', listeners.onError)
+    this.input.resume?.()
   }
 
   close(): void {
-    this.rl?.close()
-    this.rl = undefined
+    if (!this.listeners) {
+      return
+    }
+    this.input.off('data', this.listeners.onData)
+    this.input.off('end', this.listeners.onEnd)
+    this.input.off('error', this.listeners.onError)
+    this.listeners = undefined
   }
 }
 

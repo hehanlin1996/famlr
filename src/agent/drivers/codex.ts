@@ -1,6 +1,12 @@
 import type { AgentDriver, DriverKind, DriverLaunchContext, DriverLaunchSpec } from './types.ts'
 import { DriverKindValue } from '../../shared/constants.ts'
-import { HOOK_EVENT_SUBCOMMAND, INTERNAL_SUBCOMMAND, resolveCliInvocation, writeCommonRuntimeFiles } from './types.ts'
+import {
+  HOOK_EVENT_SUBCOMMAND,
+  INTERNAL_SUBCOMMAND,
+  resolveCliInvocation,
+  resolveTrustedPaths,
+  writeCommonRuntimeFiles,
+} from './types.ts'
 
 /**
  * Generates launch specs, mcp.json, prompt.md, and notify hooks for Codex CLI.
@@ -16,16 +22,25 @@ export class CodexDriver implements AgentDriver {
     const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, hooksPayload)
     const mcpCommand = context.mcpCommand ?? 'famlr-mcp'
     const mcpArguments = context.mcpArgs ?? []
+    const isAutonomous = context.autonomous !== false
 
     const arguments_: string[] = []
     if (context.resumeSessionId !== undefined && context.resumeSessionId !== '') {
       arguments_.push('resume', context.resumeSessionId)
     }
-    if (context.autonomous !== false) {
+    if (isAutonomous) {
       arguments_.push('--dangerously-bypass-approvals-and-sandbox')
     }
 
     arguments_.push(
+      '-c',
+      'check_for_update_on_startup=false',
+      ...(isAutonomous
+        ? resolveTrustedPaths(context.cwd).flatMap(trustedPath => [
+            '-c',
+            `projects.${JSON.stringify(trustedPath)}.trust_level="trusted"`,
+          ])
+        : []),
       '-c',
       `mcp_servers.famlr.command=${JSON.stringify(mcpCommand)}`,
       '-c',

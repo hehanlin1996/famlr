@@ -146,6 +146,7 @@ export const WorkerReportSchema = z.object({
   silent: z.boolean().optional(),
   notify: z.boolean().optional(),
   requestTicket: WorkerTicketRequestSchema.optional(),
+  wakeAt: z.string().optional(),
   at: z.string(),
 })
 
@@ -201,7 +202,10 @@ export const RpcRequestSchema = z.discriminatedUnion('method', [
     offset: z.number().int().nonnegative().optional(),
     ended: z.boolean().optional(),
     source: z.string().optional(),
+    threadId: z.string().min(1).optional(),
     threadKey: z.string().optional(),
+    channelKey: z.string().min(1).optional(),
+    excludeWithdrawn: z.boolean().optional(),
   }),
   z.object({
     method: z.literal('configure'),
