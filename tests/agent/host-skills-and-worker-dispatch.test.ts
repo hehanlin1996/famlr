@@ -3,7 +3,6 @@ import type { SessionManagerOptions } from '../../src/agent/session/types.ts'
 import type { BusRpcContext } from '../../src/bus/rpc-handlers.ts'
 import type { DomainEvent, Ticket } from '../../src/core/index.ts'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { createBuiltinDrivers } from '../../src/agent/driver.ts'
@@ -27,11 +26,12 @@ import {
 } from '../../src/web/api-hosts.ts'
 import { getTicketDetail } from '../../src/web/api-tickets.ts'
 import { createHerdrHostBridge, createTmuxHostBridge, resolveHostBridge } from '../../src/web/host-bridge.ts'
+import { createShortTestTemporaryDirectory } from '../helpers/short-temporary.ts'
 
 const temporaryDirectories: string[] = []
 
 function makeTemporaryDirectory(prefix: string): string {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  const directory = createShortTestTemporaryDirectory(prefix)
   temporaryDirectories.push(directory)
   return directory
 }
@@ -184,11 +184,11 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
   it('projects bundled and home skills into native agent directories and preserves git cleanliness', async () => {
     const tools = createMcpTools({
       client: {
-        rpc: async (payload: Record<string, unknown>) => {
+        rpc: async <T = unknown>(payload: Record<string, unknown>): Promise<T> => {
           await Promise.resolve()
-          return { id: String(payload.ticketId ?? 't1') }
+          return { id: String(payload.ticketId ?? 't1') } as T
         },
-      } as unknown as Parameters<typeof createMcpTools>[0]['client'],
+      },
       role: 'executor',
       ticketId: 't1',
     })
@@ -347,30 +347,31 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
 
     const chunks: string[] = []
     const closeListeners: Array<() => void> = []
-    const fakeRequest = {
-      on: (_event: string, listener: () => void) => {
+    const fakeRequest: Parameters<typeof subscribeHostSessionStream>[0]['request'] = {
+      on: (_event, listener) => {
         closeListeners.push(listener)
+        return fakeRequest
       },
     }
-    const fakeResponse = {
+    const fakeResponse: Parameters<typeof subscribeHostSessionStream>[0]['response'] = {
       writeHead: () => fakeResponse,
-      write: (chunk: string) => {
+      write: (chunk) => {
         chunks.push(chunk)
         return true
       },
     }
     subscribeHostSessionStream({
       sessionId: 'w1:p0',
-      request: fakeRequest as unknown as Parameters<typeof subscribeHostSessionStream>[0]['request'],
-      response: fakeResponse as unknown as Parameters<typeof subscribeHostSessionStream>[0]['response'],
+      request: fakeRequest,
+      response: fakeResponse,
       hostBridge: fakeHerdrBridge,
       pollIntervalMs: 60_000,
     })
     subscribeHostSessionStream({
       famlrHome,
       sessionId: '%0',
-      request: fakeRequest as unknown as Parameters<typeof subscribeHostSessionStream>[0]['request'],
-      response: fakeResponse as unknown as Parameters<typeof subscribeHostSessionStream>[0]['response'],
+      request: fakeRequest,
+      response: fakeResponse,
       hostBridge: tmuxBridge,
       pollIntervalMs: 60_000,
     })
@@ -490,10 +491,10 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
         fs.writeFileSync(path.join(famlrHome, 'famlr.config.json'), JSON.stringify({ terminalHost: 'tmux' }), 'utf8')
         const tmuxTicketDetail = await getTicketDetail({
           client: {
-            rpc: async (payload: { target?: string }) => {
+            rpc: async <T = unknown>(payload: Record<string, unknown>): Promise<T> => {
               await Promise.resolve()
               if (payload.target === 'trace') {
-                return { traces: [] }
+                return { traces: [] } as T
               }
               return {
                 id: 'tkt_tmux_1',
@@ -507,9 +508,9 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
                 assignments: [],
                 createdAt: '2026-11-29T06:00:00.000Z',
                 updatedAt: '2026-11-29T06:00:00.000Z',
-              }
+              } as T
             },
-          } as unknown as Parameters<typeof getTicketDetail>[0]['client'],
+          },
           famlrHome,
         }, 'tkt_tmux_1')
         expect(tmuxTicketDetail.terminal).toBe('tmux-snapshot\n')
@@ -743,28 +744,33 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
         scope: 'Driver check skipped',
         driver: 'bad-driver',
       })).resolves.toMatchObject({ ok: true })
-      const plainErrorEngine = {
-        ...engine,
-        dispatchCreate: () => {
-          throw new Error('unexpected boom')
-        },
-        dispatchFollowup: () => {
-          throw new DomainError('unknownTicket', 'Missing via engine')
-        },
-      } as unknown as Engine
-      await expect(dispatchBusRpc({ ...rpcContext, engine: plainErrorEngine }, {
-        method: 'dispatch',
-        action: 'create',
-        title: 'Boom',
-        scope: 'Rethrow non-DomainError',
-      })).rejects.toThrow(/unexpected boom/)
       const directTicket = engine.dispatchCreate({ title: 'Direct', scope: 'Direct scope' })
-      await expect(dispatchBusRpc({ ...rpcContext, engine: plainErrorEngine }, {
-        method: 'dispatch',
-        action: 'followup',
-        ticketId: directTicket.id,
-        text: '404 via DomainError',
-      })).rejects.toThrow(/Missing via engine/)
+      const originalDispatchCreate = engine.dispatchCreate.bind(engine)
+      const originalDispatchFollowup = engine.dispatchFollowup.bind(engine)
+      engine.dispatchCreate = (): Ticket => {
+        throw new Error('unexpected boom')
+      }
+      engine.dispatchFollowup = (): Ticket => {
+        throw new DomainError('unknownTicket', 'Missing via engine')
+      }
+      try {
+        await expect(dispatchBusRpc(rpcContext, {
+          method: 'dispatch',
+          action: 'create',
+          title: 'Boom',
+          scope: 'Rethrow non-DomainError',
+        })).rejects.toThrow(/unexpected boom/)
+        await expect(dispatchBusRpc(rpcContext, {
+          method: 'dispatch',
+          action: 'followup',
+          ticketId: directTicket.id,
+          text: '404 via DomainError',
+        })).rejects.toThrow(/Missing via engine/)
+      }
+      finally {
+        engine.dispatchCreate = originalDispatchCreate
+        engine.dispatchFollowup = originalDispatchFollowup
+      }
 
       engine.dispatchFollowup({ ticketId: directTicket.id, text: 'No autonomousHops' })
       const ownerEnded = store.tickets.get(directTicket.id)!

@@ -2,6 +2,7 @@ import type { ReactElement, SyntheticEvent } from 'react'
 import type { TranslateFunction } from '../i18n.ts'
 import type { Goal, GoalStatusFilter, OverviewData, SourceInfo, Ticket } from '../types.ts'
 import { useEffect, useState } from 'react'
+import { WebGoalDtoSchema, WebWikiFileReadResponseSchema } from '../../../src/shared/web-contract.ts'
 import { apiFetch } from '../api.ts'
 import { ticketColumn, ticketDriver } from '../types.ts'
 
@@ -99,10 +100,10 @@ function useGoalWikiContent(goal: Goal | undefined): [string, (value: string) =>
       return
     }
     let isCancelled = false
-    void apiFetch<{ content?: string }>(`/api/wiki/file?path=${encodeURIComponent(goal.wikiPath)}`)
+    void apiFetch(`/api/wiki/file?path=${encodeURIComponent(goal.wikiPath)}`, undefined, WebWikiFileReadResponseSchema)
       .then((file) => {
         if (!isCancelled) {
-          setWikiContent(file.content ?? '')
+          setWikiContent(file.content)
         }
       })
       .catch(() => {
@@ -233,7 +234,7 @@ export function GoalsView(properties: Readonly<GoalsViewProperties>): ReactEleme
     if (trimmed === '') {
       return
     }
-    void apiFetch<Goal>('/api/goals', { method: 'POST', body: JSON.stringify({ title: trimmed }) })
+    void apiFetch('/api/goals', { method: 'POST', body: JSON.stringify({ title: trimmed }) }, WebGoalDtoSchema)
       .then(async (created) => {
         setShowNewForm(false)
         setNewTitle('')

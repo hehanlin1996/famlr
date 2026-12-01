@@ -39,14 +39,31 @@ export function attachWebAuthCookie(response: http.ServerResponse, token: string
   )
 }
 
+export const WEB_SECURITY_HEADERS: Readonly<Record<string, string>> = {
+  'content-security-policy': 'default-src \'self\'; script-src \'self\'; style-src \'self\' \'unsafe-inline\' https:; img-src \'self\' data: https:; font-src \'self\' data: https:; connect-src \'self\'; object-src \'none\'; base-uri \'self\'; frame-ancestors \'none\'',
+  'x-content-type-options': 'nosniff',
+  'x-frame-options': 'DENY',
+  'referrer-policy': 'no-referrer',
+}
+
 export function sendJson(response: http.ServerResponse, statusCode: number, payload: unknown): void {
   const body = JSON.stringify(payload)
   response.writeHead(statusCode, {
+    ...WEB_SECURITY_HEADERS,
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(body),
     'cache-control': 'no-store',
   })
   response.end(body)
+}
+
+export function sendForbidden(response: http.ServerResponse, message: string): void {
+  sendJson(response, 403, {
+    error: {
+      code: 'forbidden',
+      message,
+    },
+  })
 }
 
 export function sendUnauthorized(response: http.ServerResponse): void {
@@ -82,15 +99,39 @@ export function sendError(response: http.ServerResponse, error: unknown): void {
   sendJson(response, 500, { error: { code: 'internalError', message: 'Internal server error' } })
 }
 
+const FORM_CSRF_CONTENT_TYPES = ['application/x-www-form-urlencoded', 'multipart/form-data']
+
+function assertJsonContentTypeAllowed(headers: http.IncomingHttpHeaders | undefined): void {
+  if (!headers) {
+    return
+  }
+  const rawContentType = typeof headers['content-type'] === 'string' ? headers['content-type'].toLowerCase() : ''
+  if (rawContentType === '') {
+    return
+  }
+  if (FORM_CSRF_CONTENT_TYPES.some(prefix => rawContentType.startsWith(prefix))) {
+    throw new ApiError(415, 'unsupportedMediaType', 'Form-encoded bodies are rejected; send application/json')
+  }
+  const hasBrowserOrigin = typeof headers.origin === 'string' || typeof headers['sec-fetch-site'] === 'string'
+  if (hasBrowserOrigin && !rawContentType.includes('application/json')) {
+    throw new ApiError(415, 'unsupportedMediaType', 'Browser mutation requests must use Content-Type: application/json')
+  }
+}
+
+export type ReadableJsonRequest = AsyncIterable<Buffer | string> & {
+  headers?: http.IncomingHttpHeaders
+}
+
 export async function readJsonBody(
-  request: http.IncomingMessage,
+  request: ReadableJsonRequest,
   maxBytes = 1024 * 1024,
 ): Promise<Record<string, unknown>> {
+  assertJsonContentTypeAllowed(request.headers)
   const chunks: Buffer[] = []
   let totalBytes = 0
 
   for await (const chunk of request) {
-    const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : (chunk as Buffer)
+    const buffer = typeof chunk === 'string' ? Buffer.from(chunk) : chunk
     totalBytes += buffer.length
     if (totalBytes > maxBytes) {
       throw new ApiError(413, 'payloadTooLarge', 'Request body exceeds size limit')

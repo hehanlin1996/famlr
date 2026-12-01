@@ -17,7 +17,7 @@ export async function tryBusRpc<T>(
   const socketPath = resolveSocketPath(famlrHome)
   if (!fs.existsSync(socketPath))
     return undefined
-  const client = new BusClient(socketPath)
+  const client = new BusClient(socketPath, { famlrHome })
   try {
     return await client.rpc<T>(request)
   }

@@ -24,8 +24,10 @@ interface BuiltinMcpToolDefinition<TArguments = unknown> extends McpToolDefiniti
   name: McpToolName
 }
 
+export type McpBusClientPort = Pick<BusClient, 'rpc'>
+
 export interface CreateMcpToolsOptions {
-  client: BusClient
+  client: McpBusClientPort
   role?: string
   ticketId?: string
 }
@@ -236,7 +238,7 @@ function resolveTicketId(options: {
   return resolved
 }
 
-function createReplyTool(client: BusClient, defaultTicketId: string | undefined): BuiltinMcpToolDefinition {
+function createReplyTool(client: McpBusClientPort, defaultTicketId: string | undefined): BuiltinMcpToolDefinition {
   return defineTool({
     name: 'famlr_reply',
     description: 'Send an outbound reply through DurableOutbox (resolving channel from ticket if omitted).',
@@ -273,7 +275,7 @@ function createReplyTool(client: BusClient, defaultTicketId: string | undefined)
 }
 
 function createTicketActionTools(
-  client: BusClient,
+  client: McpBusClientPort,
   defaultTicketId: string | undefined,
   isExecutor: boolean,
 ): BuiltinMcpToolDefinition[] {
@@ -309,7 +311,7 @@ function createTicketActionTools(
 }
 
 function createReportTool(
-  client: BusClient,
+  client: McpBusClientPort,
   defaultTicketId: string | undefined,
   isExecutor: boolean,
 ): BuiltinMcpToolDefinition {
@@ -345,7 +347,7 @@ function createReportTool(
 }
 
 function createSubscriptionTool(options: {
-  client: BusClient
+  client: McpBusClientPort
   defaultTicketId: string | undefined
   isExecutor: boolean
 }): BuiltinMcpToolDefinition {
@@ -380,7 +382,7 @@ function createSubscriptionTool(options: {
 }
 
 function createManagementTools(options: {
-  client: BusClient
+  client: McpBusClientPort
   defaultTicketId: string | undefined
   defaultActor: string
   isExecutor: boolean
@@ -424,7 +426,7 @@ function createManagementTools(options: {
   ] as BuiltinMcpToolDefinition[]
 }
 
-function createGoalTool(client: BusClient): BuiltinMcpToolDefinition {
+function createGoalTool(client: McpBusClientPort): BuiltinMcpToolDefinition {
   return defineTool({
     name: 'famlr_goal',
     description: 'Create, inspect, pause, resume, achieve, or cancel a long-running Goal (with atomic cascade).',

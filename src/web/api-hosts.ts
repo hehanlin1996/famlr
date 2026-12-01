@@ -69,7 +69,16 @@ export async function sendHostSessionInput(options: {
   return { ok: true }
 }
 
-function writeSseEvent(response: http.ServerResponse, eventName: string, payload: unknown): void {
+export interface SseStreamRequest {
+  on: (event: 'close', listener: () => void) => unknown
+}
+
+export interface SseStreamResponse {
+  writeHead: (statusCode: number, headers?: http.OutgoingHttpHeaders) => unknown
+  write: (chunk: string) => unknown
+}
+
+function writeSseEvent(response: Pick<SseStreamResponse, 'write'>, eventName: string, payload: unknown): void {
   response.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`)
 }
 
@@ -77,8 +86,8 @@ export function subscribeHostSessionStream(options: {
   famlrHome?: string
   sessionId: string
   hostSession?: string
-  request: http.IncomingMessage
-  response: http.ServerResponse
+  request: SseStreamRequest
+  response: SseStreamResponse
   hostBridge?: HostSessionBridge
   pollIntervalMs?: number
 }): void {

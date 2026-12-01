@@ -1,0 +1,12 @@
+{
+  "threshold": 5,
+  "reporters": ["console"],
+  "ignore": [
+    "**/node_modules/**",
+    "**/dist/**",
+    "**/coverage/**",
+    "**/coverage-e2e/**",
+    "**/tests/**"
+  ],
+  "format": ["typescript", "tsx"]
+}

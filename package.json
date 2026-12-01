@@ -20,7 +20,7 @@
     "docs:build": "vitepress build docs",
     "docs:preview": "vitepress preview docs",
     "check": "pnpm typecheck && pnpm test",
-    "lint": "eslint . --max-warnings=0 && node scripts/check-structure.mjs && node scripts/check-no-bypass.mjs && node scripts/check-privacy.mjs && node scripts/check-web-ux.mjs && pnpm test:coverage && pnpm test:e2e:coverage",
+    "lint": "eslint . --max-warnings=0 && node scripts/check-structure.mjs && node scripts/check-no-bypass.mjs && node scripts/check-contracts.mjs && node scripts/check-privacy.mjs && node scripts/check-web-ux.mjs && pnpm test:coverage && pnpm test:e2e:coverage",
     "lint:fix": "eslint . --fix --max-warnings=0",
     "prepare": "simple-git-hooks"
   },

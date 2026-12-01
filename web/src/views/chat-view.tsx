@@ -193,7 +193,7 @@ async function submitChatMessage(options: {
   onAppendMessage({ id: optimisticId, role: 'user', text: trimmed })
   setIsSending(true)
   try {
-    await apiFetch<{ triggerId?: string }>('/api/chat', {
+    await apiFetch('/api/chat', {
       method: 'POST',
       body: JSON.stringify({ text: trimmed, thread: 'web-main', wait: false }),
     })

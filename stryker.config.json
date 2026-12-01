@@ -1,0 +1,16 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stryker-mutator/stryker/master/packages/core/schema/stryker-schema.json",
+  "testRunner": "vitest",
+  "mutate": [
+    "src/shared/permissions.ts",
+    "src/store/sqlite-rows.ts",
+    "src/web/http-utilities.ts",
+    "src/web/routes.ts",
+    "web/src/api.ts"
+  ],
+  "thresholds": {
+    "high": 90,
+    "low": 85,
+    "break": 80
+  }
+}

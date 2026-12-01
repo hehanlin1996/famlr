@@ -16,8 +16,10 @@ const REACTION_FAILED_EVENT = 'reaction.failed'
 const OUTBOX_GONE_EVENT = 'outbox.gone'
 const OUTBOX_RETRY_EVENT = 'outbox.retry'
 
+export type FeishuOutboxClientPort = Pick<BusClient, 'claimOutbox' | 'settleOutbox' | 'rpc'>
+
 export interface FeishuOutboxDependencies {
-  client: BusClient
+  client: FeishuOutboxClientPort
   runner: LarkRunner
   appendNotice: (notice: FeishuNotice) => Promise<void>
   isStopped: () => boolean

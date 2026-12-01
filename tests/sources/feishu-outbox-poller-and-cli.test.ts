@@ -1,4 +1,3 @@
-import type { BusClient as BusClientType } from '../../src/bus/client.ts'
 import type { Thread, Ticket, Trigger } from '../../src/core/index.ts'
 import type {
   LarkCommandResult,
@@ -9,7 +8,6 @@ import type { FeishuCursor, FeishuNotice } from '../../src/sources/feishu/types.
 import type { SourceRecord } from '../../src/store/index.ts'
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { PassThrough } from 'node:stream'
@@ -47,6 +45,7 @@ import {
   spawnLarkConsumer,
 } from '../../src/sources/feishu/lark-cli.ts'
 import { DurableOutbox, openSqliteStore, PolicyConfigSchema } from '../../src/store/index.ts'
+import { createShortTestTemporaryDirectory } from '../helpers/short-temporary.ts'
 
 class GapConsumeHandle implements LarkConsumeHandle {
   private readonly exitListeners: Array<(code: number | null, signal: NodeJS.Signals | null) => void> = []
@@ -127,7 +126,7 @@ const temporaryDirectories: string[] = []
 const activeCleanup: Array<() => Promise<void>> = []
 
 function makeTemporaryDirectory(prefix: string): string {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  const directory = createShortTestTemporaryDirectory(prefix)
   temporaryDirectories.push(directory)
   return directory
 }
@@ -808,11 +807,15 @@ describe('e2e Feishu coverage gaps', () => {
       },
     ], [{ shouldReact: true }])
 
-    const failingClient = {
+    const failingClient: ConstructorParameters<typeof FeishuOutbox>[0]['client'] = {
       claimOutbox: async () => {
         throw new Error('bus down')
       },
-    } as unknown as BusClientType
+      settleOutbox: async () => {},
+      rpc: async <T = unknown>(): Promise<T> => {
+        throw new Error('bus down')
+      },
+    }
     const failingOutbox = new FeishuOutbox({
       client: failingClient,
       runner,
@@ -1008,7 +1011,9 @@ describe('e2e Feishu coverage gaps', () => {
         rpc: async () => {
           throw new Error('rpc failed')
         },
-      } as unknown as BusClientType,
+        submitTriggers: async () => ({ results: [] }),
+        getCursor: async () => null,
+      },
       runner,
       famlrHome: harness.famlrHome,
       config,
@@ -1623,10 +1628,11 @@ describe('e2e Feishu coverage gaps', () => {
         rpc: async () => {
           throw new Error('rpc string fail')
         },
+        submitTriggers: async () => ({ results: [] }),
         getCursor: async () => {
           throw new Error('cursor string fail')
         },
-      } as unknown as BusClientType,
+      },
       runner: {
         exec: async () => {
           throw new Error('exec string fail')

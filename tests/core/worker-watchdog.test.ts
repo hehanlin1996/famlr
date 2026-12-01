@@ -205,7 +205,7 @@ describe('e2e worker stall watchdog and self-scheduled wakeups', () => {
     const h = createHarness({ maxStallNudges: 0 })
     h.engine.turnEnded(h.ticketId, h.startLatest())
     const stalledEvent = h.events.find(event => event.type === 'ticket.stalled')!
-    const store = { tickets: h.repo.tickets } as unknown as Parameters<typeof noticeFromDomainEvent>[1]
+    const store = { tickets: h.repo.tickets }
     const notice = noticeFromDomainEvent(stalledEvent, store)
     expect(notice?.text).toContain('[Worker Stalled]')
     expect(notice?.text).toContain('watchdog-ticket')
@@ -220,12 +220,12 @@ describe('e2e worker stall watchdog and self-scheduled wakeups', () => {
     const payloads: Array<Record<string, unknown>> = []
     const tools = createMcpTools({
       client: {
-        rpc: async (payload: Record<string, unknown>) => {
+        rpc: async <T = unknown>(payload: Record<string, unknown>): Promise<T> => {
           await Promise.resolve()
           payloads.push(payload)
-          return { id: 'ticket_w', wakeup: { reason: 'self', at: '2026-11-29T10:10:00.000Z' } }
+          return { id: 'ticket_w', wakeup: { reason: 'self', at: '2026-11-29T10:10:00.000Z' } } as T
         },
-      } as unknown as Parameters<typeof createMcpTools>[0]['client'],
+      },
       role: 'executor',
       ticketId: 'ticket_w',
     })

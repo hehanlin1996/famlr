@@ -475,10 +475,10 @@ describe('e2e Web UI App shell, SSE live sync, navigation, Terminals, Wiki, Cont
     const dom = installMiniDomEnvironment({ language: 'en' })
     cleanups.push(dom.cleanup)
 
-    setMockFetch(async () => ({
+    setMockFetch(async (url: string) => ({
       ok: true,
       status: 200,
-      json: async () => createLiveOverview(),
+      json: async () => (url.startsWith('/api/chat/messages') ? { thread: 'web-main', messages: [] } : createLiveOverview()),
     }))
 
     await act(async () => {

@@ -9,6 +9,10 @@ export interface MainNotice {
   fallback?: ReportReplyFallback
 }
 
+export interface NoticeTicketStore {
+  tickets: Pick<SqliteStore['tickets'], 'get'>
+}
+
 /**
  * Formats a WorkerReport into a Main notice string, or returns undefined if the state is silent.
  * `progress` and `waiting` stay silent; `attention`, `ready`, `blocked`, `failed`, and `dropped` wake Main.
@@ -74,7 +78,7 @@ function resolveAssignmentReport(
 
 function noticeFromAssignmentReported(
   event: Extract<DomainEvent, { type: 'assignment.reported' }>,
-  store: SqliteStore,
+  store: NoticeTicketStore,
 ): MainNotice | undefined {
   const hasTicketRequest = event.requestTicket !== undefined
   if (!hasTicketRequest && (event.silent === true || event.state === 'progress' || event.state === 'waiting')) {
@@ -101,7 +105,7 @@ function noticeFromAssignmentReported(
 
 function noticeFromTicketStalled(
   event: Extract<DomainEvent, { type: 'ticket.stalled' }>,
-  store: SqliteStore,
+  store: NoticeTicketStore,
 ): MainNotice {
   const ticket = store.tickets.get(event.ticketId)
   const label = ticket ? `${ticket.id} (${ticket.slug})` : event.ticketId
@@ -122,7 +126,7 @@ function noticeFromTicketStalled(
  */
 export function noticeFromDomainEvent(
   event: DomainEvent,
-  store: SqliteStore,
+  store: NoticeTicketStore,
 ): MainNotice | undefined {
   if (event.type === 'assignment.reported') {
     return noticeFromAssignmentReported(event, store)

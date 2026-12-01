@@ -1,8 +1,14 @@
 import type { ReactElement, SyntheticEvent } from 'react'
+import type { z } from 'zod'
 import type { HostBackendKind, HostSessionDto, PaneDeltaSegmentDto } from '../../../src/shared/web-contract.ts'
 import type { TerminalThemeId } from '../components/ansi-terminal.tsx'
 import type { TranslateFunction } from '../i18n.ts'
 import { useCallback, useEffect, useState } from 'react'
+import {
+  WebHostSessionsResponseSchema,
+  WebTerminalDeltaEventSchema,
+  WebTerminalSnapshotEventSchema,
+} from '../../../src/shared/web-contract.ts'
 import { apiFetch, buildSseUrl } from '../api.ts'
 import { AnsiTerminal, stripAnsiSequences, TERMINAL_THEMES } from '../components/ansi-terminal.tsx'
 
@@ -63,9 +69,11 @@ function applyPaneDeltaClient(previous: string, segments: PaneDeltaSegmentDto[])
   return parts.join('')
 }
 
-function parseTerminalSseFrame<T>(raw: string): T | null {
+function parseTerminalSseFrame<T>(raw: string, schema: z.ZodType<T>): T | null {
   try {
-    return JSON.parse(raw) as T
+    const parsed: unknown = JSON.parse(raw)
+    const validated = schema.safeParse(parsed)
+    return validated.success ? validated.data : null
   }
   catch {
     return null
@@ -80,13 +88,13 @@ function useHostSessionStream(sessionId: string | undefined): string {
     }
     const source = new EventSource(buildSseUrl(`/api/hosts/sessions/${encodeURIComponent(sessionId)}/stream`))
     source.addEventListener('snapshot', (event) => {
-      const payload = parseTerminalSseFrame<{ text?: string }>((event as MessageEvent<string>).data)
+      const payload = parseTerminalSseFrame((event as MessageEvent<string>).data, WebTerminalSnapshotEventSchema)
       if (payload !== null) {
         setContent(payload.text ?? '')
       }
     })
     source.addEventListener('delta', (event) => {
-      const payload = parseTerminalSseFrame<{ segments?: PaneDeltaSegmentDto[] }>((event as MessageEvent<string>).data)
+      const payload = parseTerminalSseFrame((event as MessageEvent<string>).data, WebTerminalDeltaEventSchema)
       if (payload !== null) {
         setContent(previous => applyPaneDeltaClient(previous, payload.segments ?? []))
       }
@@ -197,13 +205,7 @@ function useHostSessionsState(initialAgentName?: string): {
 
   const loadPanes = useCallback(async () => {
     try {
-      const data = await apiFetch<{
-        available?: boolean
-        backend?: HostBackendKind
-        allowTerminalInput?: boolean
-        sessions?: HostSessionDto[]
-        panes?: HostSessionDto[]
-      }>('/api/hosts/sessions')
+      const data = await apiFetch('/api/hosts/sessions', undefined, WebHostSessionsResponseSchema)
       const nextPanes = data.sessions ?? data.panes ?? []
       setBackend(data.backend)
       setAvailable(data.available !== false)

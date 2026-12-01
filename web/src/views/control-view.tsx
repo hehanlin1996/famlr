@@ -3,6 +3,7 @@ import type { PluginPanelDto } from '../../../src/shared/web-contract.ts'
 import type { TranslateFunction } from '../i18n.ts'
 import type { OverviewData, PolicyConfig, PolicyVersion, SourceInfo } from '../types.ts'
 import { useEffect, useState } from 'react'
+import { WebPluginPanelsResponseSchema } from '../../../src/shared/web-contract.ts'
 import { apiFetch } from '../api.ts'
 
 interface ControlViewProperties {
@@ -152,10 +153,10 @@ export function ControlView(properties: Readonly<ControlViewProperties>): ReactE
 
   useEffect(() => {
     let isCancelled = false
-    void apiFetch<{ panels?: PluginPanelDto[] }>('/api/plugins/panels')
+    void apiFetch('/api/plugins/panels', undefined, WebPluginPanelsResponseSchema)
       .then((response) => {
         if (!isCancelled) {
-          setPluginPanels(response.panels ?? [])
+          setPluginPanels(response.panels)
         }
       })
       .catch(() => {

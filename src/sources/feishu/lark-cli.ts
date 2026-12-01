@@ -1,13 +1,5 @@
 import type { Trigger, TriggerAttachment } from '../../core/index.ts'
-import type {
-  ActiveConsumer,
-  DownloadMessageResourceOptions,
-  LarkCommandResult,
-  LarkConsumeHandle,
-  LarkExecOptions,
-  LarkRunner,
-  ParsedLarkError,
-} from './types.ts'
+import type { ActiveConsumer, DownloadMessageResourceOptions, LarkCommandResult, LarkConsumeHandle, LarkExecOptions, LarkExecRunner, LarkRunner, ParsedLarkError } from './types.ts'
 import { Buffer } from 'node:buffer'
 import { spawn } from 'node:child_process'
 import { existsSync, mkdirSync } from 'node:fs'
@@ -181,7 +173,7 @@ function resolveUniqueAttachmentFileName(
 }
 
 async function execFeishuResourceDownload(options: {
-  runner: LarkRunner
+  runner: LarkExecRunner
   meta: { messageId: string, fileKey: string, resourceType: 'image' | 'file' }
   targetDirectory: string
   safeFileName: string
@@ -290,7 +282,7 @@ function extractRawMessageRecord(stdout: string): Record<string, unknown> | unde
   return asRecord(items[0])
 }
 
-async function fetchRawMessageAttachments(runner: LarkRunner, messageId: string): Promise<TriggerAttachment[]> {
+async function fetchRawMessageAttachments(runner: LarkExecRunner, messageId: string): Promise<TriggerAttachment[]> {
   try {
     const result = await runner.exec([
       'api',
@@ -327,7 +319,7 @@ async function fetchRawMessageAttachments(runner: LarkRunner, messageId: string)
 }
 
 async function downloadAttachmentList(options: {
-  runner: LarkRunner
+  runner: LarkExecRunner
   famlrHome: string
   at?: string
   attachments: TriggerAttachment[]
@@ -348,7 +340,7 @@ async function downloadAttachmentList(options: {
 }
 
 export async function enrichTriggerAttachments(
-  runner: LarkRunner,
+  runner: LarkExecRunner,
   famlrHome: string,
   trigger: Trigger,
 ): Promise<Trigger> {
@@ -374,7 +366,7 @@ export async function enrichTriggerAttachments(
 }
 
 export async function enrichTriggersAttachments(
-  runner: LarkRunner,
+  runner: LarkExecRunner,
   famlrHome: string,
   triggers: Trigger[],
 ): Promise<Trigger[]> {

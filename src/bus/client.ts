@@ -54,18 +54,35 @@ function parseResponsePayload<T>(statusCode: number, raw: string): T {
 
 export interface BusClientOptions {
   token?: string
+  famlrHome?: string
   ignoreEnvToken?: boolean
 }
 
-function readBusTokenFile(socketPath: string): string | undefined {
-  const tokenPath = path.join(path.dirname(socketPath), 'runtime', 'bus.token')
+function tryReadTrimmedToken(filePath: string): string | undefined {
   try {
-    const raw = fs.readFileSync(tokenPath, 'utf8').trim()
+    const raw = fs.readFileSync(filePath, 'utf8').trim()
     return raw === '' ? undefined : raw
   }
   catch {
     return undefined
   }
+}
+
+function readBusTokenFile(socketPath: string, famlrHome?: string): string | undefined {
+  const candidates = [
+    ...(famlrHome !== undefined && famlrHome !== ''
+      ? [path.join(path.resolve(famlrHome), 'runtime', 'bus.token')]
+      : []),
+    path.join(path.dirname(socketPath), 'runtime', 'bus.token'),
+    `${socketPath}.token`,
+  ]
+  for (const candidate of candidates) {
+    const found = tryReadTrimmedToken(candidate)
+    if (found !== undefined) {
+      return found
+    }
+  }
+  return undefined
 }
 
 /**
@@ -74,12 +91,14 @@ function readBusTokenFile(socketPath: string): string | undefined {
 export class BusClient {
   private readonly socketPath: string
   private readonly explicitToken?: string
+  private readonly famlrHome?: string
   private readonly ignoreEnvToken: boolean
 
   constructor(socketPath: string, options?: BusClientOptions | string) {
     this.socketPath = socketPath
     const rawToken = typeof options === 'string' ? options : options?.token
     this.explicitToken = rawToken !== undefined && rawToken !== '' ? rawToken : undefined
+    this.famlrHome = typeof options === 'object' ? options.famlrHome : undefined
     this.ignoreEnvToken = typeof options === 'object' ? options.ignoreEnvToken === true : false
   }
 
@@ -93,7 +112,7 @@ export class BusClient {
         return environmentToken
       }
     }
-    return readBusTokenFile(this.socketPath)
+    return readBusTokenFile(this.socketPath, this.famlrHome)
   }
 
   private async request<T>(method: string, urlPath: string, body?: unknown): Promise<T> {

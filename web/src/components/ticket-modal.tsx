@@ -2,6 +2,7 @@ import type { ReactElement, SyntheticEvent } from 'react'
 import type { TranslateFunction } from '../i18n.ts'
 import type { OverviewData, Ticket, TicketDetail, TraceEntry } from '../types.ts'
 import { useCallback, useEffect, useState } from 'react'
+import { WebTicketDetailSchema } from '../../../src/shared/web-contract.ts'
 import { apiFetch } from '../api.ts'
 import { sanitizeUserText, truncateText } from '../card-format.ts'
 import { ticketDriver, ticketOrigin, ticketSummary } from '../types.ts'
@@ -102,7 +103,7 @@ function useTicketDetail(ticketId: string | null, onToast: (message: string) => 
   const [detail, setDetail] = useState<TicketDetail | null>(null)
 
   const loadDetail = useCallback(async (id: string): Promise<void> => {
-    setDetail(await apiFetch<TicketDetail>(`/api/tickets/${encodeURIComponent(id)}`))
+    setDetail(await apiFetch(`/api/tickets/${encodeURIComponent(id)}`, undefined, WebTicketDetailSchema))
   }, [])
 
   useEffect(() => {

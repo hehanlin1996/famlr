@@ -51,6 +51,27 @@ load_env_file() {
   fi
 }
 
+resolve_chrome_bin() {
+  if [[ -n "${CHROME_BIN:-}" && -x "${CHROME_BIN}" ]]; then
+    printf '%s' "$CHROME_BIN"
+    return 0
+  fi
+  local candidate
+  for candidate in \
+    "$(command -v google-chrome 2>/dev/null || true)" \
+    "$(command -v google-chrome-stable 2>/dev/null || true)" \
+    "$(command -v chromium 2>/dev/null || true)" \
+    "$(command -v chromium-browser 2>/dev/null || true)" \
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
+    "/Applications/Chromium.app/Contents/MacOS/Chromium"; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      printf '%s' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
 assert_isolated() {
   local prod_home
   prod_home="$(cd "$HOME" && pwd)/.famlr"
@@ -90,10 +111,12 @@ cmd_launch() {
 
   local run_id
   run_id="$(date +%Y%m%d-%H%M%S)-$$"
-  export FAMLR_HOME="/tmp/famlr-verify-${run_id}"
+  local base_tmp="${TMPDIR:-/tmp}"
+  base_tmp="${base_tmp%/}"
+  export FAMLR_HOME="${base_tmp}/famlr-verify-${run_id}"
   export FAMLR_HERDR_SESSION="famlr-verify-${run_id}"
-  export VERIFY_BIN="/tmp/famlr-verify-${run_id}-bin"
-  export EVIDENCE_DIR="/tmp/famlr-verify-evidence-${run_id}"
+  export VERIFY_BIN="${base_tmp}/famlr-verify-${run_id}-bin"
+  export EVIDENCE_DIR="${base_tmp}/famlr-verify-evidence-${run_id}"
 
   mkdir -p "$FAMLR_HOME" "$VERIFY_BIN" "$EVIDENCE_DIR"
   ln -sf "$cli_entry" "$VERIFY_BIN/famlr"
@@ -231,8 +254,8 @@ cmd_smoke_l1() {
   fi
 
   local sock_mode token_mode
-  sock_mode="$(stat -c '%a' "$FAMLR_HOME/famlr.sock")"
-  token_mode="$(stat -c '%a' "$FAMLR_HOME/runtime/bus.token")"
+  sock_mode="$(node -e 'const fs = require("node:fs"); console.log((fs.statSync(process.argv[1]).mode & 0o777).toString(8));' "$FAMLR_HOME/famlr.sock")"
+  token_mode="$(node -e 'const fs = require("node:fs"); console.log((fs.statSync(process.argv[1]).mode & 0o777).toString(8));' "$FAMLR_HOME/runtime/bus.token")"
   if [[ "$sock_mode" != "600" || "$token_mode" != "600" ]]; then
     echo "ERROR: expected 600 perms on famlr.sock ($sock_mode) and runtime/bus.token ($token_mode)" >&2
     exit 1
@@ -742,9 +765,9 @@ cmd_smoke_web() {
 
 cmd_smoke_web_browser() {
   assert_isolated
-  if [[ ! -x /usr/bin/google-chrome ]]; then
-    echo "ERROR: /usr/bin/google-chrome not found" >&2
-    exit 1
+  local detected_chrome=""
+  if detected_chrome="$(resolve_chrome_bin)"; then
+    export CHROME_BIN="$detected_chrome"
   fi
   python3 -c "import playwright" 2>/dev/null || {
     echo "ERROR: python3 playwright package not installed" >&2
@@ -859,9 +882,9 @@ cmd_smoke_web_browser() {
 
 cmd_smoke_web_mobile() {
   assert_isolated
-  if [[ ! -x /usr/bin/google-chrome ]]; then
-    echo "ERROR: /usr/bin/google-chrome not found" >&2
-    exit 1
+  local detected_chrome=""
+  if detected_chrome="$(resolve_chrome_bin)"; then
+    export CHROME_BIN="$detected_chrome"
   fi
   python3 -c "import playwright" 2>/dev/null || {
     echo "ERROR: python3 playwright package not installed" >&2

@@ -69,7 +69,12 @@ export function nextCronDelayMs(schedule: string): number {
   return Math.max(10, nextDate.getTime() - Date.now())
 }
 
-export function killProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+export interface KillableChildProcess {
+  readonly pid?: number
+  kill: ChildProcess['kill']
+}
+
+export function killProcessGroup(child: KillableChildProcess, signal: NodeJS.Signals): void {
   if (child.pid === undefined)
     return
   try {

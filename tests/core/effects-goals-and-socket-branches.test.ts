@@ -287,8 +287,8 @@ describe('e2e final branch closure (domain model, bus client, supervisor)', () =
 
     await effects.drain()
     fakeNow += 500
-    const deadRows = store.db.prepare('SELECT key FROM effects WHERE state = ?').all('dead') as unknown as Array<{ key: string }>
-    expect(deadRows.some(row => row.key === 'k5')).toBe(true)
+    const deadRows = store.db.prepare('SELECT key FROM effects WHERE state = ?').all('dead')
+    expect(deadRows.some(row => Reflect.get(row, 'key') === 'k5')).toBe(true)
 
     // Schema-less Versions
     const unvalidated = new Versions<{ count: number }>(store.db, 'custom-scope', {
@@ -441,13 +441,13 @@ describe('e2e final branch closure (domain model, bus client, supervisor)', () =
       }],
     })
     const stubClient = {
-      rpc: async (request: { target?: string }) => {
+      rpc: async <T = unknown>(request: Record<string, unknown>): Promise<T> => {
         if (request.target === 'trace') {
           throw new Error('trace unavailable')
         }
-        return ticketWithCwd
+        return ticketWithCwd as T
       },
-    } as unknown as BusClient
+    }
     const detail = await getTicketDetail({ client: stubClient, famlrHome: directory }, 'tkt_with_cwd')
     expect(detail.worktreePath).toBe(directory)
     expect(detail.traces).toEqual([])
@@ -472,13 +472,13 @@ describe('e2e final branch closure (domain model, bus client, supervisor)', () =
     })).toBe(path.join(liveHome, 'override.sock'))
 
     // Regression: sendLocalMessage({ bindThread: false }) & Engine createFromTrigger keep thread unbound
-    const submittedTriggers: Array<{ meta: Record<string, unknown> }> = []
-    const localStubClient = {
-      submitTrigger: async (trigger: { meta: Record<string, unknown> }) => {
-        submittedTriggers.push(trigger)
-        return { id: 'trig_local_1', queued: true }
+    const submittedTriggers: Array<{ meta?: Record<string, unknown> }> = []
+    const localStubClient: Parameters<typeof sendLocalMessage>[0] = {
+      submitTrigger: async (trigger) => {
+        submittedTriggers.push({ meta: trigger.meta })
+        return { id: 'trig_local_1', status: 'stored' }
       },
-    } as unknown as BusClient
+    }
     await sendLocalMessage(localStubClient, 'hello main', {
       threadId: 'web-main',
       waitTimeoutMs: 0,
@@ -551,7 +551,6 @@ describe('e2e final branch closure (domain model, bus client, supervisor)', () =
       text: 'raw image',
       meta: { messageId: 'om_raw_1', _rawAttachmentLookup: true },
     }
-    type LarkRunnerArgument = Parameters<typeof enrichTriggerAttachments>[0]
     const failRunner = {
       larkCliProfile: 'prof_1',
       exec: async () => {
@@ -559,7 +558,7 @@ describe('e2e final branch closure (domain model, bus client, supervisor)', () =
         return { exitCode: 1, stdout: '', stderr: 'boom' }
       },
     }
-    const failEnriched = await enrichTriggerAttachments(failRunner as unknown as LarkRunnerArgument, directory, rawLookupTrigger)
+    const failEnriched = await enrichTriggerAttachments(failRunner, directory, rawLookupTrigger)
     expect(failEnriched.meta._rawAttachmentLookup).toBeUndefined()
 
     const emptyRunner = {
@@ -568,7 +567,7 @@ describe('e2e final branch closure (domain model, bus client, supervisor)', () =
         return { exitCode: 0, stdout: JSON.stringify({ data: { items: [] } }), stderr: '' }
       },
     }
-    const emptyEnriched = await enrichTriggerAttachments(emptyRunner as unknown as LarkRunnerArgument, directory, rawLookupTrigger)
+    const emptyEnriched = await enrichTriggerAttachments(emptyRunner, directory, rawLookupTrigger)
     expect(emptyEnriched.meta._rawAttachmentLookup).toBeUndefined()
 
     const throwRunner = {
@@ -577,7 +576,7 @@ describe('e2e final branch closure (domain model, bus client, supervisor)', () =
         throw new Error('exec throw')
       },
     }
-    const throwEnriched = await enrichTriggerAttachments(throwRunner as unknown as LarkRunnerArgument, directory, rawLookupTrigger)
+    const throwEnriched = await enrichTriggerAttachments(throwRunner, directory, rawLookupTrigger)
     expect(throwEnriched.meta._rawAttachmentLookup).toBeUndefined()
 
     const okRunner = {
@@ -607,7 +606,7 @@ describe('e2e final branch closure (domain model, bus client, supervisor)', () =
         return { exitCode: 0, stdout: 'ok', stderr: '' }
       },
     }
-    const okEnriched = await enrichTriggerAttachments(okRunner as unknown as LarkRunnerArgument, directory, rawLookupTrigger)
+    const okEnriched = await enrichTriggerAttachments(okRunner, directory, rawLookupTrigger)
     expect(Array.isArray(okEnriched.meta.attachments)).toBe(true)
 
     const postType = 'post'

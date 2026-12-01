@@ -42,8 +42,11 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
 
-      - name: Build
+      - name: Build CLI, MCP, and Web Console
         run: pnpm build
+
+      - name: Build VitePress Docs
+        run: pnpm docs:build
 
       - name: Expose famlr-mcp and herdr stub on PATH
         run: |
@@ -54,8 +57,11 @@ jobs:
           chmod +x /tmp/ci-bin/herdr
           echo "/tmp/ci-bin" >> "$GITHUB_PATH"
 
-      - name: Typecheck and Lint with Coverage
+      - name: Typecheck, Static Gates, Unit Coverage, and E2E Coverage
         run: pnpm typecheck && pnpm lint
+
+      - name: Run Compiled Artifact Smoke Suite
+        run: bash scripts/ci-smoke.sh
 
   dependency-review:
     if: github.event_name == 'pull_request'

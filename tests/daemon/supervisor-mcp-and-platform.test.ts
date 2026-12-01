@@ -1,4 +1,3 @@
-import type { ChildProcess } from 'node:child_process'
 import type { DriverKind } from '../../src/agent/driver.ts'
 import type {
   AgentPaneState,
@@ -299,19 +298,13 @@ describe('supervisor and schedule gaps', () => {
     expect(parseIntervalMs('25', {})).toBe(25)
     expect(parseIntervalMs('10s', { intervalMs: 123 })).toBe(123)
 
-    const fakeNoPid = new EventTarget() as unknown as ChildProcess
-    killProcessGroup(fakeNoPid, 'SIGTERM')
-
-    const fakeDeadChild = new EventTarget() as unknown as ChildProcess
-    Object.defineProperties(fakeDeadChild, {
-      pid: { value: 999_999_999 },
-      kill: {
-        value: () => {
-          throw new Error('already gone')
-        },
+    killProcessGroup({ pid: undefined, kill: () => false }, 'SIGTERM')
+    killProcessGroup({
+      pid: 999_999_999,
+      kill: () => {
+        throw new Error('already gone')
       },
-    })
-    killProcessGroup(fakeDeadChild, 'SIGTERM')
+    }, 'SIGTERM')
 
     const directory = makeTemporaryDirectory('famlr-sup-log-')
     const logPath = path.join(directory, 'test.log')

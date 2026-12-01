@@ -2,6 +2,7 @@ import type { SourceRecord, SqliteStore } from '../../store/index.ts'
 import type { TelemetryAnomaly, TelemetryCursor } from './types.ts'
 import { EffectState, OutboxStatusValue, SourceKind } from '../../shared/constants.ts'
 import { readLastLogLines, resolveLogPath } from '../../shared/logs.ts'
+import { queryMappedRows, readSqliteNullableString, readSqliteString } from '../../store/index.ts'
 import { TELEMETRY_DEFAULT_COOLDOWN_MS } from './types.ts'
 
 const DEFAULT_WORKER_TIMEOUT_MS = 1_800_000
@@ -23,9 +24,15 @@ interface FailedOutboxRow {
 }
 
 function collectDeadEffects(store: SqliteStore): TelemetryAnomaly[] {
-  const rows = store.db
-    .prepare('SELECT id, kind, updated_at FROM effects WHERE state = ? ORDER BY updated_at DESC LIMIT 20')
-    .all(EffectState.Dead) as unknown as DeadEffectRow[]
+  const rows = queryMappedRows<DeadEffectRow>(
+    store.db.prepare('SELECT id, kind, updated_at FROM effects WHERE state = ? ORDER BY updated_at DESC LIMIT 20'),
+    row => ({
+      id: readSqliteString(row, 'id'),
+      kind: readSqliteString(row, 'kind'),
+      updated_at: readSqliteString(row, 'updated_at'),
+    }),
+    EffectState.Dead,
+  )
   if (rows.length === 0) {
     return []
   }
@@ -43,9 +50,15 @@ function collectDeadEffects(store: SqliteStore): TelemetryAnomaly[] {
 }
 
 function collectFailedOutbox(store: SqliteStore): TelemetryAnomaly[] {
-  const rows = store.db
-    .prepare('SELECT id, kind, last_error FROM outbox WHERE status = ? ORDER BY updated_at DESC LIMIT 20')
-    .all(OutboxStatusValue.Failed) as unknown as FailedOutboxRow[]
+  const rows = queryMappedRows<FailedOutboxRow>(
+    store.db.prepare('SELECT id, kind, last_error FROM outbox WHERE status = ? ORDER BY updated_at DESC LIMIT 20'),
+    row => ({
+      id: readSqliteString(row, 'id'),
+      kind: readSqliteString(row, 'kind'),
+      last_error: readSqliteNullableString(row, 'last_error'),
+    }),
+    OutboxStatusValue.Failed,
+  )
   if (rows.length === 0) {
     return []
   }

@@ -1,6 +1,8 @@
 import type { OutboundMessage, OutboxPort } from '../core/index.ts'
+import type { SqliteRowRecord } from './sqlite-rows.ts'
 import type { SqliteStore } from './store.ts'
 import { logStderr, OutboxStatusValue, threadKey } from '../shared/index.ts'
+import { queryMappedRows, readSqliteNullableString, readSqliteNumber, readSqliteString } from './sqlite-rows.ts'
 
 const SELECT_OUTBOX_BY_ID_SQL = 'SELECT * FROM outbox WHERE id = ?'
 
@@ -47,6 +49,23 @@ interface RawOutboxRow {
   payload: string
   created_at: string
   updated_at: string
+}
+
+function decodeRawOutboxRow(row: SqliteRowRecord): RawOutboxRow {
+  return {
+    id: readSqliteString(row, 'id'),
+    source: readSqliteString(row, 'source'),
+    ticket_id: readSqliteNullableString(row, 'ticket_id'),
+    channel_key: readSqliteString(row, 'channel_key'),
+    kind: readSqliteString(row, 'kind') as OutboundMessage['kind'],
+    status: readSqliteString(row, 'status') as OutboxStatus,
+    attempts: readSqliteNumber(row, 'attempts'),
+    next_attempt_at: readSqliteNumber(row, 'next_attempt_at'),
+    last_error: readSqliteNullableString(row, 'last_error'),
+    payload: readSqliteString(row, 'payload'),
+    created_at: readSqliteString(row, 'created_at'),
+    updated_at: readSqliteString(row, 'updated_at'),
+  }
 }
 
 const MAX_BLOCKING_FAILURES = 3
@@ -186,7 +205,7 @@ export class DurableOutbox implements OutboxPort {
         = filterChannelKey === undefined
           ? [source, ts, MAX_BLOCKING_FAILURES, limit]
           : [source, filterChannelKey, ts, MAX_BLOCKING_FAILURES, limit]
-      const candidates = this.store.db.prepare(sql).all(...parameters) as unknown as RawOutboxRow[]
+      const candidates = queryMappedRows(this.store.db.prepare(sql), decodeRawOutboxRow, ...parameters)
 
       for (const row of candidates) {
         this.store.db
@@ -273,9 +292,13 @@ export class DurableOutbox implements OutboxPort {
     const totalRow = this.store.db
       .prepare(`SELECT COUNT(*) AS total FROM outbox ${whereSql}`)
       .get(...bindings) as { total: number }
-    const rows = this.store.db
-      .prepare(`SELECT * FROM outbox ${whereSql} ORDER BY rowid DESC LIMIT ? OFFSET ?`)
-      .all(...bindings, limit, offset) as unknown as RawOutboxRow[]
+    const rows = queryMappedRows(
+      this.store.db.prepare(`SELECT * FROM outbox ${whereSql} ORDER BY rowid DESC LIMIT ? OFFSET ?`),
+      decodeRawOutboxRow,
+      ...bindings,
+      limit,
+      offset,
+    )
     return {
       items: rows.map(r => this.mapRow(r)),
       total: totalRow.total,

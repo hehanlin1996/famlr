@@ -1,3 +1,4 @@
+import type { HookEvent } from '../agent/session/types.ts'
 import type { BusAuthTokens } from '../bus/server.ts'
 import { randomBytes } from 'node:crypto'
 import fs from 'node:fs'
@@ -63,4 +64,57 @@ export function loadOrCreateBusAuthTokens(busAuthPath: string): BusAuthTokens {
   })
   fs.chmodSync(busAuthPath, 0o600)
   return tokens
+}
+
+export function toHookEvent(raw: Record<string, unknown>): HookEvent {
+  return {
+    agentName: typeof raw.agentName === 'string' ? raw.agentName : '',
+    event: typeof raw.event === 'string' ? raw.event : '',
+    ...(typeof raw.sessionId === 'string' && { sessionId: raw.sessionId }),
+    ...(typeof raw.at === 'string' && { at: raw.at }),
+  }
+}
+
+export function resolveSocketSidecarTokenPath(famlrHome: string, socketPath: string): string | undefined {
+  const resolvedHome = path.resolve(famlrHome)
+  return path.dirname(path.resolve(socketPath)) === resolvedHome
+    ? undefined
+    : `${socketPath}.token`
+}
+
+export function writeAdminBusTokenFiles(options: {
+  busTokenPath: string
+  famlrHome: string
+  socketPath: string
+  adminToken: string
+}): void {
+  const { busTokenPath, famlrHome, socketPath, adminToken } = options
+  fs.mkdirSync(path.dirname(busTokenPath), { recursive: true })
+  fs.writeFileSync(busTokenPath, `${adminToken}\n`, { encoding: 'utf8', mode: 0o600 })
+  fs.chmodSync(busTokenPath, 0o600)
+  const sidecarPath = resolveSocketSidecarTokenPath(famlrHome, socketPath)
+  const sidecarParent = sidecarPath === undefined ? undefined : path.dirname(sidecarPath)
+  if (
+    sidecarPath !== undefined
+    && sidecarParent !== undefined
+    && fs.existsSync(sidecarParent)
+    && fs.statSync(sidecarParent).isDirectory()
+  ) {
+    fs.writeFileSync(sidecarPath, `${adminToken}\n`, { encoding: 'utf8', mode: 0o600 })
+    fs.chmodSync(sidecarPath, 0o600)
+  }
+}
+
+export function removeAdminBusTokenFiles(busTokenPath: string, famlrHome: string, socketPath: string): void {
+  for (const candidate of [busTokenPath, resolveSocketSidecarTokenPath(famlrHome, socketPath)]) {
+    if (candidate === undefined) {
+      continue
+    }
+    try {
+      fs.rmSync(candidate, { force: true })
+    }
+    catch {
+      // ignore cleanup errors
+    }
+  }
 }
