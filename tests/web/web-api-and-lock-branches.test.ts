@@ -10,7 +10,6 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import http from 'node:http'
 import net from 'node:net'
-import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -39,6 +38,7 @@ import {
   buildPaneDelta,
   isPaneDeltaEfficient,
 } from '../../src/web/pane-delta.ts'
+import { createShortTestTemporaryDirectory } from '../helpers/short-temporary.ts'
 
 class MockTerminalHost implements TerminalHost {
   private readonly panes = new Map<string, PaneInfo>()
@@ -92,7 +92,7 @@ const backgroundHomes: string[] = []
 const originalPath = process.env.PATH ?? ''
 
 function makeTemporaryDirectory(prefix: string): string {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  const directory = createShortTestTemporaryDirectory(prefix)
   temporaryDirectories.push(directory)
   return directory
 }
@@ -204,42 +204,57 @@ async function* yieldStringJsonChunks(): AsyncGenerator<string> {
   yield '{"ok":true}'
 }
 
-interface FakeResponseShape {
-  writableEnded: boolean
-  writeHead: (status: number) => FakeResponseShape
-  write: (chunk: string) => boolean
-  end: (chunk?: string) => FakeResponseShape
-  on: () => FakeResponseShape
+class CapturingServerResponse extends http.ServerResponse {
+  capturedStatus = 0
+  capturedBody = ''
+
+  override writeHead(
+    statusCode: number,
+    statusMessage?: string | http.OutgoingHttpHeaders | http.OutgoingHttpHeader[],
+    headers?: http.OutgoingHttpHeaders | http.OutgoingHttpHeader[],
+  ): this {
+    this.capturedStatus = statusCode
+    if (this.writableEnded || this.headersSent) {
+      return this
+    }
+    if (typeof statusMessage === 'string') {
+      return super.writeHead(statusCode, statusMessage, headers)
+    }
+    return super.writeHead(statusCode, statusMessage)
+  }
+
+  override write(chunk: unknown): boolean {
+    if (typeof chunk === 'string' || Buffer.isBuffer(chunk)) {
+      this.capturedBody += chunk.toString()
+    }
+    return true
+  }
+
+  override end(chunk?: unknown): this {
+    if (typeof chunk === 'string' || Buffer.isBuffer(chunk)) {
+      this.capturedBody += chunk.toString()
+    }
+    return super.end()
+  }
 }
 
-function createFakeResponse(): { response: http.ServerResponse, statusCode: () => number, body: () => string } {
-  let code = 0
-  let written = ''
-  const fake: FakeResponseShape = {
-    writableEnded: false,
-    writeHead(status: number): FakeResponseShape {
-      code = status
-      return fake
-    },
-    write(chunk: string): boolean {
-      written += chunk
-      return true
-    },
-    end(chunk?: string): FakeResponseShape {
-      if (chunk !== undefined) {
-        written += chunk
-      }
-      fake.writableEnded = true
-      return fake
-    },
-    on(): FakeResponseShape {
-      return fake
-    },
+function createFakeResponse(url?: string): {
+  request: http.IncomingMessage
+  response: http.ServerResponse
+  statusCode: () => number
+  body: () => string
+} {
+  const socket = new net.Socket()
+  const request = new http.IncomingMessage(socket)
+  if (url !== undefined) {
+    request.url = url
   }
+  const response = new CapturingServerResponse(request)
   return {
-    response: fake as unknown as http.ServerResponse,
-    statusCode: () => code,
-    body: () => written,
+    request,
+    response,
+    statusCode: () => response.capturedStatus || response.statusCode,
+    body: () => response.capturedBody,
   }
 }
 
@@ -1015,7 +1030,7 @@ process.exit(0);
     expect(fakeError.statusCode()).toBe(500)
     expect(fakeError.body()).toContain('Internal server error')
 
-    const parsedFromString = await readJsonBody(yieldStringJsonChunks() as unknown as http.IncomingMessage)
+    const parsedFromString = await readJsonBody(yieldStringJsonChunks())
     expect(parsedFromString).toEqual({ ok: true })
 
     // 2. isValidWebLock partial invalid fields
@@ -1123,12 +1138,11 @@ process.exit(0);
       '/api/wiki',
       '/api/hosts/sessions',
     ]) {
-      const fakeResponse = createFakeResponse()
+      const fakeExchange = createFakeResponse(fakeUrl)
       if (fakeUrl === '/api/events') {
-        fakeResponse.response.end()
+        fakeExchange.response.end()
       }
-      const fakeRequest = { headers: {}, on: () => {}, url: fakeUrl } as unknown as http.IncomingMessage
-      server.server.emit('request', fakeRequest, fakeResponse.response)
+      server.server.emit('request', fakeExchange.request, fakeExchange.response)
       await sleep(10)
     }
 
@@ -1193,10 +1207,10 @@ process.exit(0);
   it('covers api-chat compareChatMessages tie-breakers', async () => {
     const sameTime = '2026-11-29T00:00:00.000Z'
     const key = threadKey({ source: 'local', id: 'web-main' })
-    const stubClient = {
+    const stubClient: Parameters<typeof listChatMessages>[0] = {
       claimOutbox: async () => [],
       settleOutbox: async () => {},
-      rpc: async (request: { target?: string }) => {
+      rpc: async <T = unknown>(request: Record<string, unknown>): Promise<T> => {
         if (request.target === 'triggers') {
           return {
             items: [
@@ -1216,7 +1230,7 @@ process.exit(0);
               },
             ],
             total: 2,
-          }
+          } as T
         }
         return {
           items: [
@@ -1230,9 +1244,9 @@ process.exit(0);
             },
           ],
           total: 1,
-        }
+        } as T
       },
-    } as unknown as BusClient
+    }
 
     const result = await listChatMessages(stubClient, 'web-main')
     expect(result.messages.map(message => message.id)).toEqual(['trg_a', 'trg_b', 'out_1'])

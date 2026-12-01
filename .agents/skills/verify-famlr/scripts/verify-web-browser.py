@@ -2,9 +2,44 @@
 """Real Chrome + Playwright browser E2E verification for famlr Web Dashboard."""
 
 import argparse
+import os
+import re
+import shutil
 from pathlib import Path
 import sys
 from playwright.sync_api import Page, sync_playwright
+
+
+def resolve_browser_executable() -> str | None:
+    env_bin = os.environ.get("CHROME_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for mac_path in (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ):
+        if Path(mac_path).is_file():
+            return mac_path
+    return None
+
+
+def assert_modal_contract_and_bounds(page: Page) -> None:
+    modal = page.locator("#ticket-modal.open")
+    modal_text = modal.inner_text()
+    if re.search(r"\bundefined\b", modal_text):
+        raise AssertionError(f"Ticket modal leaked literal 'undefined' (DTO drift): {modal_text!r}")
+    bad_buttons = page.evaluate(
+        """() => [...document.querySelectorAll('#ticket-modal .panel-hdr button')].map(btn => {
+            const r = btn.getBoundingClientRect();
+            return { text: btn.textContent?.trim() ?? '', left: Math.round(r.left), right: Math.round(r.right), height: Math.round(r.height), vw: window.innerWidth };
+        }).filter(b => b.left < 0 || b.right > b.vw || b.height > 52 || b.height < 20)"""
+    )
+    if bad_buttons:
+        raise AssertionError(f"Ticket modal header action buttons clipped or out-of-bounds: {bad_buttons!r}")
 
 
 def assert_text(locator, expected: str, timeout_ms: int = 8000) -> None:
@@ -95,6 +130,7 @@ def verify_board_and_modal(page: Page, out_dir: Path) -> None:
     page.locator("#modal-title").wait_for(state="visible", timeout=5000)
     if modal.locator("#modal-body .layer").count() != 3:
         raise AssertionError(f"Expected 3 layers in ticket modal, got {modal.locator('#modal-body .layer').count()}")
+    assert_modal_contract_and_bounds(page)
 
     # Submit follow-up
     modal.locator('#modal-body input[name="text"]').fill("Browser E2E followup")
@@ -464,11 +500,11 @@ def main() -> int:
     console_errors: list[str] = []
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            executable_path="/usr/bin/google-chrome",
-            headless=True,
-            args=["--no-sandbox"],
-        )
+        exe_path = resolve_browser_executable()
+        launch_kwargs = {"headless": True, "args": ["--no-sandbox"]}
+        if exe_path:
+            launch_kwargs["executable_path"] = exe_path
+        browser = p.chromium.launch(**launch_kwargs)
         context = browser.new_context(viewport={"width": 1440, "height": 900})
         page = context.new_page()
         # web/index.html has no <link rel="icon">, so Chrome auto-requests /favicon.ico (404)

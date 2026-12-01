@@ -2,6 +2,14 @@ import type { ReactElement } from 'react'
 import type { TranslationKey } from './i18n.ts'
 import type { ChatMessage, Lang, OverviewData, ViewId } from './types.ts'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { z } from 'zod'
+import {
+  WebChatMessagesResponseSchema,
+  WebGoalDtoSchema,
+  WebPolicyVersionDtoSchema,
+  WebSourceInfoDtoSchema,
+  WebTicketDtoSchema,
+} from '../../src/shared/web-contract.ts'
 import { apiFetch, buildSseUrl } from './api.ts'
 import { Sidebar } from './components/sidebar.tsx'
 import { TicketModal } from './components/ticket-modal.tsx'
@@ -14,6 +22,33 @@ import { InboxView } from './views/inbox-view.tsx'
 import { LogsView } from './views/logs-view.tsx'
 import { TerminalsView } from './views/terminals-view.tsx'
 import { WikiView } from './views/wiki-view.tsx'
+
+const DaemonSlotsSchema = z.looseObject({
+  active: z.number().optional(),
+  used: z.number().optional(),
+  max: z.number().optional(),
+  limit: z.number().optional(),
+})
+
+const DaemonStatusClientSchema = z.looseObject({
+  status: z.string().optional(),
+  slots: DaemonSlotsSchema.optional(),
+})
+
+const OverviewVersionsClientSchema = z.object({
+  policy: z.array(WebPolicyVersionDtoSchema).default([]),
+  sources: z.array(z.unknown()).default([]),
+})
+
+const OverviewClientSchema = z.object({
+  daemonStatus: DaemonStatusClientSchema.nullable().default(null),
+  policy: WebPolicyVersionDtoSchema.nullable().default(null),
+  versions: OverviewVersionsClientSchema.default({ policy: [], sources: [] }),
+  sources: z.array(WebSourceInfoDtoSchema).default([]),
+  tickets: z.array(WebTicketDtoSchema).default([]),
+  goals: z.array(WebGoalDtoSchema).default([]),
+  inboxCount: z.number().default(0),
+}) as z.ZodType<OverviewData>
 
 const EMPTY_OVERVIEW: OverviewData = {
   daemonStatus: null,
@@ -38,6 +73,36 @@ function mergeChatMessages(serverMessages: ChatMessage[], previousMessages: Chat
       && !serverUserTexts.has(message.text),
   )
   return [...serverMessages, ...pendingLocal]
+}
+
+function attachLiveEventStream(handlers: {
+  onOverview: (next: OverviewData) => void
+  onChat: (messages: ChatMessage[]) => void
+}): EventSource {
+  const source = new EventSource(buildSseUrl('/api/events'))
+  source.addEventListener('overview', (event) => {
+    try {
+      const parsed = OverviewClientSchema.safeParse(JSON.parse((event as MessageEvent<string>).data))
+      if (parsed.success) {
+        handlers.onOverview(parsed.data)
+      }
+    }
+    catch {
+      // ignore malformed event
+    }
+  })
+  source.addEventListener('chat', (event) => {
+    try {
+      const parsed = WebChatMessagesResponseSchema.safeParse(JSON.parse((event as MessageEvent<string>).data))
+      if (parsed.success) {
+        handlers.onChat(parsed.data.messages)
+      }
+    }
+    catch {
+      // ignore malformed event
+    }
+  })
+  return source
 }
 
 function ActiveViewContent(properties: Readonly<{
@@ -124,12 +189,12 @@ function useOverviewState(showToast: (message: string) => void): {
   const [isChatLoaded, setIsChatLoaded] = useState(false)
 
   const refreshOverview = useCallback(async (): Promise<void> => {
-    setOverview(await apiFetch<OverviewData>('/api/overview'))
+    setOverview(await apiFetch('/api/overview', undefined, OverviewClientSchema))
   }, [])
 
   const refreshChat = useCallback(async (): Promise<void> => {
-    const payload = await apiFetch<{ messages?: ChatMessage[] }>('/api/chat/messages')
-    setChatMessages(previous => mergeChatMessages(payload.messages ?? [], previous))
+    const payload = await apiFetch('/api/chat/messages', undefined, WebChatMessagesResponseSchema)
+    setChatMessages(previous => mergeChatMessages(payload.messages, previous))
     setIsChatLoaded(true)
   }, [])
 
@@ -142,29 +207,14 @@ function useOverviewState(showToast: (message: string) => void): {
       void refreshChat().catch(() => {})
     }
     void refreshOverview().catch((error: unknown) => showToast(error instanceof Error ? error.message : String(error)))
-    void refreshChat().catch(() => {
-      setIsChatLoaded(true)
-    })
+    void refreshChat().catch(() => setIsChatLoaded(true))
     document.addEventListener('visibilitychange', handleVisibility)
-
-    const source = new EventSource(buildSseUrl('/api/events'))
-    source.addEventListener('overview', (event) => {
-      try {
-        setOverview(JSON.parse((event as MessageEvent<string>).data) as OverviewData)
-      }
-      catch {
-        // ignore malformed event
-      }
-    })
-    source.addEventListener('chat', (event) => {
-      try {
-        const parsed = JSON.parse((event as MessageEvent<string>).data) as { messages?: ChatMessage[] }
-        setChatMessages(previous => mergeChatMessages(parsed.messages ?? [], previous))
+    const source = attachLiveEventStream({
+      onOverview: setOverview,
+      onChat: (messages) => {
+        setChatMessages(previous => mergeChatMessages(messages, previous))
         setIsChatLoaded(true)
-      }
-      catch {
-        // ignore malformed event
-      }
+      },
     })
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility)

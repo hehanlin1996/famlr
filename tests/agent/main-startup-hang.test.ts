@@ -4,7 +4,6 @@ import type { Candidate, Trigger } from '../../src/core/index.ts'
 import type { PolicyConfig } from '../../src/store/index.ts'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -14,6 +13,7 @@ import { HerdrHost, TmuxHost } from '../../src/agent/terminal-host.ts'
 import { buildPolicyView, Engine } from '../../src/core/index.ts'
 import { sleep } from '../../src/shared/runtime.ts'
 import { DurableOutbox, EffectsQueue, openSqliteStore, PolicyConfigSchema } from '../../src/store/index.ts'
+import { createShortTestTemporaryDirectory } from '../helpers/short-temporary.ts'
 
 const TMUX_BIN_PATH = '/usr/bin/tmux'
 const HERDR_NATIVE_KINDS = new Set([
@@ -47,7 +47,7 @@ const temporaryDirectories: string[] = []
 const liveTmuxSessions: string[] = []
 
 function makeTemporaryDirectory(): string {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-main-startup-'))
+  const directory = createShortTestTemporaryDirectory('famlr-main-startup-')
   temporaryDirectories.push(directory)
   return directory
 }

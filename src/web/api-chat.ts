@@ -25,8 +25,10 @@ export function normalizeChatThread(raw: unknown): string {
  * Claims pending `local` outbox replies for `threadId` and settles them as `sent`
  * so Web clients receive asynchronous replies even after HTTP request completion.
  */
+export type ChatBusClientPort = Pick<BusClient, 'claimOutbox' | 'settleOutbox' | 'rpc'>
+
 export async function drainLocalChatReplies(
-  client: BusClient,
+  client: Pick<BusClient, 'claimOutbox' | 'settleOutbox'>,
   threadId = DEFAULT_WEB_CHAT_THREAD,
 ): Promise<OutboxRow[]> {
   const claimed = await client.claimOutbox(BuiltinSourceId.Local, 20, threadId)
@@ -63,7 +65,7 @@ function toAssistantChatMessage(row: OutboxRow): WebChatMessageDto {
  * filtering by `threadId` / `channelKey` at the SQLite layer before applying page limits.
  */
 export async function listChatMessages(
-  client: BusClient,
+  client: ChatBusClientPort,
   threadId = DEFAULT_WEB_CHAT_THREAD,
 ): Promise<{ thread: string, messages: WebChatMessageDto[] }> {
   await drainLocalChatReplies(client, threadId)

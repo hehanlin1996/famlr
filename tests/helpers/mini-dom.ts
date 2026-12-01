@@ -624,11 +624,27 @@ export class MockEventSource {
   }
 }
 
+function readValueTracker(target: object): { setValue: (value: string) => void } | undefined {
+  const candidate: unknown = Reflect.get(target, '_valueTracker')
+  if (typeof candidate !== 'object' || candidate === null) {
+    return undefined
+  }
+  const setValue: unknown = Reflect.get(candidate, 'setValue')
+  if (typeof setValue !== 'function') {
+    return undefined
+  }
+  return {
+    setValue: (value: string): void => {
+      Reflect.apply(setValue, candidate, [value])
+    },
+  }
+}
+
 export function setNativeFormValue(element: MiniElement, nextValue: string): void {
   const previousValue = element.value
   const descriptor = Object.getOwnPropertyDescriptor(MiniElement.prototype, 'value')
   descriptor?.set?.call(element, nextValue)
-  const tracker = (element as unknown as { _valueTracker?: { setValue: (v: string) => void } })._valueTracker
+  const tracker = readValueTracker(element)
   tracker?.setValue(previousValue)
   if (element.tagName === 'SELECT') {
     for (const option of element.options) {
@@ -784,5 +800,9 @@ export function setMockLocation(urlString: string): void {
 
 export async function mountMiniRoot(container: MiniElement): Promise<Root> {
   const { createRoot } = await import('react-dom/client')
-  return createRoot(container as unknown as Element)
+  const domTarget = container.id === '' ? null : document.querySelector(`#${container.id}`)
+  if (!domTarget) {
+    throw new Error('MiniDOM root container must have a non-empty id attached to document')
+  }
+  return createRoot(domTarget)
 }

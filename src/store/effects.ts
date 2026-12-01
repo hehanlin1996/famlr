@@ -1,6 +1,8 @@
+import type { SqliteRowRecord } from './sqlite-rows.ts'
 import type { SqliteStore } from './store.ts'
 import { Later as LaterToken } from '../shared/later.ts'
 import { logStderr } from '../shared/log.ts'
+import { queryMappedRows, readSqliteNullableString, readSqliteNumber, readSqliteString } from './sqlite-rows.ts'
 
 export { Later } from '../shared/later.ts'
 
@@ -36,6 +38,21 @@ interface RegisteredHandler {
   baseDelayMs: number
   maxDelayMs: number
   maxAttempts: number
+}
+
+function decodeEffectRow(row: SqliteRowRecord): EffectRow {
+  return {
+    id: readSqliteNumber(row, 'id'),
+    kind: readSqliteString(row, 'kind'),
+    key: readSqliteString(row, 'key'),
+    payload: readSqliteString(row, 'payload'),
+    state: readSqliteString(row, 'state') as EffectRow['state'],
+    attempts: readSqliteNumber(row, 'attempts'),
+    available_at: readSqliteNumber(row, 'available_at'),
+    last_error: readSqliteNullableString(row, 'last_error'),
+    created_at: readSqliteNumber(row, 'created_at'),
+    updated_at: readSqliteNumber(row, 'updated_at'),
+  }
 }
 
 interface EffectRow {
@@ -199,14 +216,18 @@ export class EffectsQueue {
       }
 
       const claimed = this.store.atomic(() => {
-        const rows = this.store.db
-          .prepare(
+        const rows = queryMappedRows(
+          this.store.db.prepare(
             `SELECT * FROM effects
              WHERE state = 'waiting' AND kind = ? AND available_at <= ?
              ORDER BY available_at ASC, id ASC
              LIMIT ?`,
-          )
-          .all(kind, ts, capacity) as unknown as EffectRow[]
+          ),
+          decodeEffectRow,
+          kind,
+          ts,
+          capacity,
+        )
 
         for (const row of rows) {
           this.store.db

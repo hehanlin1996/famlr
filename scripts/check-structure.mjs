@@ -68,6 +68,52 @@ function checkWebHostCoupling(directory) {
   }
 }
 
+function inspectTestFile(fullPath, fileName) {
+  const relativePath = path.relative(process.cwd(), fullPath).replaceAll('\\', '/')
+  if (/gap/i.test(fileName)) {
+    violations.push({
+      kind: 'test-naming',
+      message: `Test naming check failed: ${relativePath} uses "*gap*" patch naming. Organize tests by domain capability instead of coverage-gap buckets.`,
+    })
+  }
+  if (relativePath.startsWith('tests/e2e/') && fs.readFileSync(fullPath, 'utf8').includes('setMockFetch')) {
+    violations.push({
+      kind: 'fake-e2e',
+      message: `E2E integrity check failed: ${relativePath} calls setMockFetch. Move mocked UI unit tests to tests/web/ and reserve tests/e2e/ for real HTTP/Unix-socket/SQLite end-to-end suites.`,
+    })
+  }
+}
+
+function checkTestsTierIntegrity(directory) {
+  const entries = fs.readdirSync(directory, { withFileTypes: true })
+  for (const entry of entries) {
+    const fullPath = path.join(directory, entry.name)
+    if (entry.isDirectory()) {
+      checkTestsTierIntegrity(fullPath)
+    }
+    else if (entry.isFile() && (entry.name.endsWith('.ts') || entry.name.endsWith('.tsx'))) {
+      inspectTestFile(fullPath, entry.name)
+    }
+  }
+}
+
+function checkVitestConfigSeparation() {
+  const unitConfigPath = path.resolve(process.cwd(), 'vitest.config.ts')
+  const e2eConfigPath = path.resolve(process.cwd(), 'vitest.e2e.config.ts')
+  if (fs.existsSync(unitConfigPath) && !fs.readFileSync(unitConfigPath, 'utf8').includes('tests/e2e/**')) {
+    violations.push({
+      kind: 'vitest-tier',
+      message: 'Vitest tier check failed: vitest.config.ts must exclude "tests/e2e/**" so unit coverage cannot be inflated by E2E runs.',
+    })
+  }
+  if (fs.existsSync(e2eConfigPath) && !fs.readFileSync(e2eConfigPath, 'utf8').includes('tests/e2e/**/*.test.ts')) {
+    violations.push({
+      kind: 'vitest-tier',
+      message: 'Vitest tier check failed: vitest.e2e.config.ts must scope include strictly to tests/e2e/**.',
+    })
+  }
+}
+
 for (const root of ROOTS) {
   if (fs.existsSync(root.dir)) {
     walkDirectory(root.dir, root.extensions)
@@ -78,6 +124,11 @@ const webSourceDirectory = path.resolve(process.cwd(), 'web/src')
 if (fs.existsSync(webSourceDirectory)) {
   checkWebHostCoupling(webSourceDirectory)
 }
+const testsDirectory = path.resolve(process.cwd(), 'tests')
+if (fs.existsSync(testsDirectory)) {
+  checkTestsTierIntegrity(testsDirectory)
+}
+checkVitestConfigSeparation()
 
 if (violations.length > 0) {
   for (const violation of violations) {
@@ -93,5 +144,7 @@ if (violations.length > 0) {
   process.exitCode = 1
 }
 else {
-  process.stdout.write(`Structure check passed: all directories under src/ and web/src/ have <= ${MAX_FILES_PER_DIR} source files, root hygiene clean, and zero /api/herdr/ coupling in web/src.\n`)
+  process.stdout.write(
+    `Structure check passed: <= ${MAX_FILES_PER_DIR} files/dir, root clean, zero /api/herdr/ coupling, and strict unit/E2E tier separation.\n`,
+  )
 }

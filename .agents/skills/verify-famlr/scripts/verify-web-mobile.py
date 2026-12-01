@@ -3,7 +3,9 @@
 
 import argparse
 import json
+import os
 import re
+import shutil
 import socket
 import sqlite3
 import sys
@@ -138,6 +140,23 @@ class DeterministicLocalReplyStub:
             time.sleep(0.15)
 
 
+
+def resolve_browser_executable() -> str | None:
+    env_bin = os.environ.get("CHROME_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        found = shutil.which(name)
+        if found:
+            return found
+    for mac_path in (
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+    ):
+        if Path(mac_path).is_file():
+            return mac_path
+    return None
+
 def assert_no_leaks(text: str, location: str) -> None:
     for label, pattern in LEAK_PATTERNS:
         match = pattern.search(text)
@@ -186,6 +205,17 @@ def verify_board_ux(page: Page, out_dir: Path) -> dict:
     board.locator(".card").first.tap()
     page.locator("#ticket-modal.open").wait_for(state="visible", timeout=5000)
     check_horizontal_overflow(page, "ticket-modal")
+    modal_text = page.locator("#ticket-modal.open").inner_text()
+    if re.search(r"\bundefined\b", modal_text):
+        raise AssertionError(f"Mobile ticket modal leaked literal 'undefined': {modal_text!r}")
+    clipped_btns = page.evaluate(
+        """() => [...document.querySelectorAll('#ticket-modal .panel-hdr button')].map(btn => {
+            const r = btn.getBoundingClientRect();
+            return { text: btn.textContent?.trim() ?? '', left: Math.round(r.left), right: Math.round(r.right), vw: window.innerWidth };
+        }).filter(b => b.left < 0 || b.right > b.vw)"""
+    )
+    if clipped_btns:
+        raise AssertionError(f"Mobile ticket modal header buttons clipped: {clipped_btns!r}")
     page.screenshot(path=str(out_dir / "mobile-ticket-modal.png"), full_page=True)
     page.locator("#modal-close-btn").tap()
     page.locator("#ticket-modal.open").wait_for(state="hidden", timeout=5000)
@@ -315,11 +345,11 @@ def main() -> int:
 
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(
-                executable_path="/usr/bin/google-chrome",
-                headless=True,
-                args=["--no-sandbox"],
-            )
+            exe_path = resolve_browser_executable()
+            launch_kwargs = {"headless": True, "args": ["--no-sandbox"]}
+            if exe_path:
+                launch_kwargs["executable_path"] = exe_path
+            browser = p.chromium.launch(**launch_kwargs)
             context = browser.new_context(
                 viewport={"width": 375, "height": 812},
                 has_touch=True,

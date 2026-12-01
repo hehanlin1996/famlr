@@ -7,7 +7,6 @@ import type {
 import type { TraceReport } from '../../src/cli/trace.ts'
 import { Buffer } from 'node:buffer'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -50,6 +49,7 @@ import { formatTraceReport, queryTrace, runTraceCommand } from '../../src/cli/tr
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
 import { sleep } from '../../src/shared/runtime.ts'
 import { openSqliteStore } from '../../src/store/index.ts'
+import { createShortTestTemporaryDirectory } from '../helpers/short-temporary.ts'
 
 class MockTerminalHost implements TerminalHost {
   private readonly panes = new Map<string, PaneInfo>()
@@ -103,7 +103,7 @@ const originalPath = process.env.PATH
 const originalFamlrHome = process.env.FAMLR_HOME
 
 function makeTemporaryDirectory(prefix: string): string {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  const directory = createShortTestTemporaryDirectory(prefix)
   temporaryDirectories.push(directory)
   return directory
 }

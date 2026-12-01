@@ -49,9 +49,12 @@ export interface LarkExecOptions {
   cwd?: string
 }
 
-export interface LarkRunner {
+export interface LarkExecRunner {
   readonly larkCliProfile?: string
   exec: (arguments_: string[], options?: LarkExecOptions) => Promise<LarkCommandResult>
+}
+
+export interface LarkRunner extends LarkExecRunner {
   spawnConsume: (eventKey: string, arguments_: string[]) => LarkConsumeHandle
 }
 
@@ -102,7 +105,7 @@ export interface ParsedLarkError {
 }
 
 export interface DownloadMessageResourceOptions {
-  runner: LarkRunner
+  runner: LarkExecRunner
   attachment: TriggerAttachment
   famlrHome: string
   at?: string

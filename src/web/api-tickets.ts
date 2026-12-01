@@ -1,5 +1,6 @@
 import type { BusClient } from '../bus/client.ts'
-import type { Goal, Ticket } from '../core/index.ts'
+import type { Ticket } from '../core/index.ts'
+import type { WebOverviewPayloadDto, WebTicketDetailDto } from '../shared/web-contract.ts'
 import type { PageResult, PolicyConfig, SourceRecord, TraceEntry, VersionEntry } from '../store/index.ts'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
@@ -10,26 +11,9 @@ import { resolveHerdrSessionName } from '../shared/runtime.ts'
 import { resolveHostBridge } from './host-bridge.ts'
 import { ApiError, execCommand } from './http-utilities.ts'
 
-export interface OverviewSnapshot {
-  daemonStatus: Record<string, unknown>
-  policy: VersionEntry<PolicyConfig> | null
-  versions: {
-    policy: VersionEntry<PolicyConfig>[]
-    sources: VersionEntry<SourceRecord[]>[]
-  }
-  sources: SourceRecord[]
-  tickets: Ticket[]
-  goals: Goal[]
-  inboxCount: number
-}
+export type OverviewSnapshot = WebOverviewPayloadDto
 
-export interface TicketDetailResponse {
-  ticket: Ticket
-  traces: TraceEntry[]
-  terminal: string | null
-  diff: string | null
-  worktreePath: string | null
-}
+export type TicketDetailResponse = WebTicketDetailDto
 
 function isInboxTicket(ticket: Ticket): boolean {
   if (ticket.ended !== undefined) {
@@ -86,7 +70,7 @@ async function readHostTicketSnapshot(
     const match = listed.available
       ? listed.sessions.find(session => session.agentName === targetName || session.title === targetName)
       : undefined
-    const snapshot = match ? await bridge.captureSession(match.id, hostSession) : null
+    const snapshot = match ? await bridge.captureSession(match.id ?? match.paneId, hostSession) : null
     if (snapshot !== null && snapshot.trim() !== '') {
       return snapshot
     }
@@ -139,7 +123,9 @@ async function readWorktreeDiff(famlrHome: string, ticket: Ticket): Promise<{ di
   return { diff: null, worktreePath }
 }
 
-async function readTicketTraces(client: BusClient, ticketId: string): Promise<TraceEntry[]> {
+export type TicketDetailClientPort = Pick<BusClient, 'rpc'>
+
+async function readTicketTraces(client: TicketDetailClientPort, ticketId: string): Promise<TraceEntry[]> {
   try {
     const report = await client.rpc<{ traces: TraceEntry[] }>({
       method: 'query',
@@ -155,7 +141,7 @@ async function readTicketTraces(client: BusClient, ticketId: string): Promise<Tr
 }
 
 export async function getTicketDetail(
-  context: { client: BusClient, famlrHome: string, hostSession?: string, herdrSession?: string },
+  context: { client: TicketDetailClientPort, famlrHome: string, hostSession?: string, herdrSession?: string },
   ticketId: string,
 ): Promise<TicketDetailResponse> {
   const { client, famlrHome, hostSession, herdrSession } = context

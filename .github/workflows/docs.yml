@@ -1,6 +1,15 @@
 name: Deploy Docs to GitHub Pages
 
 on:
+  pull_request:
+    branches:
+      - master
+    paths:
+      - 'docs/**'
+      - 'README*.md'
+      - package.json
+      - pnpm-lock.yaml
+      - .github/workflows/docs.yml
   push:
     branches:
       - master
@@ -14,11 +23,9 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -46,11 +53,17 @@ jobs:
         run: pnpm docs:build
 
       - name: Upload Pages artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v5
         with:
           path: dist/docs
 
   deploy:
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}

@@ -1,5 +1,5 @@
 import type { DriverKind } from '../agent/driver.ts'
-import type { HookEvent, ReportReplyFallback } from '../agent/session/types.ts'
+import type { ReportReplyFallback } from '../agent/session/types.ts'
 import type { TerminalHost } from '../agent/terminal-host.ts'
 import type { BusAuthTokens } from '../bus/server.ts'
 import type { FamlrConfig } from '../config/index.ts'
@@ -7,7 +7,6 @@ import type { ChannelReference, DomainEvent, Engine, PolicyView } from '../core/
 import type { PluginRegistry } from '../plugins/index.ts'
 import type { EffectsQueue, PolicyConfig, SqliteStore } from '../store/index.ts'
 import type { DaemonLifecycleState, DaemonPassStats, ScheduledPassReason } from './lifecycle.ts'
-import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
@@ -20,7 +19,7 @@ import { createBuiltinPlugins, loadPlugins } from '../plugins/index.ts'
 import { pruneExpiredAttachments, resolveSocketPath } from '../shared/runtime.ts'
 import { DurableOutbox, openSqliteStore } from '../store/index.ts'
 import { SourceSupervisor } from '../supervisor/supervisor.ts'
-import { loadOrCreateBusAuthTokens } from './auth-tokens.ts'
+import { loadOrCreateBusAuthTokens, removeAdminBusTokenFiles, toHookEvent, writeAdminBusTokenFiles } from './auth-tokens.ts'
 import {
   acquireLockFile,
   buildDaemonStatusPayload,
@@ -52,6 +51,7 @@ export {
 } from './lifecycle.ts'
 
 const MAIN_NOTICE_EFFECT = 'main.notice'
+
 const DAEMON_NOT_STARTED_MESSAGE = 'FamlrDaemon is not started'
 const TRANSITIONAL_STATES: ReadonlySet<DaemonLifecycleState> = new Set([
   'starting',
@@ -204,7 +204,7 @@ export class FamlrDaemon {
         this.scheduleImmediatePass()
       },
       onHookEvent: async (event) => {
-        await sessionManager.onHookEvent(event as unknown as HookEvent)
+        await sessionManager.onHookEvent(toHookEvent(event))
         this.scheduleImmediatePass()
         return { ok: true, handled: true }
       },
@@ -375,19 +375,17 @@ export class FamlrDaemon {
   private prepareBusAuthTokens(): void {
     const tokens = this.opts.authTokens ?? loadOrCreateBusAuthTokens(this.busAuthPath)
     this.authTokens = tokens
-    fs.mkdirSync(path.dirname(this.busTokenPath), { recursive: true })
-    fs.writeFileSync(this.busTokenPath, `${tokens.admin}\n`, { encoding: 'utf8', mode: 0o600 })
-    fs.chmodSync(this.busTokenPath, 0o600)
+    writeAdminBusTokenFiles({
+      busTokenPath: this.busTokenPath,
+      famlrHome: this.famlrHome,
+      socketPath: this.socketPath,
+      adminToken: tokens.admin,
+    })
   }
 
   private removeBusTokenFile(): void {
     this.authTokens = undefined
-    try {
-      fs.rmSync(this.busTokenPath, { force: true })
-    }
-    catch {
-      // ignore cleanup errors
-    }
+    removeAdminBusTokenFiles(this.busTokenPath, this.famlrHome, this.socketPath)
   }
 
   private clearSubsystemReferences(): void {
@@ -475,8 +473,8 @@ export class FamlrDaemon {
     this.resources.own('lockfile', () => releaseLockFile(this.lockPath))
 
     try {
-      this.prepareBusAuthTokens()
       this.resources.own('busTokenFile', () => this.removeBusTokenFile())
+      this.prepareBusAuthTokens()
       const store = openSqliteStore(this.dbPath)
       this._store = store
       this.resources.own('sqliteStore', () => store.close())

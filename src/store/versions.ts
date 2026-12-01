@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { ZodType } from 'zod'
+import { queryMappedRows, readSqliteNumber, readSqliteString } from './sqlite-rows.ts'
 
 export interface VersionEntry<T> {
   revision: number
@@ -80,11 +81,19 @@ export class Versions<T> {
    * Returns version history ordered newest-first.
    */
   history(limit = 50): VersionEntry<T>[] {
-    const rows = this.db
-      .prepare(
+    const rows = queryMappedRows<VersionRow>(
+      this.db.prepare(
         'SELECT revision, origin, created_at, payload FROM versions WHERE scope = ? ORDER BY revision DESC LIMIT ?',
-      )
-      .all(this.scope, limit) as unknown as VersionRow[]
+      ),
+      row => ({
+        revision: readSqliteNumber(row, 'revision'),
+        origin: readSqliteString(row, 'origin'),
+        created_at: readSqliteString(row, 'created_at'),
+        payload: readSqliteString(row, 'payload'),
+      }),
+      this.scope,
+      limit,
+    )
     return rows.map(row => this.parseRow(row))
   }
 

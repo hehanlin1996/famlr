@@ -50,6 +50,7 @@ export {
   UnaddressedCellSchema,
 } from './policy.ts'
 export { initializeSchema, STORE_PRAGMAS, STORE_SCHEMA } from './schema.ts'
+export * from './sqlite-rows.ts'
 export {
   type GoalRepo,
   openSqliteStore,
@@ -68,4 +69,5 @@ export {
   type TraceReport,
   type TraceTicketSummary,
 } from './trace.ts'
+
 export { type VersionEntry, Versions, type VersionsOptions } from './versions.ts'

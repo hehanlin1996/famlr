@@ -9,8 +9,10 @@ import { normalizeFeishuMessageEvent, parseNumericTimestamp } from './normalizer
 const LARK_CHAT_MESSAGES_LIST_CMD = '+chat-messages-list'
 const LARK_PAGE_ALL_FLAG = '--page-all'
 
+export type FeishuPollerClientPort = Pick<BusClient, 'rpc' | 'submitTriggers' | 'getCursor'>
+
 export interface FeishuPollerDependencies {
-  client: BusClient
+  client: FeishuPollerClientPort
   runner: LarkRunner
   famlrHome: string
   config: FeishuSourceConfig

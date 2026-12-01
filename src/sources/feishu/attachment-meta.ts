@@ -90,5 +90,5 @@ export function extractFeishuAttachmentMeta(attachment: TriggerAttachment): {
   fileKey: string
   resourceType: FeishuResourceType
 } | undefined {
-  return extractFeishuAttachmentMetaFromRecord(attachment as unknown as Record<string, unknown>)
+  return extractFeishuAttachmentMetaFromRecord({ ...attachment })
 }

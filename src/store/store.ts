@@ -18,6 +18,7 @@ import { z } from 'zod'
 import { migrateGoalsSchema, migrateMemoryUpkeepPrompt, migrateOutboxChannelIndex } from './migrations.ts'
 import { PolicyConfigSchema, SourceRecordSchema } from './policy.ts'
 import { initializeSchema } from './schema.ts'
+import { queryPayloadStrings } from './sqlite-rows.ts'
 import { Versions } from './versions.ts'
 
 export interface PageResult<T> {
@@ -178,10 +179,10 @@ export class SqliteStore implements Repositories {
           .run(thread.key, thread.ref.source, thread.ref.id, thread.createdAt, JSON.stringify(thread))
       },
       list: () => {
-        const rows = this.db
-          .prepare('SELECT payload FROM threads ORDER BY created_at ASC')
-          .all() as unknown as Array<{ payload: string }>
-        return rows.map(r => JSON.parse(r.payload) as Thread)
+        const payloads = queryPayloadStrings(
+          this.db.prepare('SELECT payload FROM threads ORDER BY created_at ASC'),
+        )
+        return payloads.map(raw => JSON.parse(raw) as Thread)
       },
     }
   }
@@ -216,10 +217,10 @@ export class SqliteStore implements Repositories {
           )
       },
       list: () => {
-        const rows = this.db
-          .prepare('SELECT payload FROM tickets ORDER BY created_at ASC')
-          .all() as unknown as Array<{ payload: string }>
-        return rows.map(r => JSON.parse(r.payload) as Ticket)
+        const payloads = queryPayloadStrings(
+          this.db.prepare('SELECT payload FROM tickets ORDER BY created_at ASC'),
+        )
+        return payloads.map(raw => JSON.parse(raw) as Ticket)
       },
     }
   }
@@ -287,10 +288,10 @@ export class SqliteStore implements Repositories {
           )
       },
       list: () => {
-        const rows = this.db
-          .prepare('SELECT payload FROM sources ORDER BY id ASC')
-          .all() as unknown as Array<{ payload: string }>
-        return rows.map(r => SourceRecordSchema.parse(JSON.parse(r.payload)))
+        const payloads = queryPayloadStrings(
+          this.db.prepare('SELECT payload FROM sources ORDER BY id ASC'),
+        )
+        return payloads.map(raw => SourceRecordSchema.parse(JSON.parse(raw)))
       },
       delete: (id) => {
         const result = this.db.prepare('DELETE FROM sources WHERE id = ?').run(id)
@@ -341,14 +342,13 @@ export class SqliteStore implements Repositories {
         return row ? (JSON.parse(row.payload) as Goal) : undefined
       },
       list: (options) => {
-        const rows = options?.status === undefined
-          ? (this.db
-              .prepare('SELECT payload FROM goals ORDER BY updated_at DESC')
-              .all() as unknown as Array<{ payload: string }>)
-          : (this.db
-              .prepare('SELECT payload FROM goals WHERE status = ? ORDER BY updated_at DESC')
-              .all(options.status) as unknown as Array<{ payload: string }>)
-        return rows.map(r => JSON.parse(r.payload) as Goal)
+        const payloads = options?.status === undefined
+          ? queryPayloadStrings(this.db.prepare('SELECT payload FROM goals ORDER BY updated_at DESC'))
+          : queryPayloadStrings(
+              this.db.prepare('SELECT payload FROM goals WHERE status = ? ORDER BY updated_at DESC'),
+              options.status,
+            )
+        return payloads.map(raw => JSON.parse(raw) as Goal)
       },
       update: (goal) => {
         const result = this.db
@@ -374,14 +374,19 @@ export class SqliteStore implements Repositories {
     const totalRow = hasEnded
       ? (this.db.prepare('SELECT COUNT(*) AS total FROM tickets WHERE ended = ?').get(endedValue) as { total: number })
       : (this.db.prepare('SELECT COUNT(*) AS total FROM tickets').get() as { total: number })
-    const rows = hasEnded
-      ? (this.db
-          .prepare('SELECT payload FROM tickets WHERE ended = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?')
-          .all(endedValue, limit, offset) as unknown as Array<{ payload: string }>)
-      : (this.db
-          .prepare('SELECT payload FROM tickets ORDER BY updated_at DESC LIMIT ? OFFSET ?')
-          .all(limit, offset) as unknown as Array<{ payload: string }>)
-    return { items: rows.map(r => JSON.parse(r.payload) as Ticket), total: totalRow.total }
+    const payloads = hasEnded
+      ? queryPayloadStrings(
+          this.db.prepare('SELECT payload FROM tickets WHERE ended = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?'),
+          endedValue,
+          limit,
+          offset,
+        )
+      : queryPayloadStrings(
+          this.db.prepare('SELECT payload FROM tickets ORDER BY updated_at DESC LIMIT ? OFFSET ?'),
+          limit,
+          offset,
+        )
+    return { items: payloads.map(raw => JSON.parse(raw) as Ticket), total: totalRow.total }
   }
 
   private queryTriggers(options: TriggerQueryOptions = {}): PageResult<Trigger> {
@@ -391,10 +396,13 @@ export class SqliteStore implements Repositories {
     const totalRow = this.db
       .prepare(`SELECT COUNT(*) AS total FROM triggers ${whereSql}`)
       .get(...bindings) as { total: number }
-    const rows = this.db
-      .prepare(`SELECT payload FROM triggers ${whereSql} ORDER BY at DESC LIMIT ? OFFSET ?`)
-      .all(...bindings, limit, offset) as unknown as Array<{ payload: string }>
-    return { items: rows.map(r => JSON.parse(r.payload) as Trigger), total: totalRow.total }
+    const payloads = queryPayloadStrings(
+      this.db.prepare(`SELECT payload FROM triggers ${whereSql} ORDER BY at DESC LIMIT ? OFFSET ?`),
+      ...bindings,
+      limit,
+      offset,
+    )
+    return { items: payloads.map(raw => JSON.parse(raw) as Trigger), total: totalRow.total }
   }
 
   private queryDecisions(options: { limit?: number, offset?: number, threadKey?: string } = {}): PageResult<Decision> {
@@ -404,24 +412,31 @@ export class SqliteStore implements Repositories {
     const totalRow = hasThread
       ? (this.db.prepare('SELECT COUNT(*) AS total FROM decisions WHERE thread_key = ?').get(options.threadKey!) as { total: number })
       : (this.db.prepare('SELECT COUNT(*) AS total FROM decisions').get() as { total: number })
-    const rows = hasThread
-      ? (this.db
-          .prepare('SELECT payload FROM decisions WHERE thread_key = ? ORDER BY at DESC LIMIT ? OFFSET ?')
-          .all(options.threadKey!, limit, offset) as unknown as Array<{ payload: string }>)
-      : (this.db
-          .prepare('SELECT payload FROM decisions ORDER BY at DESC LIMIT ? OFFSET ?')
-          .all(limit, offset) as unknown as Array<{ payload: string }>)
-    return { items: rows.map(r => JSON.parse(r.payload) as Decision), total: totalRow.total }
+    const payloads = hasThread
+      ? queryPayloadStrings(
+          this.db.prepare('SELECT payload FROM decisions WHERE thread_key = ? ORDER BY at DESC LIMIT ? OFFSET ?'),
+          options.threadKey!,
+          limit,
+          offset,
+        )
+      : queryPayloadStrings(
+          this.db.prepare('SELECT payload FROM decisions ORDER BY at DESC LIMIT ? OFFSET ?'),
+          limit,
+          offset,
+        )
+    return { items: payloads.map(raw => JSON.parse(raw) as Decision), total: totalRow.total }
   }
 
   private queryThreads(options: { limit?: number, offset?: number } = {}): PageResult<Thread> {
     const limit = options.limit ?? 50
     const offset = options.offset ?? 0
     const totalRow = this.db.prepare('SELECT COUNT(*) AS total FROM threads').get() as { total: number }
-    const rows = this.db
-      .prepare('SELECT payload FROM threads ORDER BY created_at DESC LIMIT ? OFFSET ?')
-      .all(limit, offset) as unknown as Array<{ payload: string }>
-    return { items: rows.map(r => JSON.parse(r.payload) as Thread), total: totalRow.total }
+    const payloads = queryPayloadStrings(
+      this.db.prepare('SELECT payload FROM threads ORDER BY created_at DESC LIMIT ? OFFSET ?'),
+      limit,
+      offset,
+    )
+    return { items: payloads.map(raw => JSON.parse(raw) as Thread), total: totalRow.total }
   }
 
   private buildQueries(): StoreQueries {

@@ -1,10 +1,12 @@
 import type { Assignment, Decision, Ticket, Trigger, TriggerDisposition } from '../core/index.ts'
 import type { OutboxStatus } from './outbox.ts'
+import type { SqliteRowRecord } from './sqlite-rows.ts'
 import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { DecisionKindValue } from '../shared/constants.ts'
 import { key } from '../shared/ids.ts'
+import { queryMappedRows, readSqliteNullableString, readSqliteNumber, readSqliteString } from './sqlite-rows.ts'
 
 const QUERY_TICKET_PAYLOAD_SQL = 'SELECT payload FROM tickets WHERE id = ?'
 
@@ -125,6 +127,16 @@ interface RawEffectRow {
   updated_at: number
 }
 
+function decodeTraceTriggerRow(r: SqliteRowRecord): RawTriggerRow {
+  return { id: readSqliteString(r, 'id'), source: readSqliteString(r, 'source'), external_id: readSqliteNullableString(r, 'external_id'), at: readSqliteString(r, 'at'), payload: readSqliteString(r, 'payload'), disposition: readSqliteNullableString(r, 'disposition') }
+}
+function decodeTraceOutboxRow(r: SqliteRowRecord): RawOutboxRow {
+  return { id: readSqliteString(r, 'id'), source: readSqliteString(r, 'source'), ticket_id: readSqliteNullableString(r, 'ticket_id'), channel_key: readSqliteString(r, 'channel_key'), kind: readSqliteString(r, 'kind'), status: readSqliteString(r, 'status') as OutboxStatus, attempts: readSqliteNumber(r, 'attempts'), last_error: readSqliteNullableString(r, 'last_error'), payload: readSqliteString(r, 'payload'), created_at: readSqliteString(r, 'created_at'), updated_at: readSqliteString(r, 'updated_at') }
+}
+function decodeTraceEffectRow(r: SqliteRowRecord): RawEffectRow {
+  return { id: readSqliteNumber(r, 'id'), kind: readSqliteString(r, 'kind'), key: readSqliteString(r, 'key'), payload: readSqliteString(r, 'payload'), state: readSqliteString(r, 'state'), attempts: readSqliteNumber(r, 'attempts'), last_error: readSqliteNullableString(r, 'last_error'), created_at: readSqliteNumber(r, 'created_at'), updated_at: readSqliteNumber(r, 'updated_at') }
+}
+
 function diffMs(startIso: string | undefined, endIso: string | undefined): number | undefined {
   if (startIso === undefined || endIso === undefined) {
     return undefined
@@ -156,15 +168,19 @@ function queryTriggersForTicket(database: DatabaseSync, ticket: Ticket): RawTrig
     return []
   }
   const placeholders = ids.map(() => '?').join(', ')
-  return database
-    .prepare(`SELECT id, source, external_id, at, payload, disposition FROM triggers WHERE id IN (${placeholders}) ORDER BY at DESC`)
-    .all(...ids) as unknown as RawTriggerRow[]
+  return queryMappedRows(
+    database.prepare(`SELECT id, source, external_id, at, payload, disposition FROM triggers WHERE id IN (${placeholders}) ORDER BY at DESC`),
+    decodeTraceTriggerRow,
+    ...ids,
+  )
 }
 
 function queryTriggersById(database: DatabaseSync, id: string): RawTriggerRow[] {
-  const direct = database
-    .prepare('SELECT id, source, external_id, at, payload, disposition FROM triggers WHERE id = ?')
-    .all(id) as unknown as RawTriggerRow[]
+  const direct = queryMappedRows(
+    database.prepare('SELECT id, source, external_id, at, payload, disposition FROM triggers WHERE id = ?'),
+    decodeTraceTriggerRow,
+    id,
+  )
   if (direct.length > 0) {
     return direct
   }
@@ -176,31 +192,40 @@ function queryTriggersById(database: DatabaseSync, id: string): RawTriggerRow[] 
     return queryTriggersForTicket(database, JSON.parse(ticketRow.payload) as Ticket)
   }
 
-  const decisionRows = database
-    .prepare('SELECT id, eval_id FROM decisions WHERE eval_id = ? OR id = ?')
-    .all(id, id) as unknown as Array<{ id: string, eval_id: string }>
+  const decisionRows = queryMappedRows(
+    database.prepare('SELECT id, eval_id FROM decisions WHERE eval_id = ? OR id = ?'),
+    row => ({ id: readSqliteString(row, 'id'), eval_id: readSqliteString(row, 'eval_id') }),
+    id,
+    id,
+  )
   const evalId = decisionRows[0]?.eval_id ?? id
   const decisionId = decisionRows[0]?.id ?? id
 
-  const byEval = database
-    .prepare(
+  const byEval = queryMappedRows(
+    database.prepare(
       `SELECT id, source, external_id, at, payload, disposition FROM triggers
        WHERE json_extract(disposition, '$.evalId') = ?
           OR json_extract(disposition, '$.decisionId') = ?
        ORDER BY at DESC`,
-    )
-    .all(evalId, decisionId) as unknown as RawTriggerRow[]
+    ),
+    decodeTraceTriggerRow,
+    evalId,
+    decisionId,
+  )
   if (byEval.length > 0) {
     return byEval
   }
 
-  return database
-    .prepare(
+  return queryMappedRows(
+    database.prepare(
       `SELECT id, source, external_id, at, payload, disposition FROM triggers
        WHERE external_id = ? OR json_extract(payload, '$.meta.messageId') = ?
        ORDER BY at DESC`,
-    )
-    .all(id, id) as unknown as RawTriggerRow[]
+    ),
+    decodeTraceTriggerRow,
+    id,
+    id,
+  )
 }
 
 function findDecision(database: DatabaseSync, disposition: TriggerDisposition | undefined): Decision | undefined {
@@ -322,17 +347,21 @@ function loadOutbox(options: {
 
   if (idCandidates.length > 0) {
     const placeholders = idCandidates.map(() => '?').join(', ')
-    const rows = database
-      .prepare(`SELECT * FROM outbox WHERE id IN (${placeholders}) ORDER BY created_at ASC`)
-      .all(...idCandidates) as unknown as RawOutboxRow[]
+    const rows = queryMappedRows(
+      database.prepare(`SELECT * FROM outbox WHERE id IN (${placeholders}) ORDER BY created_at ASC`),
+      decodeTraceOutboxRow,
+      ...idCandidates,
+    )
     addRows(rows)
   }
 
   if (ticketIds.length > 0) {
     const placeholders = ticketIds.map(() => '?').join(', ')
-    const rows = database
-      .prepare(`SELECT * FROM outbox WHERE ticket_id IN (${placeholders}) ORDER BY created_at ASC`)
-      .all(...ticketIds) as unknown as RawOutboxRow[]
+    const rows = queryMappedRows(
+      database.prepare(`SELECT * FROM outbox WHERE ticket_id IN (${placeholders}) ORDER BY created_at ASC`),
+      decodeTraceOutboxRow,
+      ...ticketIds,
+    )
     addRows(rows)
   }
 
@@ -377,9 +406,11 @@ function loadEffects(
   const effects: TraceEffectItem[] = []
   if (keys.length > 0) {
     const placeholders = keys.map(() => '?').join(', ')
-    const rows = database
-      .prepare(`SELECT * FROM effects WHERE key IN (${placeholders}) ORDER BY created_at ASC, id ASC`)
-      .all(...keys) as unknown as RawEffectRow[]
+    const rows = queryMappedRows(
+      database.prepare(`SELECT * FROM effects WHERE key IN (${placeholders}) ORDER BY created_at ASC, id ASC`),
+      decodeTraceEffectRow,
+      ...keys,
+    )
     for (const row of rows) {
       effects.push(mapEffectRow(row))
     }
@@ -387,9 +418,10 @@ function loadEffects(
 
   const mainNotices: TraceEffectItem[] = []
   if (ticketIds.length > 0) {
-    const noticeRows = database
-      .prepare('SELECT * FROM effects WHERE kind = \'main.notice\' ORDER BY created_at ASC, id ASC')
-      .all() as unknown as RawEffectRow[]
+    const noticeRows = queryMappedRows(
+      database.prepare('SELECT * FROM effects WHERE kind = \'main.notice\' ORDER BY created_at ASC, id ASC'),
+      decodeTraceEffectRow,
+    )
     for (const row of noticeRows) {
       const mapped = mapEffectRow(row)
       if (mapped.text !== undefined && ticketIds.some(ticketId => mapped.text!.includes(ticketId))) {
@@ -467,9 +499,11 @@ export function queryTraceOnDatabase(database: DatabaseSync, options: { id?: str
   const limit = Math.max(1, Math.floor(options.limit ?? 10))
   const rows = options.id !== undefined && options.id !== ''
     ? queryTriggersById(database, options.id)
-    : (database
-        .prepare('SELECT id, source, external_id, at, payload, disposition FROM triggers ORDER BY at DESC LIMIT ?')
-        .all(limit) as unknown as RawTriggerRow[])
+    : queryMappedRows(
+        database.prepare('SELECT id, source, external_id, at, payload, disposition FROM triggers ORDER BY at DESC LIMIT ?'),
+        decodeTraceTriggerRow,
+        limit,
+      )
   return rows.map(row => buildTraceEntry(database, row))
 }
 

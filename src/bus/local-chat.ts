@@ -23,8 +23,12 @@ export interface LocalOutboxDrainerOptions {
  * Drains pending `local` channel messages from the DurableOutbox via BusClient,
  * settling matching replies as `'sent'` and returning their text payloads.
  */
+export type LocalOutboxDrainerClient = Pick<BusClient, 'claimOutbox' | 'settleOutbox'>
+
+export type LocalChatClientPort = Pick<BusClient, 'submitTrigger'> & Partial<LocalOutboxDrainerClient>
+
 export async function runLocalOutboxDrainer(
-  client: BusClient,
+  client: LocalOutboxDrainerClient,
   options: LocalOutboxDrainerOptions = {},
 ): Promise<string[]> {
   const timeoutMs = options.timeoutMs ?? 5000
@@ -58,7 +62,7 @@ export async function runLocalOutboxDrainer(
  * waits for matching replies queued in DurableOutbox.
  */
 export async function sendLocalMessage(
-  client: BusClient,
+  client: LocalChatClientPort,
   text: string,
   options: SendLocalMessageOptions = {},
 ): Promise<{ triggerId: string, replies: string[] }> {
@@ -91,11 +95,17 @@ export async function sendLocalMessage(
     return { triggerId: result.id, replies: [] }
   }
 
-  const replies = await runLocalOutboxDrainer(client, {
-    threadId,
-    timeoutMs: options.waitTimeoutMs ?? 5000,
-    pollIntervalMs: options.pollIntervalMs,
-  })
+  if (!client.claimOutbox || !client.settleOutbox) {
+    throw new Error('BusClient claimOutbox and settleOutbox are required when waitTimeoutMs !== 0')
+  }
+  const replies = await runLocalOutboxDrainer(
+    { claimOutbox: client.claimOutbox.bind(client), settleOutbox: client.settleOutbox.bind(client) },
+    {
+      threadId,
+      timeoutMs: options.waitTimeoutMs ?? 5000,
+      pollIntervalMs: options.pollIntervalMs,
+    },
+  )
 
   return { triggerId: result.id, replies }
 }

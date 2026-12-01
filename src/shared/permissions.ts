@@ -267,3 +267,76 @@ export function verifyWebAccess(input: WebAuthCheckInput): WebAuthCheckResult {
   )
   return { allowed: isHeaderOrCookieMatch, shouldSetCookie: false }
 }
+
+const MUTATING_HTTP_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const ALLOWED_SEC_FETCH_SITES: ReadonlySet<string> = new Set(['same-origin', 'none'])
+
+export interface WebOriginCheckInput {
+  method: string
+  isTokenConfigured: boolean
+  hostHeader?: string
+  originHeader?: string
+  secFetchSiteHeader?: string
+}
+
+export interface WebOriginCheckResult {
+  allowed: boolean
+  reason?: string
+}
+
+function stripPortFromHostHeader(hostHeader: string): string {
+  const trimmed = hostHeader.trim().toLowerCase()
+  if (trimmed.startsWith('[')) {
+    const closeBracket = trimmed.indexOf(']')
+    return closeBracket === -1 ? trimmed : trimmed.slice(0, closeBracket + 1)
+  }
+  const colonIndex = trimmed.lastIndexOf(':')
+  return colonIndex === -1 ? trimmed : trimmed.slice(0, colonIndex)
+}
+
+function isOriginMatchingHost(originHeader: string, hostHeader: string | undefined): boolean {
+  const normalizedHost = hostHeader?.trim().toLowerCase() ?? ''
+  if (normalizedHost === '' || originHeader.trim().toLowerCase() === 'null') {
+    return false
+  }
+  try {
+    const parsedOrigin = new URL(originHeader)
+    return parsedOrigin.host.toLowerCase() === normalizedHost
+  }
+  catch {
+    return false
+  }
+}
+
+function isUnauthenticatedHostAllowed(isTokenConfigured: boolean, hostHeader: string | undefined): boolean {
+  if (isTokenConfigured || hostHeader === undefined || hostHeader.trim() === '') {
+    return true
+  }
+  return isLoopbackHost(stripPortFromHostHeader(hostHeader))
+}
+
+function checkBrowserMutationHeaders(input: WebOriginCheckInput): WebOriginCheckResult {
+  const secFetchSite = input.secFetchSiteHeader?.trim().toLowerCase() ?? ''
+  if (secFetchSite !== '' && !ALLOWED_SEC_FETCH_SITES.has(secFetchSite)) {
+    return { allowed: false, reason: `Cross-site browser mutation blocked (Sec-Fetch-Site: ${secFetchSite})` }
+  }
+  const origin = input.originHeader?.trim() ?? ''
+  if (origin !== '' && !isOriginMatchingHost(origin, input.hostHeader)) {
+    return { allowed: false, reason: 'Cross-origin browser mutation blocked (Origin mismatch)' }
+  }
+  return { allowed: true }
+}
+
+/**
+ * Protects the Web gateway against DNS rebinding (on unauthenticated loopback) and
+ * cross-site browser mutations (Localhost CSRF via `fetch(..., { mode: 'no-cors' })` or `<form>`).
+ */
+export function verifyWebMutationOriginAndHost(input: WebOriginCheckInput): WebOriginCheckResult {
+  if (!isUnauthenticatedHostAllowed(input.isTokenConfigured, input.hostHeader)) {
+    return { allowed: false, reason: 'Unauthenticated Web console rejects non-loopback Host headers (DNS rebinding guard)' }
+  }
+  if (!MUTATING_HTTP_METHODS.has(input.method.toUpperCase())) {
+    return { allowed: true }
+  }
+  return checkBrowserMutationHeaders(input)
+}

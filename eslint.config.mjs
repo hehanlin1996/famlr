@@ -22,6 +22,16 @@ const DOMAIN_ENUM_LITERAL_SELECTOR = [
   ')$/])',
 ].join('')
 
+const DOUBLE_ASSERTION_RULE = {
+  selector: 'TSAsExpression > TSAsExpression',
+  message: 'Double type assertions are forbidden. Define a narrow structural interface, type guard, or Zod schema instead.',
+}
+
+const MODULE_MOCK_RULE = {
+  selector: 'CallExpression[callee.object.name=/^(vi|jest)$/][callee.property.name=/^(mock|doMock)$/]',
+  message: 'Module-level mocking is forbidden. Inject dependencies via explicit interfaces or boundary shims.',
+}
+
 export default antfu(
   {
     ignores: [
@@ -83,6 +93,8 @@ export default antfu(
           selector: DOMAIN_ENUM_LITERAL_SELECTOR,
           message: 'Use domain constant objects from src/shared/constants.ts instead of raw string literals in comparisons.',
         },
+        DOUBLE_ASSERTION_RULE,
+        MODULE_MOCK_RULE,
       ],
     },
   },
@@ -179,9 +191,13 @@ export default antfu(
     files: ['**/*.{test,spec}.{ts,tsx,js,jsx}'],
     rules: {
       'max-lines-per-function': 'off',
-      'no-restricted-syntax': 'off',
       'sonarjs/no-duplicate-string': 'off',
-      'ts/no-explicit-any': 'warn',
+      'ts/no-explicit-any': 'error',
+      'no-restricted-syntax': [
+        'error',
+        DOUBLE_ASSERTION_RULE,
+        MODULE_MOCK_RULE,
+      ],
     },
   },
 )

@@ -42,6 +42,7 @@ import {
   openSqliteStore,
   PolicyConfigSchema,
 } from '../../src/store/index.ts'
+import { createShortTestTemporaryDirectory } from '../helpers/short-temporary.ts'
 
 interface RecordedPrompt {
   agentName: string
@@ -1086,7 +1087,7 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     const customDetected = detectInstalledDrivers(bin => bin === 'claude' || bin === 'codex')
     expect([...customDetected]).toEqual(['claude', 'codex'])
 
-    const binDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-path-'))
+    const binDirectory = createShortTestTemporaryDirectory('famlr-path-')
     const previousPath = process.env.PATH
     try {
       fs.writeFileSync(path.join(binDirectory, 'claude'), '#!/bin/sh\n', { mode: 0o755 })

@@ -1,3 +1,5 @@
+import type { z } from 'zod'
+
 const WEB_TOKEN_SESSION_KEY = 'famlr.webToken'
 
 function readNonEmptyQueryToken(search: string): string | undefined {
@@ -32,7 +34,13 @@ export function buildSseUrl(pathname: string): string {
   return `${pathname}${separator}token=${encodeURIComponent(token)}`
 }
 
-export async function apiFetch<T>(url: string, options: RequestInit = {}): Promise<T> {
+export async function apiFetch(url: string, options?: RequestInit): Promise<Record<string, unknown>>
+export async function apiFetch<T>(url: string, options: RequestInit | undefined, schema: z.ZodType<T>): Promise<T>
+export async function apiFetch<T>(
+  url: string,
+  options: RequestInit = {},
+  schema?: z.ZodType<T>,
+): Promise<T | Record<string, unknown>> {
   const token = resolveBrowserWebToken()
   const headers: Record<string, string> = {
     ...(options.body !== undefined && { 'content-type': 'application/json' }),
@@ -53,5 +61,5 @@ export async function apiFetch<T>(url: string, options: RequestInit = {}): Promi
   if (!response.ok) {
     throw new Error(payload.error?.message ?? `HTTP ${response.status}`)
   }
-  return payload as T
+  return schema ? schema.parse(payload) : payload
 }

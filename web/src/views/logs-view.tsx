@@ -1,6 +1,7 @@
 import type { ReactElement } from 'react'
 import type { TranslateFunction } from '../i18n.ts'
 import { useCallback, useEffect, useState } from 'react'
+import { WebLogsReadResponseSchema } from '../../../src/shared/web-contract.ts'
 import { apiFetch } from '../api.ts'
 
 interface LogsViewProperties {
@@ -16,8 +17,8 @@ export function LogsView(properties: Readonly<LogsViewProperties>): ReactElement
   const [content, setContent] = useState('')
 
   const loadLogs = useCallback(async (nextTarget: string): Promise<void> => {
-    const data = await apiFetch<{ content?: string }>(`/api/logs?target=${encodeURIComponent(nextTarget)}&lines=150`)
-    setContent(data.content ?? '')
+    const data = await apiFetch(`/api/logs?target=${encodeURIComponent(nextTarget)}&lines=150`, undefined, WebLogsReadResponseSchema)
+    setContent(data.content)
   }, [])
 
   useEffect(() => {

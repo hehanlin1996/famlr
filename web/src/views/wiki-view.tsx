@@ -1,6 +1,7 @@
 import type { ReactElement } from 'react'
 import type { TranslateFunction } from '../i18n.ts'
 import { useCallback, useEffect, useState } from 'react'
+import { WebWikiFileReadResponseSchema, WebWikiListResponseSchema } from '../../../src/shared/web-contract.ts'
 import { apiFetch } from '../api.ts'
 
 interface WikiViewProperties {
@@ -44,14 +45,14 @@ export function WikiView(properties: Readonly<WikiViewProperties>): ReactElement
 
   const loadFile = useCallback(async (filePath: string): Promise<void> => {
     setActivePath(filePath)
-    const data = await apiFetch<{ content?: string }>(`/api/wiki/file?path=${encodeURIComponent(filePath)}`)
-    setContent(data.content ?? '')
+    const data = await apiFetch(`/api/wiki/file?path=${encodeURIComponent(filePath)}`, undefined, WebWikiFileReadResponseSchema)
+    setContent(data.content)
   }, [])
 
   useEffect(() => {
-    void apiFetch<{ files?: string[] }>('/api/wiki')
+    void apiFetch('/api/wiki', undefined, WebWikiListResponseSchema)
       .then(async (data) => {
-        const list = data.files ?? []
+        const list = data.files
         setFiles(list)
         if (list.length === 0) {
           setActivePath(null)
