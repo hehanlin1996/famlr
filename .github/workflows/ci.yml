@@ -60,6 +60,17 @@ jobs:
       - name: Typecheck, Static Gates, Unit Coverage, and E2E Coverage
         run: pnpm typecheck && pnpm lint
 
+      - name: Cache Stryker Incremental Baseline
+        uses: actions/cache@v4
+        with:
+          path: reports/stryker-incremental.json
+          key: stryker-${{ runner.os }}-${{ hashFiles('stryker.config.json', 'vitest.mutate.config.ts', 'src/core/**', 'src/shared/permissions.ts', 'src/shared/slug.ts', 'src/store/sqlite-rows.ts') }}
+          restore-keys: |
+            stryker-${{ runner.os }}-
+
+      - name: Incremental Core & Security Mutation Gate
+        run: pnpm test:mutate
+
       - name: Run Compiled Artifact Smoke Suite
         run: bash scripts/ci-smoke.sh
 

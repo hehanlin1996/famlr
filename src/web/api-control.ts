@@ -7,9 +7,10 @@ import {
   WebGoalCreateRequestSchema,
   WebGoalStatusUpdateSchema,
   WebPolicyRollbackRequestSchema,
+  WebPolicyUpdateRequestSchema,
   WebSourceToggleRequestSchema,
 } from '../shared/web-contract.ts'
-import { ApiError } from './http-utilities.ts'
+import { ApiError, parseSchemaBody } from './http-utilities.ts'
 
 export async function listGoals(client: BusClient): Promise<{ items: Goal[] }> {
   return client.listGoals()
@@ -54,10 +55,11 @@ export async function updatePolicy(
   const rawPatch = body.policy !== undefined && typeof body.policy === 'object' && body.policy !== null && !Array.isArray(body.policy)
     ? (body.policy as Record<string, unknown>)
     : body
+  const validatedPatch = parseSchemaBody(WebPolicyUpdateRequestSchema, rawPatch)
   return client.rpc<VersionEntry<PolicyConfig>>({
     method: 'configure',
     target: 'policy',
-    policy: rawPatch,
+    policy: validatedPatch,
     actor: 'web:owner',
   })
 }

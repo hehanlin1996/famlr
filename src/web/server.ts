@@ -16,6 +16,7 @@ import {
   WEB_AUTH_HEADER_NAME,
 } from '../shared/permissions.ts'
 import { resolveSocketPath } from '../shared/runtime.ts'
+import { WebChatMessagesResponseSchema, WebOverviewPayloadSchema } from '../shared/web-contract.ts'
 import { drainLocalChatReplies, listChatMessages } from './api-chat.ts'
 import { buildOverview } from './api-tickets.ts'
 import {
@@ -124,7 +125,7 @@ function createSseHub(client: BusClient): SseHubLike {
     try {
       const claimed = await drainLocalChatReplies(client)
       if (claimed.length > 0 && clients.size > 0) {
-        const snapshot = await listChatMessages(client)
+        const snapshot = WebChatMessagesResponseSchema.parse(await listChatMessages(client))
         for (const response of clients) {
           writeSseEvent(response, 'chat', snapshot)
         }
@@ -179,10 +180,10 @@ function subscribeSseEvents(
       return
     }
     try {
-      const snapshot = await buildOverview(client)
+      const snapshot = WebOverviewPayloadSchema.parse(await buildOverview(client))
       writeSseEvent(response, 'overview', snapshot)
       if (hasInitialChat) {
-        const chatSnapshot = await listChatMessages(client)
+        const chatSnapshot = WebChatMessagesResponseSchema.parse(await listChatMessages(client))
         writeSseEvent(response, 'chat', chatSnapshot)
       }
     }

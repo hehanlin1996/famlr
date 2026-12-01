@@ -133,4 +133,36 @@ describe('daemonFatalError auto-shutdown, crash-window replay reconciliation, an
     cleanups.push(() => fs.rmSync(upgradeRoot, { recursive: true, force: true }))
     await verifyCrashWindowReplayAndMigrations(upgradeRoot)
   })
+
+  it('awaits in-flight asynchronous executor.start effects inside runPass() before resolving or polling', async () => {
+    const slowHome = createShortTestTemporaryDirectory('famlr-daemon-slow-fx-')
+    cleanups.push(() => fs.rmSync(slowHome, { recursive: true, force: true }))
+    const submitted: Array<{ agentName: string, text: string }> = []
+    const baseHost = createPersistentReplayHost(submitted)
+    const slowHost: TerminalHost = {
+      ...baseHost,
+      ensureAgentPane: async (spec) => {
+        await sleep(35)
+        return baseHost.ensureAgentPane(spec)
+      },
+      submitPrompt: async (agentName, text) => {
+        await sleep(20)
+        await baseHost.submitPrompt(agentName, text)
+      },
+    }
+    const daemon = new FamlrDaemon({ famlrHome: slowHome, host: slowHost, passIntervalMs: 5000 })
+    await daemon.start()
+    cleanups.push(async () => daemon.stop())
+
+    const client = new BusClient(daemon.socketPath, { famlrHome: slowHome })
+    const dispatched = await client.rpc<{ id?: string, ticket?: { id: string } }>({
+      method: 'dispatch',
+      action: 'create',
+      title: 'Slow Host Inflight Regression',
+      scope: 'Ensure runPass awaits waitForInflight',
+    })
+    const ticketId = dispatched.id ?? dispatched.ticket!.id
+    await daemon.runPass()
+    expect(submitted.filter(item => item.agentName === `worker-${ticketId}`)).toHaveLength(1)
+  })
 })

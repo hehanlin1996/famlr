@@ -36,7 +36,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[ci-smoke] 1/5 Initializing >120-byte FAMLR_HOME (${#FAMLR_HOME} chars) and starting compiled daemon..."
+echo "[ci-smoke] 1/7 Initializing >120-byte FAMLR_HOME (${#FAMLR_HOME} chars) and starting compiled daemon..."
 famlr --home "$FAMLR_HOME" init --owner-open-id ou_ci_smoke >/dev/null
 famlr --home "$FAMLR_HOME" daemon start >/dev/null
 
@@ -54,7 +54,7 @@ SOCKET_PATH="$(node --input-type=module -e '
   process.stdout.write(String(doc.optional.daemon.socketPath));
 ' "$DOCTOR_JSON" "$FAMLR_HOME/runtime/bus.token")"
 
-echo "[ci-smoke] 2/5 Verifying compiled famlr-mcp main/executor role isolation and Unix-socket 401 gate..."
+echo "[ci-smoke] 2/7 Verifying compiled famlr-mcp main/executor role isolation and Unix-socket 401 gate..."
 node --input-type=module -e '
   import { spawnSync } from "node:child_process";
   import http from "node:http";
@@ -92,13 +92,13 @@ node --input-type=module -e '
   if (status !== 401) throw new Error("Expected 401 on unauthenticated Unix-socket RPC, got " + status);
 ' "$FAMLR_HOME" "$SOCKET_PATH"
 
-echo "[ci-smoke] 3/5 Verifying non-loopback 0.0.0.0 bind refusal without token..."
+echo "[ci-smoke] 3/7 Verifying non-loopback 0.0.0.0 bind refusal without token..."
 if famlr --home "$FAMLR_HOME" web start --host 0.0.0.0 --port 0 >/dev/null 2>&1; then
   echo "[ci-smoke] ERROR: web start --host 0.0.0.0 without token unexpectedly succeeded" >&2
   exit 1
 fi
 
-echo "[ci-smoke] 4/5 Verifying compiled Web gateway auth, CSRF 403/415, security headers, and schema-validated API..."
+echo "[ci-smoke] 4/7 Verifying compiled Web gateway auth, CSRF 403/415, security headers, and schema-validated API..."
 WEB_PORT="$(node --input-type=module -e '
   import net from "node:net";
   const s = net.createServer();
@@ -150,7 +150,7 @@ node --input-type=module -e '
   if (formRes.status !== 415) throw new Error(`Expected 415 for form-encoded POST, got ${formRes.status}`);
 ' "$WEB_PORT" "$SMOKE_TOKEN"
 
-echo "[ci-smoke] 5/5 Verifying safe-release-restart.sh preflight guard and authenticated dry-run..."
+echo "[ci-smoke] 5/7 Verifying safe-release-restart.sh preflight guard and authenticated dry-run..."
 if bash "$REPO_ROOT/skills/famlr-self-iterate/scripts/safe-release-restart.sh" --dry-run --home "$FAMLR_HOME" --host 0.0.0.0 --port "$WEB_PORT" >/dev/null 2>&1; then
   echo "[ci-smoke] ERROR: safe-release-restart.sh allowed --host 0.0.0.0 without token" >&2
   exit 1
@@ -165,5 +165,44 @@ if [[ "$DRY_OUT" != *"Authorization: Bearer ***"* ]]; then
   echo "[ci-smoke] ERROR: safe-release-restart.sh dry-run missing authenticated Bearer probe" >&2
   exit 1
 fi
+
+echo "[ci-smoke] 6/7 Verifying VitePress docs build emitted non-empty .lean.js chunks..."
+if [[ ! -d "$REPO_ROOT/dist/docs/assets" ]]; then
+  echo "[ci-smoke] ERROR: dist/docs/assets missing. Run 'pnpm docs:build' before ci-smoke.sh." >&2
+  exit 1
+fi
+LEAN_COUNT="$(find "$REPO_ROOT/dist/docs/assets" -maxdepth 1 -name '*.lean.js' -size +0c | wc -l | tr -d ' ')"
+if [[ "$LEAN_COUNT" -lt 10 ]]; then
+  echo "[ci-smoke] ERROR: expected >= 10 non-empty .lean.js chunks under dist/docs/assets, got $LEAN_COUNT" >&2
+  exit 1
+fi
+
+echo "[ci-smoke] 7/7 Verifying scripts/install.sh SHA-256 verification and tampered archive rejection..."
+GOOD_TAR="$SMOKE_ROOT/herdr-good.tar.gz"
+BAD_TAR="$SMOKE_ROOT/herdr-tampered.tar.gz"
+printf "authentic-herdr-release-payload-v0.9.5" > "$GOOD_TAR"
+cp "$GOOD_TAR" "$BAD_TAR"
+EXPECTED_SHA="$(node --input-type=module -e '
+  import crypto from "node:crypto";
+  import fs from "node:fs";
+  process.stdout.write(crypto.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"));
+' "$GOOD_TAR")"
+bash -c '
+  set -euo pipefail
+  source "$1/scripts/install.sh"
+  verify_sha256_checksum "$2" "$4"
+  if [[ ! -f "$2" ]]; then
+    echo "[ci-smoke] ERROR: valid archive was unexpectedly deleted" >&2
+    exit 1
+  fi
+  if (verify_sha256_checksum "$3" "0000000000000000000000000000000000000000000000000000000000000000") >/dev/null 2>&1; then
+    echo "[ci-smoke] ERROR: verify_sha256_checksum accepted a mismatched SHA-256 digest" >&2
+    exit 1
+  fi
+  if [[ -e "$3" ]]; then
+    echo "[ci-smoke] ERROR: tampered archive was not removed upon checksum failure" >&2
+    exit 1
+  fi
+' _ "$REPO_ROOT" "$GOOD_TAR" "$BAD_TAR" "$EXPECTED_SHA"
 
 echo "CI_SMOKE_OK"

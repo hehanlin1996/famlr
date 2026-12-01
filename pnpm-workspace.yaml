@@ -3,11 +3,12 @@ trustPolicy: no-downgrade
 shellEmulator: true
 
 overrides:
+  cross-spawn@<7.1.0: ^7.1.2
   esbuild: '>=0.25.0'
   katex: '>=0.18.10'
   tinypool: '>=2.1.2'
-  vite@<6.4.4: '>=6.4.4'
+  vite@<6.4.4: ^7.3.7
 
 allowBuilds:
-  esbuild: set this to true or false
-  simple-git-hooks: set this to true or false
+  esbuild: true
+  simple-git-hooks: true

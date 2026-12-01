@@ -20,9 +20,11 @@
     "docs:build": "vitepress build docs",
     "docs:preview": "vitepress preview docs",
     "check": "pnpm typecheck && pnpm test",
-    "lint": "eslint . --max-warnings=0 && node scripts/check-structure.mjs && node scripts/check-no-bypass.mjs && node scripts/check-contracts.mjs && node scripts/check-privacy.mjs && node scripts/check-web-ux.mjs && pnpm test:coverage && pnpm test:e2e:coverage",
+    "lint": "eslint . --max-warnings=0 && node scripts/check-structure.mjs && node scripts/check-no-bypass.mjs && node scripts/check-contracts.mjs && node scripts/check-privacy.mjs && node scripts/check-web-ux.mjs && pnpm check:dup && pnpm test:coverage && pnpm test:e2e:coverage",
     "lint:fix": "eslint . --fix --max-warnings=0",
-    "prepare": "simple-git-hooks"
+    "prepare": "simple-git-hooks",
+    "check:dup": "jscpd src web/src",
+    "test:mutate": "stryker run"
   },
   "dependencies": {
     "cron-parser": "^5.10.7",
@@ -30,6 +32,8 @@
   },
   "devDependencies": {
     "@antfu/eslint-config": "^9.5.1",
+    "@stryker-mutator/core": "10.1.1",
+    "@stryker-mutator/vitest-runner": "10.1.1",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
@@ -38,6 +42,7 @@
     "eslint": "^10.15.0",
     "eslint-plugin-format": "^2.0.1",
     "eslint-plugin-sonarjs": "^4.2.3",
+    "jscpd": "5.4.3",
     "lint-staged": "^17.6.2",
     "mermaid": "^12.4.0",
     "react": "^19.3.1",
@@ -52,7 +57,7 @@
     "vitest": "^5.1.2"
   },
   "simple-git-hooks": {
-    "pre-commit": "node scripts/check-privacy.mjs && pnpm lint-staged"
+    "pre-commit": "node scripts/check-privacy.mjs && node scripts/check-structure.mjs && node scripts/check-no-bypass.mjs && node scripts/check-contracts.mjs && node scripts/check-web-ux.mjs && pnpm lint-staged"
   },
   "lint-staged": {
     "*": "eslint --fix --max-warnings=0 --no-warn-ignored"

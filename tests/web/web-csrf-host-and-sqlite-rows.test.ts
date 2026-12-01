@@ -11,6 +11,7 @@ import {
   readSqliteString,
 } from '../../src/store/sqlite-rows.ts'
 import { createGoal, rollbackPolicy, toggleSource, updatePolicy } from '../../src/web/api-control.ts'
+import { subscribeHostSessionStream } from '../../src/web/api-hosts.ts'
 import { ApiError, readJsonBody, sendForbidden, sendUnauthorized } from '../../src/web/http-utilities.ts'
 import { findMatchingWebRoute, WEB_ROUTES } from '../../src/web/routes.ts'
 
@@ -226,5 +227,47 @@ describe('web CSRF/Host guards, SQLite typed row readers, and declarative route 
 
     const toggled = await toggleSource(client, 'cron', { enabled: true })
     expect(toggled.source.enabled).toBe(true)
+
+    await expect(updatePolicy(client, { maxWorkers: -3 })).rejects.toBeInstanceOf(ApiError)
+    await expect(updatePolicy(client, { unknownInjectedField: true })).rejects.toBeInstanceOf(ApiError)
+
+    let writtenStatus = 0
+    let writtenHeaders: Record<string, unknown> = {}
+    const responseCloseCallbacks: Array<() => void> = []
+    let captureCount = 0
+    subscribeHostSessionStream({
+      sessionId: 'pane-sec-1',
+      pollIntervalMs: 25,
+      hostBridge: {
+        backend: 'tmux',
+        capabilities: { ansiStream: true, interactiveInput: true, structuredEvents: false },
+        listSessions: async () => ({ available: true, sessions: [] }),
+        captureSession: async () => {
+          captureCount += 1
+          return `line-${captureCount}\n`
+        },
+        sendInput: async () => true,
+        sendKeys: async () => true,
+      },
+      request: { on: () => {} },
+      response: {
+        writeHead: (code, headers) => {
+          writtenStatus = code
+          writtenHeaders = { ...headers }
+        },
+        write: () => {},
+        on: (_event, listener) => {
+          responseCloseCallbacks.push(listener)
+        },
+      },
+    })
+    expect(writtenStatus).toBe(200)
+    expect(writtenHeaders['x-frame-options']).toBe('DENY')
+    expect(writtenHeaders['x-content-type-options']).toBe('nosniff')
+    expect(responseCloseCallbacks).toHaveLength(1)
+    responseCloseCallbacks[0]()
+    const countAtClose = captureCount
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect(captureCount).toBe(countAtClose)
   })
 })

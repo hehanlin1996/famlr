@@ -520,6 +520,7 @@ export class FamlrDaemon {
           this._engine!.evaluateDue()
           this._engine!.fireDueWakeups()
           await this._effects!.tick()
+          await this._effects!.waitForInflight()
           if (!this.isRunning)
             break
           await this._sessionManager!.pollAgents()

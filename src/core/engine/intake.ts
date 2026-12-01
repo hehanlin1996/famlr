@@ -49,13 +49,22 @@ function isGoalInCooldown(goal: { cooldownUntil?: string }, nowIso: string): boo
   return !Number.isNaN(cooldownMs) && Date.parse(nowIso) < cooldownMs
 }
 
+function extractProactiveGoalId(trigger: Trigger): string | undefined {
+  const isProactive = trigger.source === 'cron' || trigger.human === false
+  if (!isProactive || trigger.meta.urgent === true) {
+    return undefined
+  }
+  return typeof trigger.meta.goalId === 'string' && trigger.meta.goalId !== ''
+    ? trigger.meta.goalId
+    : undefined
+}
+
 function checkGoalProactiveSuppression(
   dependencies: PartDependencies,
   trigger: Trigger,
 ): NonNullable<TriggerDisposition['filtered']> | undefined {
-  const goalId = typeof trigger.meta.goalId === 'string' ? trigger.meta.goalId : ''
-  const isProactive = trigger.source === 'cron' || trigger.human === false
-  if (goalId === '' || !isProactive || trigger.meta.urgent === true) {
+  const goalId = extractProactiveGoalId(trigger)
+  if (goalId === undefined) {
     return undefined
   }
   const goal = dependencies.repo.goals?.get(goalId)

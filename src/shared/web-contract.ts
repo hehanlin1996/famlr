@@ -20,6 +20,28 @@ export const WebGoalStatusUpdateSchema = z.object({
   reason: OptionalTrimmedStringSchema,
 })
 
+const UnknownRecordSchema = z.record(z.string(), z.unknown())
+
+export const WebPolicyUpdateRequestSchema = z.strictObject({
+  ownerOpenId: z.string().optional(),
+  paused: z.boolean().optional(),
+  evalTimeoutMs: z.number().int().positive().optional(),
+  quietHours: UnknownRecordSchema.optional(),
+  maxWorkers: z.number().int().positive().optional(),
+  maxAutonomousHops: z.number().int().min(0).max(20).optional(),
+  maxStallNudges: z.number().int().min(0).max(10).optional(),
+  stallNudgeDelayMs: z.number().int().min(0).max(600_000).optional(),
+  defaultMainDriver: z.string().min(1).optional(),
+  defaultMainModel: z.string().min(1).optional(),
+  defaultExecutorDriver: z.string().min(1).optional(),
+  defaultExecutorModel: z.string().min(1).optional(),
+  executorDrivers: UnknownRecordSchema.optional(),
+  acceptMode: z.enum(['off', 'observe', 'auto']).optional(),
+  sourceCrudApproval: z.enum(['auto', 'require_approval']).optional(),
+  sourcePolicies: UnknownRecordSchema.optional(),
+  rules: z.array(UnknownRecordSchema).optional(),
+})
+
 export const WebPolicyRollbackRequestSchema = z.object({
   revision: z.number().int().positive('revision must be a positive integer'),
 })

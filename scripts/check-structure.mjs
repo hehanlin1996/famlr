@@ -106,11 +106,20 @@ function checkVitestConfigSeparation() {
       message: 'Vitest tier check failed: vitest.config.ts must exclude "tests/e2e/**" so unit coverage cannot be inflated by E2E runs.',
     })
   }
-  if (fs.existsSync(e2eConfigPath) && !fs.readFileSync(e2eConfigPath, 'utf8').includes('tests/e2e/**/*.test.ts')) {
-    violations.push({
-      kind: 'vitest-tier',
-      message: 'Vitest tier check failed: vitest.e2e.config.ts must scope include strictly to tests/e2e/**.',
-    })
+  if (fs.existsSync(e2eConfigPath)) {
+    const e2eContent = fs.readFileSync(e2eConfigPath, 'utf8')
+    if (!e2eContent.includes('tests/e2e/**/*.test.ts')) {
+      violations.push({
+        kind: 'vitest-tier',
+        message: 'Vitest tier check failed: vitest.e2e.config.ts must scope include strictly to tests/e2e/**.',
+      })
+    }
+    if (!e2eContent.includes('\'src/**/*.ts\'') || !e2eContent.includes('\'web/src/**/*.{ts,tsx}\'')) {
+      violations.push({
+        kind: 'vitest-tier',
+        message: 'Vitest tier check failed: vitest.e2e.config.ts coverage.include must span full repo (src/**/*.ts and web/src/**/*.{ts,tsx}).',
+      })
+    }
   }
 }
 

@@ -2,6 +2,8 @@ node_modules/
 dist/
 coverage/
 coverage-e2e/
+reports/
+.stryker-tmp/
 *.tsbuildinfo
 /references/
 .superpowers/
