@@ -144,7 +144,7 @@ export function hasOwnThreadTickets(
   return false
 }
 
-function buildGateFields(
+export function buildGateFields(
   gate?: Extract<GateResult, { allow: true }>,
 ): Partial<Pick<Evaluation, 'strength' | 'basis' | 'cell' | 'scope'>> {
   if (!gate) {

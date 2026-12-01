@@ -2,6 +2,7 @@ import type { Assignment, ChannelReference, Ticket, TicketInput } from '../domai
 import type { PartDependencies } from './part.ts'
 import type { Tickets } from './tickets.ts'
 import { isoTime, key } from '../../shared/ids.ts'
+import { slugifyTitle } from '../../shared/slug.ts'
 import { DomainError } from '../domain/errors.ts'
 import { inheritAssignmentConfig, latestAssignment, runningAssignment } from '../domain/model.ts'
 
@@ -23,24 +24,6 @@ export interface DispatchFollowupOptions {
   driver?: string
   model?: string
   autonomousHops?: number
-}
-
-function trimDashes(value: string): string {
-  let start = 0
-  let end = value.length
-  while (start < end && value[start] === '-') {
-    start += 1
-  }
-  while (end > start && value[end - 1] === '-') {
-    end -= 1
-  }
-  return value.slice(start, end)
-}
-
-function slugifyDispatchTitle(title: string): string {
-  const normalized = title.toLowerCase().replaceAll(/[^a-z0-9]+/g, '-')
-  const slug = trimDashes(normalized).slice(0, 48)
-  return slug || 'ticket'
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -81,7 +64,7 @@ function buildDispatchTicket(
 
   const ticket: Ticket = {
     id: ticketId,
-    slug: nonEmpty(options.slug) ?? slugifyDispatchTitle(options.title),
+    slug: nonEmpty(options.slug) ?? slugifyTitle(options.title),
     title: options.title,
     scope: options.scope,
     ...(goalId !== undefined && { goalId }),

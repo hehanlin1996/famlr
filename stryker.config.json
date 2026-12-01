@@ -1,13 +1,38 @@
 {
-  "$schema": "https://raw.githubusercontent.com/stryker-mutator/stryker/master/packages/core/schema/stryker-schema.json",
+  "$schema": "./node_modules/@stryker-mutator/core/schema/stryker-schema.json",
+  "plugins": ["@stryker-mutator/vitest-runner"],
   "testRunner": "vitest",
-  "mutate": [
-    "src/shared/permissions.ts",
-    "src/store/sqlite-rows.ts",
-    "src/web/http-utilities.ts",
-    "src/web/routes.ts",
-    "web/src/api.ts"
+  "vitest": {
+    "configFile": "vitest.mutate.config.ts"
+  },
+  "coverageAnalysis": "perTest",
+  "inPlace": true,
+  "incremental": true,
+  "incrementalFile": "reports/stryker-incremental.json",
+  "ignorePatterns": [
+    ".agents/**",
+    "docs/**",
+    "dist/**",
+    "coverage/**",
+    "coverage-e2e/**",
+    "reports/**"
   ],
+  "mutate": [
+    "src/core/**/*.ts",
+    "!src/core/**/index.ts",
+    "!src/core/domain/model.ts",
+    "!src/core/domain/ports.ts",
+    "src/shared/permissions.ts",
+    "src/shared/slug.ts",
+    "src/store/sqlite-rows.ts"
+  ],
+  "mutator": {
+    "excludedMutations": [
+      "StringLiteral",
+      "ObjectLiteral"
+    ]
+  },
+  "reporters": ["clear-text", "progress", "json"],
   "thresholds": {
     "high": 90,
     "low": 85,

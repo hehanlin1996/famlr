@@ -2,9 +2,13 @@ import type http from 'node:http'
 import type { HostBackendKind, HostCapabilitiesDto, HostSessionDto } from '../shared/web-contract.ts'
 import type { HostSessionBridge } from './host-bridge.ts'
 import { loadFamlrConfig } from '../config/index.ts'
-import { WebHostInputRequestSchema } from '../shared/web-contract.ts'
+import {
+  WebHostInputRequestSchema,
+  WebTerminalDeltaEventSchema,
+  WebTerminalSnapshotEventSchema,
+} from '../shared/web-contract.ts'
 import { createHerdrHostBridge, resolveHostBridge } from './host-bridge.ts'
-import { ApiError, parseSchemaBody } from './http-utilities.ts'
+import { ApiError, parseSchemaBody, WEB_SECURITY_HEADERS } from './http-utilities.ts'
 import { buildPaneDelta, isPaneDeltaEfficient } from './pane-delta.ts'
 
 export interface HostSessionsResponse {
@@ -76,6 +80,7 @@ export interface SseStreamRequest {
 export interface SseStreamResponse {
   writeHead: (statusCode: number, headers?: http.OutgoingHttpHeaders) => unknown
   write: (chunk: string) => unknown
+  on?: (event: 'close', listener: () => void) => unknown
 }
 
 function writeSseEvent(response: Pick<SseStreamResponse, 'write'>, eventName: string, payload: unknown): void {
@@ -99,6 +104,7 @@ export function subscribeHostSessionStream(options: {
   const pollIntervalMs = options.pollIntervalMs ?? 500
 
   response.writeHead(200, {
+    ...WEB_SECURITY_HEADERS,
     'content-type': 'text/event-stream; charset=utf-8',
     'cache-control': 'no-cache',
     'connection': 'keep-alive',
@@ -118,16 +124,16 @@ export function subscribeHostSessionStream(options: {
     }
     if (previousSnapshot === undefined) {
       previousSnapshot = content
-      writeSseEvent(response, 'snapshot', { sessionId, text: content })
+      writeSseEvent(response, 'snapshot', WebTerminalSnapshotEventSchema.parse({ sessionId, text: content }))
       return
     }
     const delta = buildPaneDelta(previousSnapshot, content)
     previousSnapshot = content
     if (isPaneDeltaEfficient(delta, content)) {
-      writeSseEvent(response, 'delta', { sessionId, segments: delta })
+      writeSseEvent(response, 'delta', WebTerminalDeltaEventSchema.parse({ sessionId, segments: delta }))
     }
     else {
-      writeSseEvent(response, 'snapshot', { sessionId, text: content })
+      writeSseEvent(response, 'snapshot', WebTerminalSnapshotEventSchema.parse({ sessionId, text: content }))
     }
   }
 
@@ -136,8 +142,10 @@ export function subscribeHostSessionStream(options: {
     void pollOnce()
   }, pollIntervalMs)
 
-  request.on('close', () => {
+  const cleanup = (): void => {
     isClosed = true
     clearInterval(timer)
-  })
+  }
+  request.on('close', cleanup)
+  response.on?.('close', cleanup)
 }

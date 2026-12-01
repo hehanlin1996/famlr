@@ -16,4 +16,5 @@ export {
   sleep,
   stripAgentEnvironment,
 } from './runtime.ts'
+export * from './slug.ts'
 export * from './web-contract.ts'

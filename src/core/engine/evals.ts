@@ -8,7 +8,7 @@ import { isoTime, key } from '../../shared/ids.ts'
 import { DomainError } from '../domain/errors.ts'
 import { inheritAssignmentConfig, latestAssignment, runningAssignment } from '../domain/model.ts'
 import { buildEvalDecision } from './evals-decision.ts'
-import { effectiveModeForTrigger, enqueueForEval, hasOwnThreadTickets, updateDisposition } from './part.ts'
+import { buildGateFields, effectiveModeForTrigger, enqueueForEval, hasOwnThreadTickets, updateDisposition } from './part.ts'
 
 export type { DecisionOutcome } from './evals-decision.ts'
 
@@ -84,15 +84,7 @@ export class Evals {
     const gate = this.deps.policy.gate(firstTrigger, {
       hasOwnTickets: hasOwnThreadTickets(this.deps, firstTrigger.threads),
     })
-    if (!gate.allow) {
-      return {}
-    }
-    return {
-      ...(gate.strength !== undefined && { strength: gate.strength }),
-      ...(gate.basis !== undefined && { basis: gate.basis }),
-      ...(gate.cell !== undefined && { cell: gate.cell }),
-      ...(gate.scope !== undefined && { scope: gate.scope }),
-    }
+    return gate.allow ? buildGateFields(gate) : {}
   }
 
   private promotePending(thread: Thread, now: string): void {

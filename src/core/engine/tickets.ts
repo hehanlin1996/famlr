@@ -2,6 +2,7 @@ import type { Assignment, Mandate, ThreadReference, Ticket, TicketEnded, TicketI
 import type { PartDependencies } from './part.ts'
 import type { Replies } from './replies.ts'
 import { isoTime, key, threadKey } from '../../shared/ids.ts'
+import { slugifyTitle } from '../../shared/slug.ts'
 import { DomainError } from '../domain/errors.ts'
 import {
   inheritAssignmentConfig,
@@ -18,24 +19,6 @@ function extractGoalId(trigger: Trigger): string | undefined {
   return typeof trigger.meta.goalId === 'string' && trigger.meta.goalId !== ''
     ? trigger.meta.goalId
     : undefined
-}
-
-function trimDashes(value: string): string {
-  let start = 0
-  let end = value.length
-  while (start < end && value[start] === '-') {
-    start += 1
-  }
-  while (end > start && value[end - 1] === '-') {
-    end -= 1
-  }
-  return value.slice(start, end)
-}
-
-function slugify(title: string): string {
-  const normalized = title.toLowerCase().replaceAll(/[^a-z0-9]+/g, '-')
-  const slug = trimDashes(normalized).slice(0, 48)
-  return slug || 'ticket'
 }
 
 /**
@@ -112,7 +95,7 @@ export class Tickets {
   ): Ticket {
     const now = isoTime(this.deps.now())
     const ticketId = key('ticket', trigger.id)
-    const slug = options.slug ?? slugify(options.title)
+    const slug = options.slug ?? slugifyTitle(options.title)
     const goalId = extractGoalId(trigger)
 
     const allTriggerIds = triggerIds.length > 0 ? triggerIds : [trigger.id]
@@ -195,7 +178,9 @@ export class Tickets {
     const now = isoTime(this.deps.now())
     const created: TicketInput = {
       ...input,
-      id: input.id ?? key('input', ticketId, String(ticket.inputs.length + 1), now),
+      id: input.id !== undefined && input.id !== ''
+        ? input.id
+        : key('input', ticketId, String(ticket.inputs.length + 1), now),
     }
     ticket.inputs.push(created)
     ticket.undelivered.push(created.id)

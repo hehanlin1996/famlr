@@ -81,7 +81,7 @@ export function createTmuxHostBridge(options: { tmuxBin?: string, exec?: TmuxExe
     capabilities: TERMINAL_CAPABILITIES,
     listSessions: async (session?: string) => {
       const targetArguments = session !== undefined && session !== ''
-        ? [TMUX_LIST_PANES_CMD, '-t', session, '-F', TMUX_PANE_FORMAT]
+        ? [TMUX_LIST_PANES_CMD, '-s', '-t', session, '-F', TMUX_PANE_FORMAT]
         : [TMUX_LIST_PANES_CMD, '-a', '-F', TMUX_PANE_FORMAT]
       const result = await exec(tmuxBin, targetArguments)
       if (result.exitCode !== 0) {

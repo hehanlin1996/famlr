@@ -38,6 +38,8 @@ export default antfu(
       'dist/**',
       'coverage/**',
       'coverage-e2e/**',
+      'reports/**',
+      '.stryker-tmp/**',
       'references/**',
       '.superpowers/**',
       '.worktrees/**',

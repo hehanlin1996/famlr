@@ -149,6 +149,37 @@ node_major_version() {
   printf '%s' "$raw"
 }
 
+verify_sha256_checksum() {
+  local file_path="$1"
+  local expected_hex="$2"
+  local label="${3:-artifact}"
+
+  if [[ ! "$expected_hex" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    die "Invalid expected SHA-256 digest for ${label}: ${expected_hex}"
+  fi
+  [[ -f "$file_path" ]] || die "Missing file for SHA-256 verification (${label}): $file_path"
+
+  local actual_hex=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    actual_hex="$(sha256sum "$file_path" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    actual_hex="$(shasum -a 256 "$file_path" | awk '{print $1}')"
+  elif command -v openssl >/dev/null 2>&1; then
+    actual_hex="$(openssl dgst -sha256 "$file_path" | awk '{print $NF}')"
+  else
+    die "Cannot verify SHA-256 checksum for ${label}: neither sha256sum, shasum, nor openssl is installed."
+  fi
+
+  local norm_expected norm_actual
+  norm_expected="$(printf '%s' "$expected_hex" | tr '[:upper:]' '[:lower:]')"
+  norm_actual="$(printf '%s' "$actual_hex" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$norm_actual" != "$norm_expected" ]]; then
+    rm -f "$file_path"
+    die "SHA-256 checksum mismatch for ${label}! Expected ${norm_expected}, got ${norm_actual}."
+  fi
+  log "Verified SHA-256 checksum for ${label} (${norm_actual:0:16}...)"
+}
+
 ensure_node24() {
   local existing_node=""
   if command -v node >/dev/null 2>&1; then
@@ -179,19 +210,25 @@ ensure_node24() {
     *) die "Unsupported architecture for automatic Node.js 24 install: $arch_raw" ;;
   esac
 
-  local shasums_url="https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt"
-  local tarball_name
-  tarball_name="$(curl -fsSL "$shasums_url" | grep -oE "node-v24\.[0-9]+\.[0-9]+-${os_name}-${arch_name}\.tar\.xz" | head -n 1 || true)"
-  [[ -n "$tarball_name" ]] || die "Failed to resolve Node.js 24 tarball from $shasums_url"
+  local dist_base_url="${FAMLR_NODE_DIST_URL:-https://nodejs.org/dist/latest-v24.x}"
+  dist_base_url="${dist_base_url%/}"
+  local shasums_url="${dist_base_url}/SHASUMS256.txt"
+  local shasums_content shasums_line expected_sha256 tarball_name
+  shasums_content="$(curl -fsSL "$shasums_url")" || die "Failed to download Node.js checksums from $shasums_url"
+  shasums_line="$(printf '%s\n' "$shasums_content" | grep -E "^[0-9a-fA-F]{64}[[:space:]]+\*?node-v24\.[0-9]+\.[0-9]+-${os_name}-${arch_name}\.tar\.xz$" | head -n 1 || true)"
+  [[ -n "$shasums_line" ]] || die "Failed to resolve Node.js 24 tarball and SHA-256 from $shasums_url"
+  expected_sha256="$(printf '%s' "$shasums_line" | awk '{print $1}')"
+  tarball_name="$(printf '%s' "$shasums_line" | awk '{print $2}' | sed 's/^\*//')"
 
-  local download_url="https://nodejs.org/dist/latest-v24.x/${tarball_name}"
+  local download_url="${dist_base_url}/${tarball_name}"
   local node_dir="$PREFIX/node"
   local tmp_tar
-  tmp_tar="$(mktemp /tmp/famlr-node24.XXXXXX.tar.xz)"
+  tmp_tar="$(mktemp "${TMPDIR:-/tmp}/famlr-node24.XXXXXX.tar.xz")"
   trap 'rm -f "$tmp_tar"' RETURN
 
   log "Downloading Node.js 24 LTS ($tarball_name)..."
   curl -fsSL "$download_url" -o "$tmp_tar"
+  verify_sha256_checksum "$tmp_tar" "$expected_sha256" "$tarball_name"
   rm -rf "$node_dir"
   mkdir -p "$node_dir"
   tar -xJf "$tmp_tar" -C "$node_dir" --strip-components=1
@@ -245,7 +282,16 @@ ensure_herdr() {
     herdr_bin="$(command -v herdr)"
   else
     log "Installing herdr..."
-    curl -fsSL https://herdr.dev/install.sh | sh
+    local herdr_installer_url="${FAMLR_HERDR_INSTALL_URL:-https://herdr.dev/install.sh}"
+    local tmp_herdr_sh
+    tmp_herdr_sh="$(mktemp "${TMPDIR:-/tmp}/famlr-herdr-install.XXXXXX.sh")"
+    curl -fsSL "$herdr_installer_url" -o "$tmp_herdr_sh" || { rm -f "$tmp_herdr_sh"; die "Failed to download herdr installer from $herdr_installer_url"; }
+    [[ -s "$tmp_herdr_sh" ]] || { rm -f "$tmp_herdr_sh"; die "Downloaded herdr installer is empty"; }
+    if [[ -n "${FAMLR_HERDR_INSTALL_SHA256:-}" ]]; then
+      verify_sha256_checksum "$tmp_herdr_sh" "$FAMLR_HERDR_INSTALL_SHA256" "herdr-install.sh"
+    fi
+    sh "$tmp_herdr_sh"
+    rm -f "$tmp_herdr_sh"
     for candidate in \
       "$(command -v herdr 2>/dev/null || true)" \
       "${HOME}/.local/bin/herdr" \
@@ -400,4 +446,6 @@ main() {
   print_next_steps
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
