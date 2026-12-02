@@ -903,6 +903,7 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(pluginMcp.mcpServers?.famlr?.command).toBe(process.execPath)
     const expectedReadyFile = path.join(runtimeDirectory, 'agy-main', 'mcp-ready.json')
     expect(fresh.mcpReadyFile).toBe(expectedReadyFile)
+    expect(fresh.mcpWarmupPrompt).toBe('/mcp')
     expect(pluginMcp.mcpServers?.famlr?.env?.FAMLR_MCP_READY_FILE).toBe(expectedReadyFile)
 
     const fastLaunch = agy.prepareLaunch({
@@ -1894,16 +1895,26 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       mcpReadyPollMs: 25,
     })
 
-    const originalEnsure = host.ensureAgentPane.bind(host)
-    host.ensureAgentPane = async (spec) => {
-      const pane = await originalEnsure(spec)
-      if (spec.agentName === 'famlr-main') {
+    const originalSubmit = host.submitPrompt.bind(host)
+    host.submitPrompt = async (agentName, text) => {
+      await originalSubmit(agentName, text)
+      if (text === '/mcp' && agentName === 'famlr-main') {
         const readyPath = path.join(runtimeDirectory, 'famlr-main', 'mcp-ready.json')
         setTimeout(() => {
+          host.panes.get('famlr-main')!.state = 'idle'
           fs.writeFileSync(readyPath, '{"readyAt":"2026-12-02T00:00:00.000Z"}\n', 'utf8')
-        }, 40)
+        }, 30)
       }
-      return pane
+      if (text === '/mcp' && agentName.startsWith('worker-')) {
+        throw new Error('transient warmup error')
+      }
+    }
+
+    const sentKeys: Array<{ agentName: string, keys: string[] }> = []
+    const originalSendKeys = host.sendKeys.bind(host)
+    host.sendKeys = async (agentName, keys) => {
+      sentKeys.push({ agentName, keys })
+      await originalSendKeys(agentName, keys)
     }
 
     const trig = makeTrigger('trg_agy_ready_1', 'Check agy cold start', { threadId: 'oc_agy_ready' })
@@ -1913,9 +1924,12 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     await effects.drain()
 
     expect(fs.existsSync(path.join(runtimeDirectory, 'famlr-main', 'mcp-ready.json'))).toBe(true)
-    expect(host.submittedPrompts.some(p => p.agentName === 'famlr-main')).toBe(true)
+    expect(sentKeys).toContainEqual({ agentName: 'famlr-main', keys: ['Escape'] })
+    const mainPrompts = host.submittedPrompts.filter(p => p.agentName === 'famlr-main').map(p => p.text)
+    expect(mainPrompts[0]).toBe('/mcp')
+    expect(mainPrompts.some(text => text.includes('[FAMLR CANDIDATE]'))).toBe(true)
 
-    // Worker cold-start without marker exercises the timeout fallback cleanly without failing startTicket
+    // Worker cold-start with warmup error + missing marker exercises error isolation and timeout fallback cleanly
     const dec = engine.decide(trig.id, {
       kind: 'accept',
       driver: 'agy',

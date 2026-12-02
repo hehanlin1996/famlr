@@ -202,7 +202,47 @@ export class PaneLifecycle {
     projectRuntimeSkills({ cwd: this.opts.wikiDir, famlrHome, driverKind })
   }
 
-  private async waitForMcpReady(readyFile: string | undefined, agentName: string): Promise<void> {
+  private async sendMcpWarmupIfNeeded(
+    readyFile: string,
+    agentName: string,
+    warmupPrompt?: string,
+  ): Promise<boolean> {
+    if (warmupPrompt === undefined || warmupPrompt === '' || fs.existsSync(readyFile)) {
+      return false
+    }
+    try {
+      await this.opts.host.submitPrompt(agentName, warmupPrompt)
+      return true
+    }
+    catch (error) {
+      logStderr('session', 'mcp.warmup.failed', {
+        agentName,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return false
+    }
+  }
+
+  private async dismissMcpWarmupUi(agentName: string, shouldDismiss: boolean): Promise<void> {
+    if (!shouldDismiss) {
+      return
+    }
+    try {
+      await this.opts.host.sendKeys(agentName, ['Escape'])
+    }
+    catch (error) {
+      logStderr('session', 'mcp.warmup.dismiss_failed', {
+        agentName,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  private async waitForMcpReady(
+    readyFile: string | undefined,
+    agentName: string,
+    warmupPrompt?: string,
+  ): Promise<void> {
     if (readyFile === undefined || readyFile === '') {
       return
     }
@@ -212,14 +252,17 @@ export class PaneLifecycle {
     }
     const pollMs = this.opts.mcpReadyPollMs ?? 100
     const startedAt = Date.now()
+    const didWarmup = await this.sendMcpWarmupIfNeeded(readyFile, agentName, warmupPrompt)
     while (Date.now() - startedAt < timeoutMs) {
       if (fs.existsSync(readyFile)) {
+        await this.dismissMcpWarmupUi(agentName, didWarmup)
         await sleep(Math.min(200, pollMs * 2))
         logStderr('session', 'mcp.ready', { agentName, waitMs: Date.now() - startedAt })
         return
       }
       await sleep(pollMs)
     }
+    await this.dismissMcpWarmupUi(agentName, didWarmup)
     logStderr('session', 'mcp.ready.timeout', { agentName, timeoutMs })
   }
 
@@ -344,7 +387,7 @@ export class PaneLifecycle {
       title: MAIN_AGENT_NAME,
       displayAgent: 'Famlr Main',
     })
-    await this.waitForMcpReady(launch.mcpReadyFile, MAIN_AGENT_NAME)
+    await this.waitForMcpReady(launch.mcpReadyFile, MAIN_AGENT_NAME, launch.mcpWarmupPrompt)
   }
 
   async ensureWorkerPane(
@@ -401,7 +444,7 @@ export class PaneLifecycle {
       tokens: { ticket: ticket.id, driver: driverName },
     })
     if (shouldWaitMcp && !hasExistingPane) {
-      await this.waitForMcpReady(launch.mcpReadyFile, agentName)
+      await this.waitForMcpReady(launch.mcpReadyFile, agentName, launch.mcpWarmupPrompt)
     }
     return { ...pane, sessionId: pane.sessionId ?? sessionId, driverName }
   }
