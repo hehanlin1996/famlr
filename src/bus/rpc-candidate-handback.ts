@@ -1,4 +1,4 @@
-import type { DecisionOutcome, Reason } from '../core/index.ts'
+import type { DecisionOutcome, Reason, ReasonCode } from '../core/index.ts'
 import type { RpcRequest } from './protocol.ts'
 import type { BusRpcContext } from './rpc-handlers.ts'
 import { threadKey as toThreadKey } from '../core/index.ts'
@@ -36,14 +36,50 @@ function validateRouteDriver(context: BusRpcContext, driver: string | undefined)
   }
 }
 
+const VALID_REASON_CODES: ReadonlySet<ReasonCode> = new Set<ReasonCode>([
+  'filtered_empty',
+  'filtered_duplicate',
+  'filtered_non_owner',
+  'filtered_policy',
+  'filtered_quiet_hours',
+  'filtered_observe_only',
+  'filtered_scope',
+  'filtered_not_human',
+  'filtered_not_listed',
+  'filtered_no_mention',
+  'filtered_admission_ignored',
+  'inferred_cannot_reply',
+  'stop_not_explicit',
+  'no_rule_matched',
+  'policy_changed',
+  'matched_rule',
+  'direct_reply',
+  'accepted',
+  'would_accept',
+  'stopped',
+  'ignored',
+  'unavailable',
+  'followup_owner',
+  'context_only',
+  'handback',
+  'paused',
+  'timeout',
+  'other',
+])
+
+function toReasonCode(raw: string): ReasonCode {
+  return VALID_REASON_CODES.has(raw as ReasonCode) ? (raw as ReasonCode) : 'other'
+}
+
 function normalizeReasonItems(reasons: RawReasonInput[] | undefined): Reason[] | undefined {
   if (!reasons) {
     return undefined
   }
-  return reasons.map(({ message, detail, ...item }) => {
+  return reasons.map(({ code, message, detail, ruleId }) => {
     const resolvedDetail = detail ?? message
     return {
-      ...item,
+      code: toReasonCode(code),
+      ...(ruleId !== undefined && { ruleId }),
       ...(resolvedDetail !== undefined && { detail: resolvedDetail }),
     }
   })
