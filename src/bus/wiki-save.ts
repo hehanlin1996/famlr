@@ -1,7 +1,6 @@
 import type { RpcRequest } from './protocol.ts'
 import type { BusRpcContext } from './rpc-handlers.ts'
-import { Buffer } from 'node:buffer'
-import { spawn } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { HttpError } from './rpc-handlers.ts'
@@ -93,25 +92,12 @@ function resolveSafeWikiSaveTarget(
 async function execGit(
   cwd: string,
   arguments_: string[],
-): Promise<{ exitCode: number, stdout: string, stderr: string }> {
+): Promise<{ exitCode: number, stdout: string }> {
   return new Promise((resolve) => {
-    const child = spawn(GIT_BIN, arguments_, { cwd, stdio: ['ignore', 'pipe', 'pipe'] })
-    const stdoutChunks: Buffer[] = []
-    const stderrChunks: Buffer[] = []
-    child.stdout.on('data', (chunk: Buffer) => {
-      stdoutChunks.push(chunk)
-    })
-    child.stderr.on('data', (chunk: Buffer) => {
-      stderrChunks.push(chunk)
-    })
-    child.once('error', (error) => {
-      resolve({ exitCode: 1, stdout: '', stderr: error.message })
-    })
-    child.once('exit', (code) => {
+    execFile(GIT_BIN, arguments_, { cwd, encoding: 'utf8' }, (error, stdout) => {
       resolve({
-        exitCode: code ?? 1,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        exitCode: error ? 1 : 0,
+        stdout,
       })
     })
   })
