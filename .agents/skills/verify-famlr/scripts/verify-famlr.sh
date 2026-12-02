@@ -121,6 +121,23 @@ cmd_launch() {
   mkdir -p "$FAMLR_HOME" "$VERIFY_BIN" "$EVIDENCE_DIR"
   ln -sf "$cli_entry" "$VERIFY_BIN/famlr"
   ln -sf "$mcp_entry" "$VERIFY_BIN/famlr-mcp"
+  if ! command -v herdr >/dev/null 2>&1; then
+    cat >"$VERIFY_BIN/herdr" <<'SHIM'
+#!/usr/bin/env sh
+case "$*" in
+  *--version*|*-V*|version*) echo "herdr 0.9.5"; exit 0 ;;
+  *"pane list"*) printf '{"panes":[{"pane_id":"%%0","title":"famlr-main","agent_name":"famlr-main","state":"idle","kind":"claude"}]}
+'; exit 0 ;;
+  *"pane read"*) printf '{"text":"famlr-main session ready\n"}
+'; exit 0 ;;
+  *"pane send-text"*|*"pane send-keys"*) exit 0 ;;
+  *"--json"*) echo "[]"; exit 0 ;;
+  *"session list"*|*"agent list"*|*"session stop"*|*"session delete"*) exit 0 ;;
+  *) exit 1 ;;
+esac
+SHIM
+    chmod +x "$VERIFY_BIN/herdr"
+  fi
   export PATH="$VERIFY_BIN:$PATH"
 
   local env_file="$FAMLR_HOME/verify.env"
@@ -332,7 +349,18 @@ cmd_smoke_l1() {
       throw new Error("Unexpected famlr-mcp --home output: stdout=" + adminRes.stdout + " stderr=" + adminRes.stderr);
     }
 
-    const execRes = await callMcp(["--home", famlrHome], { FAMLR_ROLE: "executor", FAMLR_TICKET_ID: "ticket-pin-1" }, [
+    const busAuth = JSON.parse(fs.readFileSync(`${famlrHome}/runtime/bus-auth.json`, "utf8"));
+    const noTokenExecRes = await callMcp(["--home", famlrHome], { FAMLR_ROLE: "executor", FAMLR_TICKET_ID: "ticket-pin-1" }, [
+      { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "verify-famlr", version: "1.0.0" } } },
+      { jsonrpc: "2.0", id: 2, method: "notifications/initialized", params: {} },
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "famlr_complete", arguments: { ticketId: "ticket-pin-1", outcome: "ready", summary: "no-token" } } },
+    ]);
+    const noTokenLines = noTokenExecRes.stdout.trim().split("\n").map(l => JSON.parse(l));
+    if (!noTokenLines.find(m => m.id === 3)?.result?.isError) {
+      throw new Error("Expected executor without FAMLR_BUS_TOKEN to refuse runtime/bus.token fallback: " + noTokenExecRes.stdout);
+    }
+
+    const execRes = await callMcp(["--home", famlrHome], { FAMLR_ROLE: "executor", FAMLR_TICKET_ID: "ticket-pin-1", FAMLR_BUS_TOKEN: busAuth.executor }, [
       { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "verify-famlr", version: "1.0.0" } } },
       { jsonrpc: "2.0", id: 2, method: "notifications/initialized", params: {} },
       { jsonrpc: "2.0", id: 3, method: "tools/list", params: {} },
@@ -778,7 +806,7 @@ cmd_smoke_web() {
 cmd_smoke_web_browser() {
   assert_isolated
   local detected_chrome=""
-  if detected_chrome="$(resolve_chrome_bin)"; then
+  if [[ -z "${CHROME_BIN:-}" ]] && detected_chrome="$(resolve_chrome_bin)"; then
     export CHROME_BIN="$detected_chrome"
   fi
   python3 -c "import playwright" 2>/dev/null || {
@@ -895,7 +923,7 @@ cmd_smoke_web_browser() {
 cmd_smoke_web_mobile() {
   assert_isolated
   local detected_chrome=""
-  if detected_chrome="$(resolve_chrome_bin)"; then
+  if [[ -z "${CHROME_BIN:-}" ]] && detected_chrome="$(resolve_chrome_bin)"; then
     export CHROME_BIN="$detected_chrome"
   fi
   python3 -c "import playwright" 2>/dev/null || {
