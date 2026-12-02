@@ -58,42 +58,22 @@ function readGlobalAgySettings(): Record<string, unknown> {
   }
 }
 
-function readMcpServersFromFile(mcpConfigPath: string): Record<string, unknown> {
-  const raw = JSON.parse(fs.readFileSync(mcpConfigPath, 'utf8')) as unknown
-  return asPlainRecord(asPlainRecord(raw).mcpServers)
-}
-
 function buildAgySettings(options: {
   cwd: string
-  mcpConfigPath: string
   model?: string
-  isAutonomous: boolean
 }): Record<string, unknown> {
   const baseSettings = readGlobalAgySettings()
   const existingTrusted = Array.isArray(baseSettings.trustedWorkspaces)
     ? baseSettings.trustedWorkspaces.filter((item): item is string => typeof item === 'string')
     : []
-  const existingMcpServers = asPlainRecord(baseSettings.mcpServers)
-  const famlrMcpServers = readMcpServersFromFile(options.mcpConfigPath)
   const nextSettings: Record<string, unknown> = {
     ...baseSettings,
     trustedWorkspaces: [...new Set([...existingTrusted, ...resolveTrustedPaths(options.cwd)])],
-    mcpServers: {
-      ...existingMcpServers,
-      ...famlrMcpServers,
-    },
   }
-  if (options.isAutonomous) {
-    const existingSecurity = asPlainRecord(baseSettings.security)
-    const existingFolderTrust = asPlainRecord(existingSecurity.folderTrust)
-    nextSettings.security = {
-      ...existingSecurity,
-      folderTrust: {
-        ...existingFolderTrust,
-        enabled: false,
-      },
-    }
-  }
+  // `agy --settings` rejects unknown top-level keys such as `mcpServers` and `security` (Gemini CLI only);
+  // workspace trust is enforced via `trustedWorkspaces`, and MCP servers load via `.agents/plugins/famlr/mcp_config.json`.
+  delete nextSettings.mcpServers
+  delete nextSettings.security
   if (options.model !== undefined && options.model !== '') {
     nextSettings.model = options.model
     if (!options.model.toLowerCase().includes('orchestrator')) {
@@ -104,7 +84,7 @@ function buildAgySettings(options: {
 }
 
 /**
- * Generates launch specs, `agy-settings.json` (including `mcpServers.famlr`), and workspace plugin
+ * Generates launch specs, `agy-settings.json` (`trustedWorkspaces`, `model`), and workspace plugin
  * bundle (`mcp_config.json`, `hooks.json`, and `rules/AGENTS.md`) for Antigravity CLI (`agy`).
  */
 export class AgyDriver implements AgentDriver {
@@ -131,9 +111,7 @@ export class AgyDriver implements AgentDriver {
     const settingsPath = path.join(context.runtimeDir, 'agy-settings.json')
     const settingsPayload = buildAgySettings({
       cwd: context.cwd,
-      mcpConfigPath,
       model: context.model,
-      isAutonomous,
     })
     fs.writeFileSync(settingsPath, `${JSON.stringify(settingsPayload, null, 2)}\n`, 'utf8')
     writeAgyPluginBundle({

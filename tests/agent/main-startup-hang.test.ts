@@ -10,6 +10,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { createBuiltinDrivers, DRIVER_KINDS } from '../../src/agent/driver.ts'
 import { SessionManager } from '../../src/agent/session/index.ts'
 import { HerdrHost, TmuxHost } from '../../src/agent/terminal-host.ts'
+import { defaultExecCommand } from '../../src/agent/terminal/types.ts'
 import { buildPolicyView, Engine } from '../../src/core/index.ts'
 import { sleep } from '../../src/shared/runtime.ts'
 import { DurableOutbox, EffectsQueue, openSqliteStore, PolicyConfigSchema } from '../../src/store/index.ts'
@@ -55,7 +56,7 @@ function makeTemporaryDirectory(): string {
 afterEach(() => {
   for (const session of liveTmuxSessions.splice(0)) {
     try {
-      execFileSync(TMUX_BIN_PATH, ['kill-session', '-t', session], { stdio: 'ignore' })
+      execFileSync(TMUX_BIN_PATH, ['-L', session, 'kill-server'], { stdio: 'ignore' })
     }
     catch {
       // ignore if already stopped
@@ -306,9 +307,14 @@ function assertDriverNonInteractiveFlags(
     case 'agy': {
       const settingsPath = path.join(paths.runtimeDirectory, 'agy-settings.json')
       const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as {
-        security?: { folderTrust?: { enabled?: boolean } }
+        trustedWorkspaces?: string[]
+        security?: unknown
+        mcpServers?: unknown
       }
-      expect(settings.security?.folderTrust?.enabled).toBe(false)
+      expect(settings.trustedWorkspaces).toContain(paths.wikiDirectory)
+      expect(settings.trustedWorkspaces).toContain(fs.realpathSync(paths.wikiDirectory))
+      expect(settings.security).toBeUndefined()
+      expect(settings.mcpServers).toBeUndefined()
       break
     }
     case 'pi': {
@@ -661,7 +667,9 @@ describe('main agent startup hang reproduction across all 6 drivers', () => {
     }
 
     const previousPath = process.env.PATH ?? ''
+    const previousZdotdir = process.env.ZDOTDIR
     process.env.PATH = `${binDirectory}${path.delimiter}${previousPath}`
+    process.env.ZDOTDIR = baseDirectory
     try {
       for (const kind of DRIVER_KINDS) {
         const sessionName = `famlr-live-${kind}-${process.pid}-${Date.now()}`
@@ -685,6 +693,7 @@ describe('main agent startup hang reproduction across all 6 drivers', () => {
           sessionName,
           defaultCwd: homeDirectory,
           quiescenceMs: 300,
+          exec: async (command, arguments_, options) => defaultExecCommand(command, ['-L', sessionName, ...arguments_], options),
         })
 
         let manager!: SessionManager
@@ -740,6 +749,12 @@ describe('main agent startup hang reproduction across all 6 drivers', () => {
     }
     finally {
       process.env.PATH = previousPath
+      if (previousZdotdir === undefined) {
+        delete process.env.ZDOTDIR
+      }
+      else {
+        process.env.ZDOTDIR = previousZdotdir
+      }
     }
   }, 30_000)
 })
