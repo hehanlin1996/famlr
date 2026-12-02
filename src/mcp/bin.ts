@@ -6,7 +6,7 @@ import { createMcpTools } from './tools.ts'
 
 const { famlrHome, socketPath, role, ticketId, mcpReadyFile } = resolveMcpConnectionOptions()
 
-const client = new BusClient(socketPath, { famlrHome })
+const client = new BusClient(socketPath, { famlrHome, clientOrigin: 'mcp' })
 const tools = createMcpTools({ client, role, ticketId })
 const server = new McpServer({
   tools,

@@ -1,7 +1,9 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { Engine, Goal, PolicyView, Trigger } from '../core/index.ts'
+import type { ChannelReference, Goal, PolicyView, Trigger } from '../core/index.ts'
 import type { DurableOutbox, PolicyConfig, SourceRecord, SqliteStore } from '../store/index.ts'
-import type { BusAuthRole, BusRpcContext } from './rpc-handlers.ts'
+import type { ContextCommandRunner } from './fetch-context.ts'
+import type { PendingSourceApproval } from './rpc-approvals.ts'
+import type { BusAuthRole, BusRpcContext, BusRpcEngine } from './rpc-handlers.ts'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
@@ -10,6 +12,7 @@ import { ZodError } from 'zod'
 import { buildPolicyView, DomainError, key, threadKey } from '../core/index.ts'
 import { isBusHttpRouteAllowed } from '../shared/permissions.ts'
 import { PolicyConfigSchema } from '../store/index.ts'
+import { BUS_ORIGIN_HEADER_NAME } from './client.ts'
 import {
   CursorPutRequestSchema,
   OutboxClaimRequestSchema,
@@ -25,6 +28,7 @@ import {
   readJsonBody,
   sendJson,
 } from './rpc-handlers.ts'
+import { createWikiSaveQueue } from './wiki-save.ts'
 
 export interface BusAuthTokens {
   admin: string
@@ -34,7 +38,11 @@ export interface BusAuthTokens {
 export interface BusServerOptions {
   store: SqliteStore
   outbox: DurableOutbox
-  engine: Engine
+  engine: BusRpcEngine
+  famlrHome?: string
+  wikiDir?: string
+  resolveAlertChannel?: () => ChannelReference | undefined
+  execContextCommand?: ContextCommandRunner
   policyView?: () => PolicyView
   validateRouteDriver?: (driver: string | undefined, policy: PolicyConfig) => string | undefined
   ensureGoalWikiFile?: (goal: Goal) => void
@@ -46,7 +54,21 @@ export interface BusServerOptions {
   onPluginPanels?: () => Promise<unknown> | unknown
 }
 
+const NOT_FOUND_DOMAIN_CODES: ReadonlySet<string> = new Set([
+  'unknownTrigger',
+  'unknownTicket',
+  'unknownInput',
+])
+const NOT_FOUND_ERROR_CODE = 'notFound'
+const UNAUTHORIZED_ERROR_CODE = 'unauthorized'
+
 function noop(): void {}
+
+function isMcpOriginRequest(request: IncomingMessage): boolean {
+  const header = request.headers[BUS_ORIGIN_HEADER_NAME]
+  const raw = Array.isArray(header) ? header[0] : header
+  return typeof raw === 'string' && raw.trim().toLowerCase() === 'mcp'
+}
 
 /**
  * Local Unix-socket HTTP JSON bus server exposing trigger intake, source cursors,
@@ -55,6 +77,8 @@ function noop(): void {}
 export class BusServer {
   private readonly options: BusServerOptions
   private readonly server: http.Server
+  private readonly pendingApprovals = new Map<string, PendingSourceApproval>()
+  private readonly enqueueWikiTask = createWikiSaveQueue()
   private socketPath?: string
 
   constructor(options: BusServerOptions) {
@@ -183,7 +207,7 @@ export class BusServer {
     const method = request.method ?? 'GET'
     const source = this.options.store.sources.get(sourceId)
     if (!source) {
-      throw new HttpError(404, 'notFound', `Unknown source: ${sourceId}`)
+      throw new HttpError(404, NOT_FOUND_ERROR_CODE, `Unknown source: ${sourceId}`)
     }
     if (method === 'GET') {
       sendJson(response, 200, { cursor: source.cursor ?? null })
@@ -208,17 +232,24 @@ export class BusServer {
     const outcome = OutboxOutcomeSchema.parse(await readJsonBody(request))
     const existing = this.options.outbox.status(id)
     if (!existing) {
-      throw new HttpError(404, 'notFound', `Unknown outbox message: ${id}`)
+      throw new HttpError(404, NOT_FOUND_ERROR_CODE, `Unknown outbox message: ${id}`)
     }
     this.options.outbox.settle(id, outcome)
     sendJson(response, 200, { ok: true })
   }
 
-  private createRpcContext(): BusRpcContext {
+  private createRpcContext(isMcpOrigin: boolean): BusRpcContext {
     return {
       store: this.options.store,
       outbox: this.options.outbox,
       engine: this.options.engine,
+      famlrHome: this.options.famlrHome,
+      wikiDir: this.options.wikiDir,
+      isMcpOrigin,
+      pendingApprovals: this.pendingApprovals,
+      enqueueWikiTask: this.enqueueWikiTask,
+      resolveAlertChannel: this.options.resolveAlertChannel,
+      execContextCommand: this.options.execContextCommand,
       resolvePolicyView: () => this.resolvePolicyView(),
       validateRouteDriver: this.options.validateRouteDriver,
       ensureGoalWikiFile: this.options.ensureGoalWikiFile,
@@ -241,7 +272,7 @@ export class BusServer {
       return
     }
     if (error instanceof DomainError) {
-      const status = error.code === 'unknownTrigger' || error.code === 'unknownTicket' ? 404 : 409
+      const status = NOT_FOUND_DOMAIN_CODES.has(error.code) ? 404 : 409
       sendJson(response, status, { error: { code: error.code, message: error.message } })
       return
     }
@@ -257,7 +288,7 @@ export class BusServer {
     const match = typeof header === 'string' ? /^Bearer\s+(\S+)$/i.exec(header.trim()) : null
     const token = match?.[1]
     if (token === undefined || token === '') {
-      throw new HttpError(401, 'unauthorized', 'Missing or invalid bearer token')
+      throw new HttpError(401, UNAUTHORIZED_ERROR_CODE, 'Missing or invalid bearer token')
     }
     if (isTokenMatch(token, authTokens.admin)) {
       return 'admin'
@@ -265,7 +296,7 @@ export class BusServer {
     if (isTokenMatch(token, authTokens.executor)) {
       return 'executor'
     }
-    throw new HttpError(401, 'unauthorized', 'Invalid bearer token')
+    throw new HttpError(401, UNAUTHORIZED_ERROR_CODE, 'Invalid bearer token')
   }
 
   private assertRouteAllowed(authRole: BusAuthRole, method: string, pathname: string): void {
@@ -296,7 +327,8 @@ export class BusServer {
       if (authRole === 'executor' && !isExecutorAllowedRpc(rpcRequest)) {
         throw new HttpError(403, 'forbidden', `Executor token is not authorized for RPC method "${rpcRequest.method}"`)
       }
-      sendJson(response, 200, await dispatchBusRpc(this.createRpcContext(), rpcRequest))
+      const rpcContext = this.createRpcContext(isMcpOriginRequest(request))
+      sendJson(response, 200, await dispatchBusRpc(rpcContext, rpcRequest))
       return true
     }
     const settleMatch = /^\/v1\/outbox\/([^/]+)\/settle$/.exec(pathname)
@@ -325,7 +357,7 @@ export class BusServer {
         return
       }
 
-      throw new HttpError(404, 'notFound', `Route not found: ${method} ${pathname}`)
+      throw new HttpError(404, NOT_FOUND_ERROR_CODE, `Route not found: ${method} ${pathname}`)
     }
     catch (error) {
       this.sendError(response, error)
