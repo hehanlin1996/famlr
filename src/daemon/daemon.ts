@@ -168,7 +168,7 @@ export class FamlrDaemon {
       mainBusToken: this.authTokens?.admin,
       executorBusToken: this.authTokens?.executor,
       detectInstalledDrivers: this.opts.detectInstalledDrivers,
-      mcpReadyTimeoutMs: this.opts.mcpReadyTimeoutMs ?? (this.opts.host ? 0 : 20_000),
+      mcpReadyTimeoutMs: this.opts.mcpReadyTimeoutMs ?? (this.opts.host ? 0 : 15_000),
       blockedAlertChannel: this.opts.blockedAlertChannel
         ?? (() => resolveDefaultBlockedAlertChannel(arguments_.store, arguments_.getPolicy, this._famlrConfig)),
     })

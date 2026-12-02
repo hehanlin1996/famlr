@@ -150,6 +150,7 @@ export class AgyDriver implements AgentDriver {
       promptPath,
       hooksPath,
       mcpReadyFile,
+      mcpWarmupPrompt: '/mcp',
     }
   }
 }
