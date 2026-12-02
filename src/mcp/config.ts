@@ -1,3 +1,5 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import process from 'node:process'
 import { resolveFamlrHome, resolveSocketPath } from '../shared/runtime.ts'
 
@@ -26,6 +28,7 @@ export interface McpConnectionOptions {
   socketPath: string
   role?: string
   ticketId?: string
+  mcpReadyFile?: string
 }
 
 export function resolveMcpConnectionOptions(
@@ -36,10 +39,27 @@ export function resolveMcpConnectionOptions(
   const socketPath = resolveSocketPath(famlrHome, readCliFlagValue(argv, '--socket'), environment)
   const role = readCliFlagValue(argv, '--role') ?? readEnvironmentOption(environment, 'FAMLR_ROLE')
   const ticketId = readCliFlagValue(argv, '--ticket-id') ?? readEnvironmentOption(environment, 'FAMLR_TICKET_ID')
+  const mcpReadyFile = readCliFlagValue(argv, '--ready-file') ?? readEnvironmentOption(environment, 'FAMLR_MCP_READY_FILE')
   return {
     famlrHome,
     socketPath,
     ...(role !== undefined && { role }),
     ...(ticketId !== undefined && { ticketId }),
+    ...(mcpReadyFile !== undefined && { mcpReadyFile }),
   }
+}
+
+/**
+ * Writes a ready marker file after MCP tool discovery completes so cold-starting agents can wait deterministically.
+ */
+export function writeMcpReadyMarker(readyFilePath?: string): void {
+  if (readyFilePath === undefined || readyFilePath === '') {
+    return
+  }
+  fs.mkdirSync(path.dirname(readyFilePath), { recursive: true })
+  fs.writeFileSync(
+    readyFilePath,
+    `${JSON.stringify({ readyAt: new Date().toISOString(), pid: process.pid })}\n`,
+    'utf8',
+  )
 }

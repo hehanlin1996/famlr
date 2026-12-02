@@ -74,6 +74,7 @@ export interface FamlrDaemonOptions {
   famlrBin?: string
   authTokens?: BusAuthTokens
   detectInstalledDrivers?: () => ReadonlySet<DriverKind>
+  mcpReadyTimeoutMs?: number
   blockedAlertChannel?: () => ChannelReference | undefined
   onDomainEvent?: (event: DomainEvent) => void
   onFatalError?: (error: unknown) => void
@@ -167,6 +168,7 @@ export class FamlrDaemon {
       mainBusToken: this.authTokens?.admin,
       executorBusToken: this.authTokens?.executor,
       detectInstalledDrivers: this.opts.detectInstalledDrivers,
+      mcpReadyTimeoutMs: this.opts.mcpReadyTimeoutMs ?? (this.opts.host ? 0 : 20_000),
       blockedAlertChannel: this.opts.blockedAlertChannel
         ?? (() => resolveDefaultBlockedAlertChannel(arguments_.store, arguments_.getPolicy, this._famlrConfig)),
     })

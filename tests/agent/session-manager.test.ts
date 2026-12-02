@@ -205,6 +205,8 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
   function createHarness(options?: {
     detectInstalledDrivers?: () => ReadonlySet<DriverKind>
     drivers?: Record<DriverKind, AgentDriver>
+    mcpReadyTimeoutMs?: number
+    mcpReadyPollMs?: number
   }) {
     const managerReference: { current?: SessionManager } = {}
     const lazyAssessor = {
@@ -243,6 +245,8 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       now: () => new Date(nowMs).toISOString(),
       blockedAlertChannel: () => ownerChannel,
       detectInstalledDrivers: options?.detectInstalledDrivers,
+      mcpReadyTimeoutMs: options?.mcpReadyTimeoutMs,
+      mcpReadyPollMs: options?.mcpReadyPollMs,
     })
     managerReference.current = manager
 
@@ -894,9 +898,12 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(agySettings.mcpServers).toBeUndefined()
     expect(agySettings.security).toBeUndefined()
     const pluginMcp = JSON.parse(fs.readFileSync(path.join(pluginDirectory, 'mcp_config.json'), 'utf8')) as {
-      mcpServers?: { famlr?: { command?: string } }
+      mcpServers?: { famlr?: { command?: string, env?: Record<string, string> } }
     }
     expect(pluginMcp.mcpServers?.famlr?.command).toBe(process.execPath)
+    const expectedReadyFile = path.join(runtimeDirectory, 'agy-main', 'mcp-ready.json')
+    expect(fresh.mcpReadyFile).toBe(expectedReadyFile)
+    expect(pluginMcp.mcpServers?.famlr?.env?.FAMLR_MCP_READY_FILE).toBe(expectedReadyFile)
 
     const fastLaunch = agy.prepareLaunch({
       agentName: 'famlr-main',
@@ -1874,5 +1881,48 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     const resumedSpec = host.specs.get(workerName)!
     expect(resumedSpec.kind).toBe('codex')
     expect(resumedSpec.args.slice(0, 2)).toEqual(['resume', 'codex-real-thread-id'])
+  })
+
+  it('waits for cold-start Agy MCP ready marker on main and worker panes and logs timeout fallback', async () => {
+    policy = {
+      ...policy,
+      defaultMainDriver: 'agy',
+      defaultExecutorDriver: 'agy',
+    }
+    const { engine } = createHarness({
+      mcpReadyTimeoutMs: 250,
+      mcpReadyPollMs: 25,
+    })
+
+    const originalEnsure = host.ensureAgentPane.bind(host)
+    host.ensureAgentPane = async (spec) => {
+      const pane = await originalEnsure(spec)
+      if (spec.agentName === 'famlr-main') {
+        const readyPath = path.join(runtimeDirectory, 'famlr-main', 'mcp-ready.json')
+        setTimeout(() => {
+          fs.writeFileSync(readyPath, '{"readyAt":"2026-12-02T00:00:00.000Z"}\n', 'utf8')
+        }, 40)
+      }
+      return pane
+    }
+
+    const trig = makeTrigger('trg_agy_ready_1', 'Check agy cold start', { threadId: 'oc_agy_ready' })
+    engine.receive(trig)
+    nowMs += 100
+    engine.evaluateDue()
+    await effects.drain()
+
+    expect(fs.existsSync(path.join(runtimeDirectory, 'famlr-main', 'mcp-ready.json'))).toBe(true)
+    expect(host.submittedPrompts.some(p => p.agentName === 'famlr-main')).toBe(true)
+
+    // Worker cold-start without marker exercises the timeout fallback cleanly without failing startTicket
+    const dec = engine.decide(trig.id, {
+      kind: 'accept',
+      driver: 'agy',
+      title: 'Agy worker timeout test',
+      scope: 'Check worker cold start timeout',
+    })
+    await effects.drain()
+    expect(host.panes.has(`worker-${dec.ticketId!}`)).toBe(true)
   })
 })
