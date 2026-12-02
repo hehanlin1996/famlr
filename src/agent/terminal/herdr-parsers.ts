@@ -2,7 +2,7 @@ import type { DriverKind } from '../drivers/index.ts'
 import type { AgentPaneState, EnsureAgentPaneSpec, PaneInfo, PaneMetadata } from './types.ts'
 import { AgentPaneStateValue } from '../../shared/constants.ts'
 import { asString } from '../../shared/json.ts'
-import { isInteractiveStartupGate } from './startup-gates.ts'
+import { extractStartupGateKey, isInteractiveStartupGate } from './startup-gates.ts'
 import { normalizePaneState } from './types.ts'
 
 const PROMPT_MARKER_PATTERN = /(?:^|\n)[^\n]*[>$❯#%]\s*$/
@@ -165,4 +165,41 @@ export function findMatchingWorkspaceId(stdout: string, workspaceLabel: string):
   const workspaces = extractRecordArray(parseJsonSafe(stdout), 'workspaces')
   const match = workspaces.find(w => w.label === workspaceLabel) ?? workspaces[0]
   return asString(match?.workspace_id ?? match?.id)
+}
+
+const MANAGED_PANE_BOOT_WAIT_MS = 3000
+const MANAGED_PANE_BOOT_POLL_MS = 200
+const MANAGED_PANE_SUBMIT_DELAY_MS = 150
+
+export interface ManagedPaneTimings {
+  bootWaitMs: number
+  bootPollMs: number
+  submitDelayMs: number
+}
+
+export function resolveManagedPaneTimings(
+  hasCustomExec: boolean,
+  overrides?: Partial<ManagedPaneTimings>,
+): ManagedPaneTimings {
+  const defaultBootWaitMs = hasCustomExec ? 0 : MANAGED_PANE_BOOT_WAIT_MS
+  const defaultSubmitDelayMs = hasCustomExec ? 0 : MANAGED_PANE_SUBMIT_DELAY_MS
+  return {
+    bootWaitMs: overrides?.bootWaitMs ?? defaultBootWaitMs,
+    bootPollMs: overrides?.bootPollMs ?? MANAGED_PANE_BOOT_POLL_MS,
+    submitDelayMs: overrides?.submitDelayMs ?? defaultSubmitDelayMs,
+  }
+}
+
+export function isManagedPaneBooted(text: string, baseline: string): boolean {
+  const trimmed = text.trim()
+  if (!trimmed) {
+    return false
+  }
+  if (extractStartupGateKey(text) !== undefined) {
+    return true
+  }
+  if (trimmed !== baseline) {
+    return true
+  }
+  return trimmed.split('\n').filter(line => line.trim().length > 0).length >= 2
 }

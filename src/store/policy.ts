@@ -124,18 +124,35 @@ function mergePerKeyRecord(currentMap: unknown, incomingMap: unknown): unknown {
   return merged
 }
 
+function shouldClearStaleModel(
+  current: PolicyConfig,
+  patch: Record<string, unknown>,
+  keys: readonly ['defaultMainDriver' | 'defaultExecutorDriver', 'defaultMainModel' | 'defaultExecutorModel'],
+): boolean {
+  const [driverKey, modelKey] = keys
+  const nextDriver = patch[driverKey]
+  return nextDriver !== undefined && nextDriver !== current[driverKey] && !Object.hasOwn(patch, modelKey)
+}
+
 /**
  * Merges a partial policy patch into an existing PolicyConfig and validates the result.
  */
 export function mergePolicyConfig(current: PolicyConfig, patch: Record<string, unknown>): PolicyConfig {
   const sourcePolicies = mergePerKeyRecord(current.sourcePolicies, patch.sourcePolicies)
   const executorDrivers = mergePerKeyRecord(current.executorDrivers, patch.executorDrivers)
-  return PolicyConfigSchema.parse({
+  const merged: Record<string, unknown> = {
     ...current,
     ...patch,
     sourcePolicies,
     ...(executorDrivers !== undefined && { executorDrivers }),
-  })
+  }
+  if (shouldClearStaleModel(current, patch, ['defaultMainDriver', 'defaultMainModel'])) {
+    delete merged.defaultMainModel
+  }
+  if (shouldClearStaleModel(current, patch, ['defaultExecutorDriver', 'defaultExecutorModel'])) {
+    delete merged.defaultExecutorModel
+  }
+  return PolicyConfigSchema.parse(merged)
 }
 
 export const SourceHealthSchema = z.object({

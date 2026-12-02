@@ -161,4 +161,40 @@ describe('core primitives, followupOwners, ticketStage, and MemoryRepositories',
     expect(() => mergePolicyConfig(initial, { executorDrivers: { codex: null } })).toThrow(ZodError)
     expect(() => mergePolicyConfig(initial, { sourcePolicies: ['invalid'] })).toThrow(ZodError)
   })
+
+  it('clears stale defaultMainModel and defaultExecutorModel when switching drivers without specifying a new model', () => {
+    const initial = PolicyConfigSchema.parse({
+      defaultMainDriver: 'agy',
+      defaultMainModel: 'gemini-4-hydrogen-medium',
+      defaultExecutorDriver: 'codex',
+      defaultExecutorModel: 'o3',
+    })
+
+    // Unrelated patch keeps existing models
+    const sameDrivers = mergePolicyConfig(initial, { maxWorkers: 5 })
+    expect(sameDrivers.defaultMainModel).toBe('gemini-4-hydrogen-medium')
+    expect(sameDrivers.defaultExecutorModel).toBe('o3')
+
+    // Switching drivers without explicit model clears the stale model
+    const switchedImplicit = mergePolicyConfig(initial, {
+      defaultMainDriver: 'traex',
+      defaultExecutorDriver: 'traex',
+    })
+    expect(switchedImplicit.defaultMainDriver).toBe('traex')
+    expect(switchedImplicit.defaultMainModel).toBeUndefined()
+    expect(switchedImplicit.defaultExecutorDriver).toBe('traex')
+    expect(switchedImplicit.defaultExecutorModel).toBeUndefined()
+
+    // Switching drivers with explicit model applies the new model
+    const switchedExplicit = mergePolicyConfig(initial, {
+      defaultMainDriver: 'codex',
+      defaultMainModel: 'gpt-5',
+      defaultExecutorDriver: 'agy',
+      defaultExecutorModel: 'gemini-2.5-pro',
+    })
+    expect(switchedExplicit.defaultMainDriver).toBe('codex')
+    expect(switchedExplicit.defaultMainModel).toBe('gpt-5')
+    expect(switchedExplicit.defaultExecutorDriver).toBe('agy')
+    expect(switchedExplicit.defaultExecutorModel).toBe('gemini-2.5-pro')
+  })
 })

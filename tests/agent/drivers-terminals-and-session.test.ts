@@ -468,7 +468,7 @@ describe('e2E: agent drivers & helpers', () => {
     expect(dshSpec.env.DSH_SYSTEM_PROMPT_FILE).toBe(dshSpec.promptPath)
 
     const dshAuto = drivers.dsh.prepareLaunch(makeLaunchContext())
-    expect(dshAuto.args).toEqual(['--profile', 'headless', '--approval-policy', 'never'])
+    expect(dshAuto.args).toEqual(['--profile', 'tui', '--approval-policy', 'never'])
 
     // Exercise default/no-resume/no-model/no-git branches across drivers
     const agyNoGit = drivers.agy.prepareLaunch(makeLaunchContext({ autonomous: true }))
