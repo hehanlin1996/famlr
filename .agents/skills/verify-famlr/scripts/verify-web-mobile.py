@@ -285,6 +285,7 @@ def verify_mobile_chat_e2e(page: Page, out_dir: Path) -> dict:
     chat.locator(".msg-u", has_text=ping_1).wait_for(state="visible", timeout=5000)
     reply_1 = chat.locator(".msg-a", has_text=f"Stub reply: {ping_1}")
     reply_1.wait_for(state="visible", timeout=10000)
+    reply_1.locator('a[href="https://example.com"]').wait_for(state="visible", timeout=10000)
 
     # Verify Markdown elements & XSS protection
     for selector in ["h3", "strong", "em", "code", "pre code", "ul li", "blockquote", "table", 'a[href="https://example.com"]']:

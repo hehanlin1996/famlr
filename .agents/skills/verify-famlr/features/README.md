@@ -38,10 +38,10 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 ## Features
 
-- [Init, Daemon, and MCP](./init-daemon-mcp.md) covers isolated `init` (`USER.md` `## Repositories`, `wiki/goals/`), `daemon` lifecycle & attachment pruning, all 8 `famlr-mcp` tools, and `trace`/`logs`.
+- [Init, Daemon, and MCP](./init-daemon-mcp.md) covers isolated `init` (`USER.md` `## Repositories`, `wiki/wiki/goals/`), `daemon` lifecycle & attachment pruning, all 9 `famlr-mcp` tools, and `trace`/`logs`.
 - [Direct Chat and Wiki](./direct-chat-and-wiki.md) covers `famlr send` direct replies, `wiki/USER.md` persistence, `## Wiki Index`, and zero-ticket guarantee.
 - [Ticket, Worker, and Drivers](./ticket-worker-and-drivers.md) covers background `Ticket` creation, mid-turn follow-up queueing and delivery, non-blocking concurrent chat, worker isolation, repo/worktree rules, and `v0.4` driver routing/observability.
 - [Restart Recovery and Policy Gates](./restart-recovery-and-policy-gates.md) covers `daemon restart` reconciliation, stale `famlr-main` recycling on policy change, attachment retention pruning, and `policy pause/resume/rollback` gating.
 - [Sources, Cron, and Feishu](./sources-cron-and-feishu.md) covers `sources` management, `cron` (`probeCommand`, `proactive-heartbeat`, `memory-upkeep` pruning), `telemetry` watchdog (`smoke-v06`), L3a automated `source-feishu` text & `<20MB`/`>=20MB` media smoke, and L3b manual checklist.
 - [Goals and Proactive Tracking](./goals-and-proactive-tracking.md) covers `famlr_goal`, `famlr goals` CLI, atomic cascade closeout, `probeCommand` 0-token gating, `silent` reports, `waiting` wakeups, and `cooldownUntil` / 3-failure auto-pause.
-- [Web Dashboard](./web-dashboard.md) covers `famlr web` HTTP/SSE server, `zh-CN`/`en` UI, Board/Inbox/Goals/Chat (`bindThread: false`, multiline input, streaming Markdown)/Terminals (Herdr SSE + read-only lock)/Wiki/Control/Logs views, and `smoke-web` / `smoke-web-browser` / `smoke-web-mobile`.
+- [Web Dashboard](./web-dashboard.md) covers `famlr web` HTTP/SSE server (auth token, CSRF/Host/415 guards, Zod `WEB_ROUTES` contracts), `zh-CN`/`en` UI, Board/Inbox/Goals/Chat (`bindThread: false`, multiline input, streaming Markdown)/Host Sessions (`herdr`/`tmux` SSE + read-only lock + themes)/Wiki/Control/Logs views, and `smoke-web` / `smoke-web-browser` / `smoke-web-mobile`.

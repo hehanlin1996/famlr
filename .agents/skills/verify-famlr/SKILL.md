@@ -76,7 +76,7 @@ Read [`features/README.md`](./features/README.md) first, then follow the matchin
   ```bash
   .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web --env /tmp/famlr-verify-<runId>/verify.env
   ```
-  Launches `famlr --home "$FAMLR_HOME" web` on an ephemeral port and verifies static assets, `/api/overview`, SSE `/api/events`, `/api/goals`, `/api/policy` + rollback, `/api/sources` toggle, `/api/wiki/file` + Git commit + traversal `400` rejection, `/api/logs`, and paused `POST /api/chat` (`wait: false`).
+  Launches `famlr --home "$FAMLR_HOME" web` on a probed free localhost port and verifies static assets, `/api/overview`, SSE `/api/events`, `/api/goals`, `/api/policy` + rollback, `/api/sources` toggle, `/api/wiki/file` + Git commit + traversal `400` rejection, `/api/logs`, and paused `POST /api/chat` (`wait: false`).
 
 - **Web Dashboard Browser E2E (Chrome + Playwright, 0 tokens):**
   ```bash

@@ -341,6 +341,13 @@ def verify_control(page: Page, out_dir: Path) -> None:
     control = page.locator("#view-control")
     control.wait_for(state="visible", timeout=8000)
 
+    main_driver = page.locator("#ctrl-main-driver")
+    main_driver.wait_for(state="visible", timeout=5000)
+    main_driver_options = main_driver.locator("option").all_inner_texts()
+    for expected_driver in ("claude", "codex", "agy", "traex", "pi", "dsh"):
+        if expected_driver not in main_driver_options:
+            raise AssertionError(f"Expected {expected_driver!r} in #ctrl-main-driver options: {main_driver_options}")
+
     # Update maxWorkers
     max_workers = page.locator("#ctrl-max-workers")
     max_workers.select_option("6")
