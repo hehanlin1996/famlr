@@ -5,7 +5,7 @@ import type {
   TerminalHost,
 } from '../../src/agent/terminal-host.ts'
 import type { Ticket } from '../../src/core/index.ts'
-import { execFileSync, spawnSync } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
@@ -591,7 +591,7 @@ describe('wave 1 ACI tools, worktree lifecycle, source approvals, and executor s
 
     const activeThreads = daemon.store.query.threads({ limit: 20 }).items
     for (const threadEntry of activeThreads) {
-      if (threadEntry.ticketId === accepted.ticketId && threadEntry.mode === 'context') {
+      if (threadEntry.context?.includes(accepted.ticketId) === true) {
         daemon.engine.unsubscribe(threadEntry.key)
       }
     }
@@ -647,14 +647,14 @@ describe('wave 1 ACI tools, worktree lifecycle, source approvals, and executor s
     const dispatchTool = createMcpTools({ client: mainClient, role: 'main' })
       .find(tool => tool.name === 'famlr_dispatch_ticket')!
 
-    const cleanCreated = await dispatchTool.handler(
+    const { ticket: cleanCreated } = await dispatchTool.handler(
       dispatchTool.schema.parse({
         title: 'Clean Repo Refactor',
         scope: 'Verify automatic worktree creation and cleanup',
         slug: 'clean-wt',
         repo: 'demo-service',
       }),
-    ) as Ticket
+    ) as { ok: true, ticket: Ticket }
     await daemon.runPass()
 
     const cleanPersisted = daemon.store.tickets.get(cleanCreated.id)!
@@ -677,14 +677,14 @@ describe('wave 1 ACI tools, worktree lifecycle, source approvals, and executor s
     await daemon.runPass()
     expect(fs.existsSync(cleanWorktreePath)).toBe(false)
 
-    const dirtyCreated = await dispatchTool.handler(
+    const { ticket: dirtyCreated } = await dispatchTool.handler(
       dispatchTool.schema.parse({
         title: 'Dirty Repo Draft',
         scope: 'Keep uncommitted changes on close',
         slug: 'dirty-wt',
         repo: targetRepo,
       }),
-    ) as Ticket
+    ) as { ok: true, ticket: Ticket }
     await daemon.runPass()
 
     const dirtyWorktreePath = daemon.store.tickets.get(dirtyCreated.id)!.assignments[0]?.worktreePath ?? ''
@@ -762,12 +762,20 @@ describe('wave 1 ACI tools, worktree lifecycle, source approvals, and executor s
     expect(forbiddenFamlr.status).toBe(126)
     expect(forbiddenFamlr.stderr).toContain('only internal hook-event is permitted')
 
-    const allowedHook = spawnSync(
-      path.join(shimBinDir, 'famlr'),
-      ['internal', 'hook-event', '--home', home, '--agent', 'worker-t1', '--event', 'stop', '{}'],
-      { env: sandboxEnvironment, encoding: 'utf8' },
-    )
-    expect(allowedHook.status).toBe(0)
+    const allowedHookResult = await new Promise<{ code: number | null, stderr: string }>((resolve, reject) => {
+      let stderr = ''
+      const child = spawn(
+        path.join(shimBinDir, 'famlr'),
+        ['internal', 'hook-event', '--home', home, '--agent', 'worker-t1', '--event', 'stop', '{}'],
+        { env: sandboxEnvironment, stdio: ['ignore', 'pipe', 'pipe'] },
+      )
+      child.stderr.on('data', (chunk) => {
+        stderr += String(chunk)
+      })
+      child.on('error', reject)
+      child.on('close', code => resolve({ code, stderr }))
+    })
+    expect(allowedHookResult).toEqual({ code: 0, stderr: '' })
 
     const previousRole = process.env.FAMLR_ROLE
     const previousBusToken = process.env.FAMLR_BUS_TOKEN

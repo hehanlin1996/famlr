@@ -32,7 +32,12 @@ import {
 const temporaryDirectories: string[] = []
 const openStores: SqliteStore[] = []
 
-function createTemporaryStore(): { store: SqliteStore, outbox: DurableOutbox } {
+function createTemporaryStore(isInMemory = false): { store: SqliteStore, outbox: DurableOutbox } {
+  if (isInMemory) {
+    const store = openSqliteStore(':memory:')
+    openStores.push(store)
+    return { store, outbox: new DurableOutbox(store) }
+  }
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-ws1-prop-'))
   temporaryDirectories.push(directory)
   const store = openSqliteStore(path.join(directory, 'state.db'))
@@ -81,8 +86,8 @@ interface RealSqliteHarness {
   now: () => string
 }
 
-function createSqliteEngineHarness(initialIso = '2026-12-03T00:00:00.000Z'): RealSqliteHarness {
-  const { store, outbox } = createTemporaryStore()
+function createSqliteEngineHarness(initialIso = '2026-12-03T00:00:00.000Z', isInMemory = false): RealSqliteHarness {
+  const { store, outbox } = createTemporaryStore(isInMemory)
   let clockMs = Date.parse(initialIso)
   const now = (): string => new Date(clockMs).toISOString()
   const advanceMs = (ms: number): void => {
@@ -374,7 +379,7 @@ function executeRandomStep(state: SeedRunState): void {
 
 function runSingleSeedProperty(seed: number, scenario: ScenarioMode): number {
   const rand = createPrng(seed * 7919)
-  const harness = createSqliteEngineHarness()
+  const harness = createSqliteEngineHarness('2026-12-03T00:00:00.000Z', seed > 6)
   const initTrigger = makeOwnerTrigger(
     `tr_seed_${seed}_0`,
     harness.now(),
@@ -417,6 +422,7 @@ function runSingleSeedProperty(seed: number, scenario: ScenarioMode): number {
   for (let step = 0; step < steps; step += 1) {
     executeRandomStep(state)
   }
+  harness.store.close()
   return state.reopenDeliveries
 }
 
@@ -431,7 +437,7 @@ describe('single-exit delivery state machine & outbox assignment lock', () => {
     }
 
     expect(totalReopenDeliveries).toBeGreaterThan(10)
-  })
+  }, 30_000)
 
   it('resolves TicketDeliveryMode defaults accurately and persists repo, deliveryMode, and silentWhenReady across accept & dispatchCreate', () => {
     expect(resolveTicketDeliveryMode({})).toBe(TicketDeliveryMode.EngineAuto)

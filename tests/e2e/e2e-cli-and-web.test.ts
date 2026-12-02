@@ -84,6 +84,7 @@ function prependMinimalHerdrOnPath(binDirectory: string): void {
     String.raw`process.stdout.write(JSON.stringify({ ok: true }) + "\n");`,
   ].join('\n')
   fs.writeFileSync(herdrPath, `${script}\n`, { mode: 0o755 })
+  fs.symlinkSync(path.resolve(process.cwd(), 'dist/mcp/bin.js'), path.join(binDirectory, 'famlr-mcp'))
   const previousPath = process.env.PATH ?? ''
   process.env.PATH = `${binDirectory}${path.delimiter}${previousPath}`
   cleanupCallbacks.push(() => {

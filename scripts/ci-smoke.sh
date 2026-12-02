@@ -79,7 +79,7 @@ node --input-type=module -e '
   });
   if (execRes.status !== 0) throw new Error("famlr-mcp executor failed: " + execRes.stderr);
   const execTools = execRes.stdout.trim().split("\n").map(l => JSON.parse(l)).find(m => m.id === 2)?.result?.tools ?? [];
-  if (execTools.length !== 3) throw new Error("Expected 3 executor MCP tools, got " + execTools.length);
+  if (execTools.length !== 5) throw new Error("Expected 5 executor MCP tools, got " + execTools.length);
 
   const status = await new Promise((resolve, reject) => {
     const req = http.request({ socketPath, path: "/v1/rpc", method: "POST", headers: { "content-type": "application/json" } }, (res) => {

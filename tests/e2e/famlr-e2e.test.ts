@@ -174,7 +174,7 @@ interface Loop2MainState {
 }
 
 async function handleLoop2WorkerReportNotice(text: string, client: BusClient): Promise<void> {
-  const ticketMatch = /ticketId=(\S+)/.exec(text) ?? /\((ticket_\w+)\)/.exec(text)
+  const ticketMatch = /\b(ticket_[0-9a-f]+)\b/.exec(text)
   const reportedTicketId = ticketMatch?.[1] ?? ''
   if (reportedTicketId === '') {
     return
@@ -386,7 +386,7 @@ describe('famlr E2E acceptance loops', () => {
         token: readExecutorToken(home),
         clientOrigin: 'mcp',
       })
-      if (ticketId === activeTicketId) {
+      if (spec.cwd.endsWith('-arch-analysis')) {
         const expectedWorkDirectory = path.join(home, 'work', `${ticketId}-arch-analysis`)
         expect(spec.cwd).toBe(expectedWorkDirectory)
         expect(fs.existsSync(expectedWorkDirectory)).toBe(true)
@@ -406,7 +406,7 @@ describe('famlr E2E acceptance loops', () => {
         })
         return
       }
-      if (ticketId === reviewTicketId) {
+      if (spec.cwd.endsWith('-release-review')) {
         await invokeMcpTool({
           client: executorClient,
           role: 'executor',

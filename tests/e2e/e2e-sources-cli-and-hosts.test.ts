@@ -311,7 +311,7 @@ async function exerciseMainAndExecutorMcpFlow(
       arguments: { mode: 'milestone', summary: 'Halfway through phase 2', notifyUser: true },
     },
   })
-  expect(JSON.stringify(progressResp)).toContain('"state":"progress"')
+  expect(JSON.stringify(progressResp)).toContain(String.raw`\"state\": \"progress\"`)
 
   const sleepResp = await executorMcp.call({
     jsonrpc: '2.0',
@@ -322,7 +322,7 @@ async function exerciseMainAndExecutorMcpFlow(
       arguments: { mode: 'sleep', summary: 'Waiting briefly on check', wakeInSec: 15 },
     },
   })
-  expect(JSON.stringify(sleepResp)).toContain('"state":"waiting"')
+  expect(JSON.stringify(sleepResp)).toContain(String.raw`\"state\": \"waiting\"`)
 
   const completeResp = await executorMcp.call({
     jsonrpc: '2.0',
@@ -333,7 +333,7 @@ async function exerciseMainAndExecutorMcpFlow(
       arguments: { outcome: 'ready', summary: 'Phase 2 completed cleanly' },
     },
   })
-  expect(JSON.stringify(completeResp)).toContain('"outcome":"ready"')
+  expect(JSON.stringify(completeResp)).toContain(String.raw`\"outcome\": \"ready\"`)
 
   const secondTicketResp = await mainMcp.call({
     jsonrpc: '2.0',
@@ -369,6 +369,7 @@ describe('full-stack HerdrHost, MCP server, CLI commands, Cron/Telemetry interna
     const binDirectory = path.join(home, 'bin')
     const herdrStatePath = path.join(home, 'herdr-state.json')
     const herdrBin = writeStatefulHerdrBinary(binDirectory, herdrStatePath)
+    fs.symlinkSync(path.resolve(process.cwd(), 'dist/mcp/bin.js'), path.join(binDirectory, 'famlr-mcp'))
 
     const previousPath = process.env.PATH ?? ''
     process.env.PATH = `${binDirectory}${path.delimiter}${previousPath}`

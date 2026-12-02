@@ -12,18 +12,18 @@
 flowchart LR
   Main["famlr-main / CLI / Web"] -->|"admin token"| Bus["BusServer (0600)"]
   Wrk["worker-<ticketId>"] -->|"executor token"| Bus
-  Bus -->|"Full RPC + HTTP"| All["route, reply, configure, goals, query"]
-  Bus -->|"Restricted RPC only"| ExecOnly["report, ack, hookEvent, subscription (except unsubscribe)"]
+  Bus -->|"Full RPC + HTTP"| All["decideCandidate, dispatch, reply, configure, goals, query, wikiSave, fetchContext"]
+  Bus -->|"Restricted RPC only"| ExecOnly["report, handbackByInput, hookEvent, wikiSave, fetchContext"]
 ```
 
-## 2. MCP Least-Privilege & Ticket Pinning
+## 2. MCP Least-Privilege, Ticket Pinning & Executor Sandbox
 
-- `famlr-main` runs with `FAMLR_ROLE=main` and receives all 8 MCP tools (`famlr_route`, `famlr_reply`, `famlr_ack`, `famlr_report`, `famlr_subscription`, `famlr_query`, `famlr_configure`, `famlr_goal`).
+- `famlr-main` runs with `FAMLR_ROLE=main` and receives **9 coordinator tools** (`famlr_decide_candidate`, `famlr_dispatch_ticket`, `famlr_followup_ticket`, `famlr_reply`, `famlr_query`, `famlr_configure`, `famlr_goal`, `famlr_wiki_save`, `famlr_context`), while operator `cli` receives all **12 tools**.
 - `worker-<ticketId>` runs with `FAMLR_ROLE=executor` and `FAMLR_TICKET_ID=<ticketId>`:
-  - Receives only **4 tools**: `famlr_ack`, `famlr_report`, `famlr_subscription`, `famlr_query`.
-  - **Ticket pinning**: `famlr_ack`, `famlr_report`, and `famlr_subscription` reject any `ticketId` that does not match `FAMLR_TICKET_ID`.
-  - `famlr_subscription` blocks `action: "unsubscribe"` for executors.
-  - `BusServer` enforces `403 Forbidden` if an `executor` token attempts `route`, `configure`, `goals`, `daemonStatus`, or `outbox` HTTP endpoints.
+  - Receives only **5 executor tools**: `famlr_progress`, `famlr_complete`, `famlr_handback`, `famlr_wiki_save`, and `famlr_context`.
+  - **Ticket pinning & token isolation**: `famlr_progress`, `famlr_complete`, and `famlr_handback` pin `ticketId` to `FAMLR_TICKET_ID`, and `BusClient` blocks reading `runtime/bus.token` whenever `FAMLR_ROLE=executor`.
+  - **Shell read-only shims**: Executor `PATH` prepends read-only `lark-cli` and `famlr` shims (exiting `126` on write/CLI bypass commands; permitting only read-only `lark-cli im` lookups and `famlr internal hook-event`).
+  - `BusServer` enforces `403 Forbidden` if an `executor` token attempts `decideCandidate`, `dispatch`, `configure`, `goals`, `daemonStatus`, or `outbox` HTTP endpoints.
 
 ## 3. Environment Isolation & Source Approval
 

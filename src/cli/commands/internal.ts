@@ -47,6 +47,7 @@ async function readOptionalStdin(timeoutMs = 50): Promise<string> {
       process.stdin.off('data', onData)
       process.stdin.off('end', finish)
       process.stdin.off('error', finish)
+      process.stdin.pause()
       resolve(Buffer.concat(chunks).toString('utf8'))
     }
 
