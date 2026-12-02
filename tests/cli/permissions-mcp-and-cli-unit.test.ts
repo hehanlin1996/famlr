@@ -1,4 +1,5 @@
 import type { Mandate } from '../../src/core/domain/model.ts'
+import type { BusRpcMethodName, McpToolName } from '../../src/shared/permissions.ts'
 import { Buffer } from 'node:buffer'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -13,11 +14,13 @@ import { FamlrDaemon } from '../../src/daemon/daemon.ts'
 import { McpServer } from '../../src/mcp/server.ts'
 import {
   assertWebBindAllowed,
+  BUS_RPC_ACCESS_MATRIX,
   isBusHttpRouteAllowed,
   isBusRpcAllowed,
   isConstantTimeTokenMatch,
   isLoopbackHost,
   isMcpToolAllowed,
+  MCP_TOOL_ACCESS_MATRIX,
   verifyWebAccess,
   WEB_AUTH_COOKIE_NAME,
   WEB_AUTH_ENV_VAR,
@@ -89,15 +92,43 @@ describe('permissions matrix, MCP framing, CLI dispatch, and Web auth unit gates
     expect(isBusHttpRouteAllowed('executor', 'POST', '/v1/triggers')).toBe(false)
     expect(isBusHttpRouteAllowed('executor', 'GET', '/v1/unknown')).toBe(false)
 
+    const allRpcMethods = Object.keys(BUS_RPC_ACCESS_MATRIX) as BusRpcMethodName[]
+    expect(allRpcMethods).toHaveLength(16)
+    const executorAllowedRpc = allRpcMethods.filter(method => isBusRpcAllowed('executor', { method }))
+    expect(executorAllowedRpc.toSorted((a, b) => a.localeCompare(b))).toEqual([
+      'ack',
+      'fetchContext',
+      'handback',
+      'hookEvent',
+      'report',
+      'subscription',
+      'wikiSave',
+    ])
+    for (const method of allRpcMethods) {
+      expect(isBusRpcAllowed('admin', { method, action: 'unsubscribe' })).toBe(true)
+    }
+    expect(isBusRpcAllowed('executor', { method: 'decideCandidate' })).toBe(false)
     expect(isBusRpcAllowed('executor', { method: 'route' })).toBe(false)
-    expect(isBusRpcAllowed('executor', { method: 'ack' })).toBe(true)
-    expect(isBusRpcAllowed('executor', { method: 'subscription', action: 'subscribe' })).toBe(true)
+    expect(isBusRpcAllowed('executor', { method: 'subscription', action: 'followForContext' })).toBe(true)
     expect(isBusRpcAllowed('executor', { method: 'subscription', action: 'unsubscribe' })).toBe(false)
 
-    expect(isMcpToolAllowed('famlr_route', 'executor')).toBe(false)
-    expect(isMcpToolAllowed('famlr_ack', 'executor')).toBe(true)
-    expect(isMcpToolAllowed('famlr_route', 'main')).toBe(true)
-    expect(isMcpToolAllowed('famlr_route', undefined)).toBe(true)
+    const allMcpTools = Object.keys(MCP_TOOL_ACCESS_MATRIX) as McpToolName[]
+    expect(allMcpTools).toHaveLength(12)
+    expect(allMcpTools.filter(tool => isMcpToolAllowed(tool, 'main'))).toHaveLength(9)
+    expect(allMcpTools.filter(tool => isMcpToolAllowed(tool, 'executor'))).toHaveLength(5)
+    expect(allMcpTools.filter(tool => isMcpToolAllowed(tool, 'cli'))).toHaveLength(12)
+    expect(allMcpTools.filter(tool => isMcpToolAllowed(tool, undefined))).toHaveLength(12)
+
+    expect(isMcpToolAllowed('famlr_decide_candidate', 'main')).toBe(true)
+    expect(isMcpToolAllowed('famlr_decide_candidate', 'executor')).toBe(false)
+    expect(isMcpToolAllowed('famlr_complete', 'main')).toBe(false)
+    expect(isMcpToolAllowed('famlr_complete', 'executor')).toBe(true)
+    expect(isMcpToolAllowed('famlr_progress', 'main')).toBe(false)
+    expect(isMcpToolAllowed('famlr_handback', 'main')).toBe(false)
+    expect(isMcpToolAllowed('famlr_context', 'main')).toBe(true)
+    expect(isMcpToolAllowed('famlr_context', 'executor')).toBe(true)
+    expect(isMcpToolAllowed('famlr_wiki_save', 'main')).toBe(true)
+    expect(isMcpToolAllowed('famlr_wiki_save', 'executor')).toBe(true)
 
     expect(verifyWebAccess({ requiredAccess: 'owner' })).toEqual({ allowed: true, shouldSetCookie: false })
     expect(verifyWebAccess({

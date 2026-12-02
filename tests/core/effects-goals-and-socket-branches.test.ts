@@ -645,11 +645,25 @@ describe('e2e final branch closure (domain model, bus client, supervisor)', () =
     }, 'om_post_1', { messageType: postType, larkCliProfile: 'prof_post' })
     expect(postAttachments).toHaveLength(2)
 
+    expect(renderFeishuPromptSummary({
+      id: feishuSource,
+      enabled: false,
+      config: { larkCliProfile: 'prof_summary' },
+    })).toEqual([])
     const promptSummary = renderFeishuPromptSummary({
       id: feishuSource,
       enabled: true,
-      config: { larkCliProfile: 'prof_summary' },
+      config: {
+        larkCliProfile: 'prof_summary',
+        directMessages: true,
+        otherChats: 'off',
+        chats: { oc_summary_1: { name: 'Ops Group', mode: 'all_messages' } },
+      },
     })
-    expect(promptSummary.some(line => line.includes('lark-cli --profile prof_summary'))).toBe(true)
+    expect(promptSummary).toEqual([
+      '- feishuScope: directMessages=true, otherChats=off',
+      '- feishuChats: Ops Group(oc_summary_1): all_messages',
+    ])
+    expect(promptSummary.some(line => line.includes('lark-cli'))).toBe(false)
   })
 })
