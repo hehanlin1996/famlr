@@ -1,8 +1,12 @@
-import type { Assignment, Ticket, WorkerReport } from '../domain/model.ts'
+import type { HandbackScopeRelationValue } from '../../shared/constants.ts'
+import type { Assignment, Ticket, TicketInput, WorkerReport } from '../domain/model.ts'
 import type { PartDependencies } from './part.ts'
 import type { Replies } from './replies.ts'
 import type { Tickets } from './tickets.ts'
-import { TicketWorkerState } from '../../shared/constants.ts'
+import {
+  HandbackScopeRelation,
+  TicketWorkerState,
+} from '../../shared/constants.ts'
 import { isoTime, key } from '../../shared/ids.ts'
 import { DomainError } from '../domain/errors.ts'
 import {
@@ -12,103 +16,40 @@ import {
   runningAssignment,
 } from '../domain/model.ts'
 import { canRetry } from '../domain/stage.ts'
+import {
+  buildReportedEvent,
+  didAutoDeliverReport,
+  isTicketSubscribedToThreadKey,
+  resolveTriggerPrimaryThreadKey,
+  sendProgressNotifyIfEnabled,
+  updateGoalFailureState,
+} from './assignments-report.ts'
 import { enqueueForEval, isHandedBackFromTicket, updateDisposition } from './part.ts'
 import { applyReportWakeup, isStalledTurn, recordStalledTurn } from './watchdog.ts'
 
 const TICKET_UPDATED_EVENT = 'ticket.updated'
 
-function recordGoalFailure(options: {
-  dependencies: PartDependencies
-  goal: NonNullable<ReturnType<NonNullable<PartDependencies['repo']['goals']>['get']>>
+export interface HandbackByInputOptions {
   ticketId: string
-  now: string
-}): void {
-  const { dependencies, goal, ticketId, now } = options
-  const nextFailures = goal.consecutiveFailures + 1
-  const shouldAutoPause = nextFailures >= 3 && goal.status === 'active'
-  dependencies.repo.goals!.update({
-    ...goal,
-    consecutiveFailures: nextFailures,
-    ...(shouldAutoPause && { status: 'paused' as const }),
-    updatedAt: now,
-  })
-  if (shouldAutoPause) {
-    dependencies.events.emit({
-      type: 'goal.auto_paused',
-      goalId: goal.id,
-      slug: goal.slug,
-      consecutiveFailures: nextFailures,
-      ticketId,
-      at: now,
-    })
-  }
+  inputId: string
+  reason: string
+  scopeRelation?: HandbackScopeRelationValue
 }
 
-function updateGoalFailureState(options: {
-  dependencies: PartDependencies
+export interface HandbackByInputResult {
+  handedBack: boolean
+  triggerId?: string
+}
+
+interface ApplyReportStateOptions {
   ticket: Ticket
+  assignment: Assignment
   report: WorkerReport
   now: string
-}): void {
-  const { dependencies, ticket, report, now } = options
-  if (ticket.goalId === undefined || ticket.goalId === '' || !dependencies.repo.goals) {
-    return
-  }
-  const goal = dependencies.repo.goals.get(ticket.goalId)
-  if (!goal) {
-    return
-  }
-  if (report.state === 'failed') {
-    recordGoalFailure({ dependencies, goal, ticketId: ticket.id, now })
-    return
-  }
-  if (report.state === 'ready' && goal.consecutiveFailures > 0) {
-    dependencies.repo.goals.update({ ...goal, consecutiveFailures: 0, updatedAt: now })
-  }
 }
 
-function buildReportedEvent(options: {
-  ticketId: string
-  assignmentId: string
-  report: WorkerReport
-  now: string
-}): Extract<import('../domain/ports.ts').DomainEvent, { type: 'assignment.reported' }> {
-  const { ticketId, assignmentId, report, now } = options
-  return {
-    type: 'assignment.reported',
-    ticketId,
-    assignmentId,
-    state: report.state,
-    ...(report.silent === true && { silent: true }),
-    ...(report.notify === true && { notify: true }),
-    ...(report.requestTicket !== undefined && { requestTicket: report.requestTicket }),
-    at: now,
-  }
-}
-
-function sendProgressNotifyIfEnabled(options: {
-  replies: Replies
-  ticket: Ticket
-  assignmentId: string
-  report: WorkerReport
-  now: string
-}): void {
-  const { replies, ticket, assignmentId, report, now } = options
-  const isNonTerminal = report.state === 'progress' || report.state === 'waiting'
-  if (!isNonTerminal || report.notify !== true || report.silent === true || ticket.channels.length === 0) {
-    return
-  }
-  const text = report.summary.trim()
-  if (text === '') {
-    return
-  }
-  replies.send({
-    ticketId: ticket.id,
-    channel: ticket.channels[0],
-    purpose: 'proactive',
-    text,
-    idempotencyKey: key('progress_notify', ticket.id, assignmentId, now),
-  })
+function nonEmptyTriggerId(input: TicketInput): string | undefined {
+  return input.triggerId !== undefined && input.triggerId !== '' ? input.triggerId : undefined
 }
 
 /**
@@ -125,42 +66,38 @@ export class Assignments {
     this.replies = replies
   }
 
-  private applyReportState(options: {
-    ticket: Ticket
-    assignment: Assignment
-    report: WorkerReport
-    now: string
-  }): void {
+  private applyReportState(options: ApplyReportStateOptions): string {
     const { ticket, assignment, report, now } = options
     const reportAt = isoTime(report.at)
     assignment.report = { ...report, at: reportAt }
 
-    if (report.state === 'attention') {
+    if (report.state === TicketWorkerState.Attention) {
       ticket.attention = {
         id: key('att', ticket.id, assignment.id, reportAt),
         question: report.question ?? report.summary,
         at: reportAt,
       }
-      return
+      return reportAt
     }
 
-    if (report.state === 'failed') {
+    if (report.state === TicketWorkerState.Failed) {
       assignment.state = 'failed'
       assignment.endedAt = now
-      return
+      return reportAt
     }
 
     if (report.state === TicketWorkerState.Blocked || report.state === TicketWorkerState.Dropped) {
       assignment.state = 'completed'
       assignment.endedAt = now
-      return
+      return reportAt
     }
 
     this.markReportAnswered(ticket, now)
-    if (report.state === 'ready' || report.state === 'waiting') {
+    if (report.state === TicketWorkerState.Ready || report.state === TicketWorkerState.Waiting) {
       assignment.state = 'completed'
       assignment.endedAt = now
     }
+    return reportAt
   }
 
   private markReportAnswered(ticket: Ticket, now: string): void {
@@ -194,6 +131,31 @@ export class Assignments {
       count += 1
     }
     return count
+  }
+
+  private didMarkTriggerThreadUnrelated(ticket: Ticket, triggerId: string, reason: string): boolean {
+    const resolvedThreadKey = resolveTriggerPrimaryThreadKey(this.deps, triggerId)
+    if (resolvedThreadKey === undefined) {
+      return false
+    }
+    if (!isTicketSubscribedToThreadKey(this.deps, ticket, resolvedThreadKey)) {
+      return false
+    }
+    this.tickets.markUnrelated(ticket.id, resolvedThreadKey, reason)
+    return true
+  }
+
+  private consumeInputForHandback(ticket: Ticket, inputId: string, now: string): TicketInput {
+    const input = ticket.inputs.find(item => item.id === inputId)
+    if (!input) {
+      throw new DomainError('unknownInput', `Unknown input ${inputId} on ticket ${ticket.id}`)
+    }
+    input.deliveredAt ??= now
+    input.readAt = now
+    ticket.undelivered = ticket.undelivered.filter(id => id !== input.id)
+    ticket.updatedAt = now
+    this.deps.repo.tickets.save(ticket)
+    return input
   }
 
   assignmentStarted(ticketId: string, assignmentId: string): void {
@@ -287,12 +249,27 @@ export class Assignments {
 
     const now = isoTime(this.deps.now())
     applyReportWakeup(ticket, report, now)
-    this.applyReportState({ ticket, assignment, report, now })
+    const reportAt = this.applyReportState({ ticket, assignment, report, now })
     this.markDeliveredInputsRead(ticket, now)
 
     ticket.updatedAt = now
     this.deps.repo.tickets.save(ticket)
-    this.deps.events.emit(buildReportedEvent({ ticketId, assignmentId: assignment.id, report, now }))
+
+    const isAutoDelivered = didAutoDeliverReport({
+      replies: this.replies,
+      ticket,
+      assignment,
+      report,
+      reportAt,
+    })
+
+    this.deps.events.emit(buildReportedEvent({
+      ticketId,
+      assignmentId: assignment.id,
+      report,
+      isAutoDelivered,
+      now,
+    }))
     sendProgressNotifyIfEnabled({
       replies: this.replies,
       ticket,
@@ -302,11 +279,11 @@ export class Assignments {
     })
     updateGoalFailureState({ dependencies: this.deps, ticket, report, now })
 
-    if (report.state === 'ready') {
+    if (report.state === TicketWorkerState.Ready) {
       const hasOpenFollows = ticket.follows?.some(f => f.closed !== true) ?? false
       if (!hasOpenFollows) {
-        const ended = this.tickets.endTicket(ticketId, 'ready')
-        this.deps.executor.stopTicket(ticketId, 'ready')
+        const ended = this.tickets.endTicket(ticketId, TicketWorkerState.Ready)
+        this.deps.executor.stopTicket(ticketId, TicketWorkerState.Ready)
         return ended
       }
     }
@@ -367,6 +344,31 @@ export class Assignments {
     const primaryReference = trigger.threads[0] ?? { source: trigger.source, id: trigger.id }
     enqueueForEval(this.deps, { reference: primaryReference, triggerId: trigger.id, at: now })
     return true
+  }
+
+  handbackByInput(options: HandbackByInputOptions): HandbackByInputResult {
+    const ticket = this.tickets.require(options.ticketId)
+    const now = isoTime(this.deps.now())
+    const input = this.consumeInputForHandback(ticket, options.inputId, now)
+    const triggerId = nonEmptyTriggerId(input)
+    const relation = options.scopeRelation ?? HandbackScopeRelation.HandbackToMain
+
+    if (relation === HandbackScopeRelation.IgnoreUnrelated) {
+      const didMarkUnrelated = triggerId !== undefined
+        && this.didMarkTriggerThreadUnrelated(ticket, triggerId, options.reason)
+      if (!didMarkUnrelated) {
+        this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId: options.ticketId, at: now })
+      }
+      return triggerId === undefined ? { handedBack: false } : { handedBack: false, triggerId }
+    }
+
+    if (triggerId !== undefined) {
+      this.handback(options.ticketId, triggerId, options.reason)
+      return { handedBack: true, triggerId }
+    }
+
+    this.deps.events.emit({ type: TICKET_UPDATED_EVENT, ticketId: options.ticketId, at: now })
+    return { handedBack: false }
   }
 
   assignmentInterrupted(ticketId: string, assignmentId: string): void {

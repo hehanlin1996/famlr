@@ -1,6 +1,8 @@
+import type { TicketDeliveryModeValue } from '../../shared/constants.ts'
 import type { Assignment, ChannelReference, Ticket, TicketInput } from '../domain/model.ts'
 import type { PartDependencies } from './part.ts'
 import type { Tickets } from './tickets.ts'
+import { TicketDeliveryMode } from '../../shared/constants.ts'
 import { isoTime, key } from '../../shared/ids.ts'
 import { slugifyTitle } from '../../shared/slug.ts'
 import { DomainError } from '../domain/errors.ts'
@@ -14,6 +16,9 @@ export interface DispatchCreateOptions {
   goalId?: string
   driver?: string
   model?: string
+  repo?: string
+  deliveryMode?: TicketDeliveryModeValue
+  silentWhenReady?: boolean
   channel?: ChannelReference
   autonomousHops?: number
 }
@@ -49,6 +54,50 @@ function resolveDispatchChannels(channel: ChannelReference | undefined, parent: 
   return parent ? [...parent.channels] : []
 }
 
+function resolveDispatchDeliveryMode(
+  explicitMode: TicketDeliveryModeValue | undefined,
+  goalId: string | undefined,
+  parent: Ticket | undefined,
+): TicketDeliveryModeValue {
+  if (explicitMode !== undefined) {
+    return explicitMode
+  }
+  return goalId !== undefined || parent !== undefined
+    ? TicketDeliveryMode.MainReview
+    : TicketDeliveryMode.EngineAuto
+}
+
+function buildDispatchOptionalFields(
+  options: DispatchCreateOptions,
+  goalId: string | undefined,
+  parent: Ticket | undefined,
+): Partial<Ticket> {
+  const repo = nonEmpty(options.repo)
+  return {
+    ...(goalId !== undefined && { goalId }),
+    ...(parent && { parentTicketId: parent.id }),
+    ...(options.autonomousHops !== undefined && { autonomousHops: options.autonomousHops }),
+    ...(repo !== undefined && { repo }),
+    ...(options.silentWhenReady !== undefined && { silentWhenReady: options.silentWhenReady }),
+  }
+}
+
+function buildInitialQueuedAssignment(
+  assignmentId: string,
+  options: Pick<DispatchCreateOptions, 'driver' | 'model'>,
+  now: string,
+): Assignment {
+  const driver = nonEmpty(options.driver)
+  const model = nonEmpty(options.model)
+  return {
+    id: assignmentId,
+    state: 'queued',
+    ...(driver !== undefined && { driver }),
+    ...(model !== undefined && { model }),
+    createdAt: now,
+  }
+}
+
 function buildDispatchTicket(
   options: DispatchCreateOptions,
   parent: Ticket | undefined,
@@ -59,17 +108,14 @@ function buildDispatchTicket(
   const assignmentId = key('asg', ticketId, '1', now)
   const inputId = key('input', ticketId, now)
   const goalId = nonEmpty(options.goalId) ?? parent?.goalId
-  const driver = nonEmpty(options.driver)
-  const model = nonEmpty(options.model)
 
   const ticket: Ticket = {
     id: ticketId,
     slug: nonEmpty(options.slug) ?? slugifyTitle(options.title),
     title: options.title,
     scope: options.scope,
-    ...(goalId !== undefined && { goalId }),
-    ...(parent && { parentTicketId: parent.id }),
-    ...(options.autonomousHops !== undefined && { autonomousHops: options.autonomousHops }),
+    ...buildDispatchOptionalFields(options, goalId, parent),
+    deliveryMode: resolveDispatchDeliveryMode(options.deliveryMode, goalId, parent),
     origin: { triggerId, triggerIds: [] },
     channels: resolveDispatchChannels(options.channel, parent),
     inputs: [{
@@ -80,13 +126,7 @@ function buildDispatchTicket(
       isOwner: false,
     }],
     undelivered: [inputId],
-    assignments: [{
-      id: assignmentId,
-      state: 'queued',
-      ...(driver !== undefined && { driver }),
-      ...(model !== undefined && { model }),
-      createdAt: now,
-    }],
+    assignments: [buildInitialQueuedAssignment(assignmentId, options, now)],
     createdAt: now,
     updatedAt: now,
   }

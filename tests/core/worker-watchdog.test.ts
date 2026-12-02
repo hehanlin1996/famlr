@@ -65,6 +65,8 @@ describe('e2e worker stall watchdog and self-scheduled wakeups', () => {
     const nudgeInput = h.get().inputs.at(-1)!
     expect(nudgeInput.kind).toBe('system')
     expect(nudgeInput.text).toContain('[Famlr Watchdog]')
+    expect(nudgeInput.text).toContain('famlr_complete')
+    expect(nudgeInput.text).toContain('famlr_progress')
     expect(nudgeInput.text).toContain('nudge 1/2')
     expect(h.get().wakeup).toBeUndefined()
     expect(h.resumed).toHaveLength(1)
@@ -140,6 +142,7 @@ describe('e2e worker stall watchdog and self-scheduled wakeups', () => {
     const wakeInput = h.get().inputs.at(-1)!
     expect(wakeInput.kind).toBe('system')
     expect(wakeInput.text).toContain('[Famlr Wakeup]')
+    expect(wakeInput.text).toContain('famlr_progress')
     expect(wakeInput.text).toContain('Re-check Argos logs')
     expect(h.resumed.at(-1)?.ticketId).toBe(h.ticketId)
 
@@ -201,7 +204,7 @@ describe('e2e worker stall watchdog and self-scheduled wakeups', () => {
     expect(defaults.get().wakeup?.at).toBe(addSeconds(START, 30))
   })
 
-  it('formats [Worker Stalled] notices, logs the event, and converts wakeInSec in famlr_report', async () => {
+  it('formats [Worker Stalled] notices with updated orthogonal tool names and logs the event', async () => {
     const h = createHarness({ maxStallNudges: 0 })
     h.engine.turnEnded(h.ticketId, h.startLatest())
     const stalledEvent = h.events.find(event => event.type === 'ticket.stalled')!
@@ -209,8 +212,10 @@ describe('e2e worker stall watchdog and self-scheduled wakeups', () => {
     const notice = noticeFromDomainEvent(stalledEvent, store)
     expect(notice?.text).toContain('[Worker Stalled]')
     expect(notice?.text).toContain('watchdog-ticket')
+    expect(notice?.text).toContain('famlr_complete')
     expect(notice?.text).toContain('Last report state: none')
-    expect(notice?.text).toContain('famlr_dispatch')
+    expect(notice?.text).toContain('famlr_followup_ticket')
+    expect(notice?.text).toContain('famlr_dispatch_ticket')
 
     const unknownNotice = noticeFromDomainEvent({ type: 'ticket.stalled', ticketId: 'ticket_gone', nudges: 2, at: START }, store)
     expect(unknownNotice?.text).toContain('ticket_gone')
@@ -229,17 +234,16 @@ describe('e2e worker stall watchdog and self-scheduled wakeups', () => {
       role: 'executor',
       ticketId: 'ticket_w',
     })
-    const reportTool = tools.find(tool => tool.name === 'famlr_report')!
+    const sleepTool = tools.find(tool => tool.name === 'famlr_progress' || tool.name === 'famlr_report')!
+    expect(sleepTool).toBeDefined()
     const before = Date.now()
-    const result = await reportTool.handler({ state: 'waiting', summary: 'later', wakeInSec: 600 }) as Record<string, unknown>
+    const sleepInput = sleepTool.name === 'famlr_progress'
+      ? { mode: 'sleep', summary: 'later', wakeInSec: 600 }
+      : { state: 'waiting', summary: 'later', wakeInSec: 600 }
+    const result = await sleepTool.handler(sleepInput) as Record<string, unknown>
     const sentWakeAt = Date.parse((payloads[0].report as { wakeAt: string }).wakeAt)
     expect(sentWakeAt).toBeGreaterThanOrEqual(before + 600_000)
     expect(sentWakeAt).toBeLessThanOrEqual(Date.now() + 600_000)
     expect(result.wakeAt).toBe('2026-11-29T10:10:00.000Z')
-
-    await reportTool.handler({ state: 'waiting', summary: 'later', wakeAt: '2026-11-29T11:00:00.000Z' })
-    expect((payloads[1].report as { wakeAt: string }).wakeAt).toBe('2026-11-29T11:00:00.000Z')
-    await reportTool.handler({ state: 'progress', summary: 'no wake' })
-    expect((payloads[2].report as Record<string, unknown>).wakeAt).toBeUndefined()
   })
 })

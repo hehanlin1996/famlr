@@ -1,6 +1,8 @@
 export type DomainErrorCode
   = | 'unknownTrigger'
     | 'unknownTicket'
+    | 'unknownInput'
+    | 'noActiveCandidate'
     | 'ticketEnded'
     | 'ticketStopped'
     | 'handedBackHere'

@@ -9,6 +9,18 @@ export const TicketWorkerState = {
 } as const
 export type TicketWorkerStateValue = (typeof TicketWorkerState)[keyof typeof TicketWorkerState]
 
+export const TicketDeliveryMode = {
+  EngineAuto: 'engine_auto',
+  MainReview: 'main_review',
+} as const
+export type TicketDeliveryModeValue = (typeof TicketDeliveryMode)[keyof typeof TicketDeliveryMode]
+
+export const HandbackScopeRelation = {
+  HandbackToMain: 'handback_to_main',
+  IgnoreUnrelated: 'ignore_unrelated',
+} as const
+export type HandbackScopeRelationValue = (typeof HandbackScopeRelation)[keyof typeof HandbackScopeRelation]
+
 export const GoalStatusValue = {
   Active: 'active',
   Paused: 'paused',

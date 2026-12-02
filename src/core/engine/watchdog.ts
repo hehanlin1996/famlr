@@ -47,17 +47,17 @@ function clearStallState(ticket: Ticket): void {
 function buildSelfWakeNote(summary: string): string {
   const trimmed = summary.trim()
   return [
-    '[Famlr Wakeup] The wakeup you scheduled via famlr_report({ state: "waiting", wakeAt }) is due. Resume the ticket now.',
+    '[Famlr Wakeup] The wakeup you scheduled via famlr_progress({ mode: "sleep", wakeInSec, summary }) is due. Resume the ticket now.',
     ...(trimmed === '' ? [] : [`Your waiting note was: ${trimmed}`]),
   ].join('\n')
 }
 
 function buildNudgeText(nudge: number, maxNudges: number): string {
   return [
-    `[Famlr Watchdog] Your previous turn ended without a terminal famlr_report (nudge ${nudge}/${maxNudges}). Resume the ticket now.`,
-    '- If you were waiting on something short (a few minutes), sleep inline inside a single tool call and continue in the same turn.',
-    '- For longer waits, call famlr_report({ state: "waiting", wakeInSec: <seconds>, summary }) so Famlr wakes you up.',
-    '- When done report "ready"; if you need the owner report "attention" with a question; if you cannot proceed report "blocked".',
+    `[Famlr Watchdog] Your previous turn ended without calling famlr_complete or famlr_progress({ mode: "sleep" }) (nudge ${nudge}/${maxNudges}). Resume the ticket now.`,
+    '- If you were waiting on something short (under 2 minutes), sleep inline inside a single shell command and finish in the same turn.',
+    '- For longer waits, call famlr_progress({ mode: "sleep", wakeInSec: <seconds>, summary }) so Famlr wakes you up.',
+    '- Close your turn with famlr_complete: outcome "ready" when done, "attention" with a question if you need the Owner, or "blocked" / "failed" if you cannot proceed.',
   ].join('\n')
 }
 
@@ -121,7 +121,14 @@ function isWakeupDue(ticket: Ticket, nowMs: number): boolean {
   return Date.parse(ticket.wakeup.at) <= nowMs
 }
 
-function fireWakeup(options: { dependencies: PartDependencies, tickets: Tickets, ticket: Ticket, now: string }): void {
+interface FireWakeupOptions {
+  dependencies: PartDependencies
+  tickets: Tickets
+  ticket: Ticket
+  now: string
+}
+
+function fireWakeup(options: FireWakeupOptions): void {
   const { dependencies, tickets, ticket, now } = options
   const wakeup = ticket.wakeup!
   ticket.wakeup = undefined

@@ -199,7 +199,7 @@ export function logDomainEvent(event: DomainEvent, getPolicy: () => PolicyConfig
   }
 }
 
-export function createDaemonEngine(arguments_: {
+export interface CreateDaemonEngineOptions {
   store: SqliteStore
   outbox: DurableOutbox
   effects: EffectsQueue
@@ -209,7 +209,9 @@ export function createDaemonEngine(arguments_: {
   getPolicyView: () => PolicyView
   scheduleImmediatePass: () => void
   onDomainEvent?: (event: DomainEvent) => void
-}): Engine {
+}
+
+export function createDaemonEngine(arguments_: CreateDaemonEngineOptions): Engine {
   const { store, outbox, effects, sessionManager, getPolicy, getPolicyView } = arguments_
   return new EngineImpl({
     repo: store,
@@ -255,6 +257,8 @@ export function createEngineProxy(getEngine: () => Engine): ConstructorParameter
   return {
     candidate: (triggerId: string) => getEngine().candidate(triggerId),
     candidateDelivered: (evalId: string) => getEngine().candidateDelivered(evalId),
+    decideCandidate: (options: Parameters<Engine['decideCandidate']>[0]) =>
+      getEngine().decideCandidate(options),
     decide: (triggerId: string, outcome: Parameters<Engine['decide']>[1]) =>
       getEngine().decide(triggerId, outcome),
     attach: (ticketId: string, triggerId: string, note?: string) =>
@@ -282,6 +286,8 @@ export function createEngineProxy(getEngine: () => Engine): ConstructorParameter
       getEngine().markUnrelated(ticketId, threadKey, reason),
     handback: (ticketId: string, triggerId: string, reason: string) =>
       getEngine().handback(ticketId, triggerId, reason),
+    handbackByInput: (options: Parameters<Engine['handbackByInput']>[0]) =>
+      getEngine().handbackByInput(options),
     assignmentInterrupted: (ticketId: string, assignmentId: string) =>
       getEngine().assignmentInterrupted(ticketId, assignmentId),
   }
@@ -323,13 +329,15 @@ export function runCrashRecoverySweep(store: SqliteStore): void {
   store.recoverInflight()
 }
 
-export function createTerminalHostForConfig(options: {
+export interface CreateTerminalHostOptions {
   famlrHome: string
   config?: FamlrConfig
   registry?: PluginRegistry
   herdrSession?: string
   defaultCwd: string
-}): TerminalHost {
+}
+
+export function createTerminalHostForConfig(options: CreateTerminalHostOptions): TerminalHost {
   const hostId = options.config?.terminalHost ?? TerminalHostKind.Herdr
   const factory = options.registry?.getTerminalHostFactory(hostId)
   if (factory && options.config) {
@@ -341,12 +349,14 @@ export function createTerminalHostForConfig(options: {
   return new HerdrHost({ sessionName: options.herdrSession, defaultCwd: options.defaultCwd })
 }
 
-export function buildDaemonStatusPayload(options: {
+export interface BuildDaemonStatusOptions {
   famlrHome: string
   socketPath: string
   store: SqliteStore
   slots: unknown
-}): Record<string, unknown> {
+}
+
+export function buildDaemonStatusPayload(options: BuildDaemonStatusOptions): Record<string, unknown> {
   return {
     status: 'ok',
     pid: process.pid,
@@ -387,7 +397,7 @@ export function createPolicyAccessors(store: SqliteStore): {
   return { getPolicy, getPolicyView }
 }
 
-export function resolveSessionManagerPathsAndBins(options: {
+export interface ResolveSessionManagerPathsOptions {
   famlrHome: string
   socketPath: string
   wikiDir?: string
@@ -395,7 +405,9 @@ export function resolveSessionManagerPathsAndBins(options: {
   mcpCommand?: string
   mcpArgs?: string[]
   famlrBin?: string
-}): {
+}
+
+export interface ResolvedSessionManagerPaths {
   wikiDir: string
   famlrHome: string
   runtimeDir: string
@@ -404,7 +416,11 @@ export function resolveSessionManagerPathsAndBins(options: {
   mcpCommand?: string
   mcpArgs?: string[]
   famlrBin?: string
-} {
+}
+
+export function resolveSessionManagerPathsAndBins(
+  options: ResolveSessionManagerPathsOptions,
+): ResolvedSessionManagerPaths {
   const defaults = resolveDefaultBinaries()
   return {
     wikiDir: options.wikiDir ?? path.join(options.famlrHome, 'wiki'),

@@ -17,10 +17,13 @@ export {
   DEFAULT_MEMORY_UPKEEP_PROMPT,
   migrateGoalsSchema,
   migrateMemoryUpkeepPrompt,
+  migrateOutboxAssignmentIdColumn,
+  migrateOutboxChannelIndex,
   PREVIOUS_MEMORY_UPKEEP_PROMPTS,
 } from './migrations.ts'
 export {
   DurableOutbox,
+  type OutboxListOptions,
   type OutboxOutcome,
   type OutboxRow,
   type OutboxStatus,
@@ -52,12 +55,16 @@ export {
 export { initializeSchema, STORE_PRAGMAS, STORE_SCHEMA } from './schema.ts'
 export * from './sqlite-rows.ts'
 export {
+  type CompactTicketSummary,
   type GoalRepo,
   openSqliteStore,
   type PageResult,
   type SourceRepo,
   SqliteStore,
   type StoreQueries,
+  type TicketQueryOptions,
+  toCompactTicket,
+  type TriggerQueryOptions,
 } from './store.ts'
 export {
   queryTrace,

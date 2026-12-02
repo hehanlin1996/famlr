@@ -1,3 +1,4 @@
+import type { TicketDeliveryModeValue } from '../../shared/constants.ts'
 import type { Assignment, Decision, Mandate, Thread, Ticket, Trigger } from '../domain/model.ts'
 import type { Reason, ReasonCode } from '../domain/reasons.ts'
 import type { PartDependencies } from './part.ts'
@@ -21,6 +22,9 @@ export type DecisionOutcome
     slug?: string
     driver?: string
     model?: string
+    repo?: string
+    deliveryMode?: TicketDeliveryModeValue
+    silentWhenReady?: boolean
     acknowledgement?: string
     matchedRules?: string[]
     reasons?: Reason[]
@@ -31,6 +35,14 @@ export type DecisionOutcome
     reasons?: Reason[]
   }
 
+export type CandidateDecisionInput
+  = | DecisionOutcome
+    | {
+      kind: 'attach'
+      ticketId: string
+      note?: string
+    }
+
 function simpleReasonCode(kind: 'stop' | 'ignore' | 'unavailable'): ReasonCode {
   if (kind === 'stop') {
     return 'stopped'
@@ -38,14 +50,16 @@ function simpleReasonCode(kind: 'stop' | 'ignore' | 'unavailable'): ReasonCode {
   return kind === 'ignore' ? 'ignored' : 'unavailable'
 }
 
-function buildMandateForAccept(options: {
+interface BuildMandateOptions {
   deps: PartDependencies
   event_: NonNullable<Thread['evaluating']>
   trigger: Trigger
   strength: NonNullable<Trigger['strength']>
   matchedRules: string[]
   now: string
-}): Mandate {
+}
+
+function buildMandateForAccept(options: BuildMandateOptions): Mandate {
   const { deps, event_, trigger, strength, matchedRules, now } = options
   return {
     policyRevision: event_.policyRevision ?? deps.policy.policyRevision(),
@@ -61,15 +75,11 @@ function buildMandateForAccept(options: {
   }
 }
 
-function guardInferredAccept(options: {
-  deps: PartDependencies
-  event_: NonNullable<Thread['evaluating']>
-  trigger: Trigger
-  strength: NonNullable<Trigger['strength']>
-  matchedRules: string[]
+interface GuardInferredAcceptOptions extends BuildMandateOptions {
   outcome: Extract<DecisionOutcome, { kind: 'accept' }>
-  now: string
-}): Decision | undefined {
+}
+
+function guardInferredAccept(options: GuardInferredAcceptOptions): Decision | undefined {
   const { deps, event_, trigger, strength, matchedRules, outcome, now } = options
   if (effectiveModeForTrigger(deps, trigger) === 'observe') {
     return {
@@ -96,14 +106,16 @@ function guardInferredAccept(options: {
   return undefined
 }
 
-function enqueueAcceptAssignment(options: {
+interface EnqueueAcceptAssignmentOptions {
   deps: PartDependencies
   replies: Replies
   ticket: Ticket
   trigger: Trigger
   outcome: Extract<DecisionOutcome, { kind: 'accept' }>
   now: string
-}): void {
+}
+
+function enqueueAcceptAssignment(options: EnqueueAcceptAssignmentOptions): void {
   const { deps, replies, ticket, trigger, outcome, now } = options
   const assignment: Assignment = {
     id: key('asg', ticket.id, '1', now),
@@ -130,16 +142,22 @@ function enqueueAcceptAssignment(options: {
   deps.executor.startTicket(ticket.id, assignment.id)
 }
 
-function buildAcceptDecision(options: {
+export interface BuildEvalDecisionOptions {
   deps: PartDependencies
   tickets: Tickets
   replies: Replies
   thread: Thread
   event_: NonNullable<Thread['evaluating']>
   trigger: Trigger
-  outcome: Extract<DecisionOutcome, { kind: 'accept' }>
+  outcome: DecisionOutcome
   now: string
-}): Decision {
+}
+
+interface BuildAcceptDecisionOptions extends Omit<BuildEvalDecisionOptions, 'outcome'> {
+  outcome: Extract<DecisionOutcome, { kind: 'accept' }>
+}
+
+function buildAcceptDecision(options: BuildAcceptDecisionOptions): Decision {
   const { deps, tickets, replies, thread, event_, trigger, outcome, now } = options
   const strength = event_.strength ?? trigger.strength
   const matchedRules = outcome.matchedRules ?? []
@@ -156,6 +174,9 @@ function buildAcceptDecision(options: {
     mandate,
     driver: outcome.driver,
     model: outcome.model,
+    repo: outcome.repo,
+    deliveryMode: outcome.deliveryMode,
+    silentWhenReady: outcome.silentWhenReady,
   })
   enqueueAcceptAssignment({ deps, replies, ticket, trigger, outcome, now })
 
@@ -171,12 +192,14 @@ function buildAcceptDecision(options: {
   }
 }
 
-function guardInferredOutcome(options: {
+interface GuardInferredOutcomeOptions {
   event_: NonNullable<Thread['evaluating']>
   trigger: Trigger
   outcome: DecisionOutcome
   now: string
-}): Decision | undefined {
+}
+
+function guardInferredOutcome(options: GuardInferredOutcomeOptions): Decision | undefined {
   const { event_, trigger, outcome, now } = options
   const strength = event_.strength ?? trigger.strength
   if (strength !== 'inferred') {
@@ -207,16 +230,7 @@ function guardInferredOutcome(options: {
   return undefined
 }
 
-export function buildEvalDecision(options: {
-  deps: PartDependencies
-  tickets: Tickets
-  replies: Replies
-  thread: Thread
-  event_: NonNullable<Thread['evaluating']>
-  trigger: Trigger
-  outcome: DecisionOutcome
-  now: string
-}): Decision {
+export function buildEvalDecision(options: BuildEvalDecisionOptions): Decision {
   const { deps, tickets, replies, thread, event_, trigger, outcome, now } = options
   const blocked = guardInferredOutcome({ event_, trigger, outcome, now })
   if (blocked) {
@@ -226,18 +240,18 @@ export function buildEvalDecision(options: {
     if (trigger.channel !== undefined) {
       replies.send({
         channel: trigger.channel,
-        purpose: 'direct_reply',
+        purpose: DecisionKindValue.DirectReply,
         text: outcome.text,
-        idempotencyKey: key('direct_reply', event_.id),
+        idempotencyKey: key(DecisionKindValue.DirectReply, event_.id),
       })
     }
     return {
       id: key('dec', event_.id),
       evalId: event_.id,
       threadKey: thread.key,
-      kind: 'direct_reply',
+      kind: DecisionKindValue.DirectReply,
       matchedRules: outcome.matchedRules ?? [],
-      reasons: outcome.reasons ?? [{ code: 'direct_reply' }],
+      reasons: outcome.reasons ?? [{ code: DecisionKindValue.DirectReply }],
       replyText: outcome.text,
       at: now,
     }

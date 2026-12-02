@@ -7,15 +7,22 @@ import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { renderWikiIndex } from '../../src/agent/prompt-composer.ts'
 import { buildPolicyView, DomainError, key, threadKey } from '../../src/core/index.ts'
+import { TicketDeliveryMode } from '../../src/shared/constants.ts'
 import { registerFeishuSourceAdapter } from '../../src/sources/feishu-policy.ts'
 import {
+  DEFAULT_MEMORY_UPKEEP_PROMPT,
   DurableOutbox,
   EffectsQueue,
   Later,
   migrateGoalsSchema,
+  migrateMemoryUpkeepPrompt,
+  migrateOutboxAssignmentIdColumn,
+  migrateOutboxChannelIndex,
   openSqliteStore,
   PolicyConfigSchema,
+  PREVIOUS_MEMORY_UPKEEP_PROMPTS,
   SourceRecordSchema,
+  toCompactTicket,
 } from '../../src/store/index.ts'
 
 function makeTemporaryDatabase(): { directory: string, dbPath: string } {
@@ -132,6 +139,8 @@ describe('sQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
     const page = store.query.tickets({ limit: 10, offset: 0 })
     expect(page.total).toBe(1)
     expect(page.items).toHaveLength(1)
+    expect(store.query.triggers({ source: 'feishu', threadId: 'chat:1' }).total).toBe(1)
+    expect(store.query.triggers({ threadId: 'chat:1' }).total).toBe(1)
   })
 
   it('rolls back inner SAVEPOINT on DomainError without losing outer writes, and rolls back full top-level tx including effects/outbox and afterCommit', () => {
@@ -395,6 +404,7 @@ describe('sQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
     const resultMessage: OutboundMessage = {
       idempotencyKey: 't1_result',
       ticketId: 't1',
+      assignmentId: 'asg_1',
       channel: chat1,
       kind: 'result',
       text: 'done',
@@ -413,6 +423,13 @@ describe('sQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
     outbox.send(ackMessage) // duplicate idempotencyKey ignored
     outbox.send(resultMessage)
     outbox.send(otherTicketMessage)
+
+    expect(outbox.status('t1_result')?.assignmentId).toBe('asg_1')
+    expect(outbox.hasAssignmentResult('t1', 'asg_1')).toBe(true)
+    expect(outbox.hasAssignmentResult('t1', 'asg_1', '2026-11-26T10:00:00.500Z')).toBe(true)
+    expect(outbox.hasAssignmentResult('t1', 'asg_1', '2026-11-26T10:00:01.000Z')).toBe(false)
+    expect(outbox.hasAssignmentResult('t1', 'asg_other')).toBe(false)
+    expect(outbox.list({ channelKey: threadKey(chat1.thread), excludeWithdrawn: true }).total).toBe(3)
 
     // First claim: t1_ack and t2_ack are claimed; t1_result is blocked behind t1_ack
     const batch1 = outbox.claim('feishu', 10)
@@ -511,14 +528,117 @@ describe('sQLite store, Versions, Policy, EffectsQueue & DurableOutbox', () => {
     expect(seen.at(-1)).toEqual({ key: 'doc:1', rev: 2, attempts: 1 })
   })
 
-  it('migrates legacy DBs for goals table, supports GoalRepo CRUD, and includes wiki/goals in renderWikiIndex', () => {
+  it('migrates legacy DBs for goals table, outbox assignment_id & indexes, memory upkeep prompts, and compact ticket queries', () => {
     const legacy = makeTemporaryDatabase()
     try {
       const legacyDatabase = new DatabaseSync(legacy.dbPath)
       legacyDatabase.exec('CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY)')
       expect(migrateGoalsSchema(legacyDatabase)).toEqual({ migrated: true })
       expect(migrateGoalsSchema(legacyDatabase)).toEqual({ migrated: false })
+
+      // Before outbox table exists, outbox migrations are no-ops
+      expect(migrateOutboxChannelIndex(legacyDatabase)).toEqual({ migrated: false })
+      expect(migrateOutboxAssignmentIdColumn(legacyDatabase)).toEqual({ migrated: false })
+
+      // Create a legacy outbox table WITHOUT assignment_id or new indexes, and insert a row with assignmentId in JSON payload
+      legacyDatabase.exec(`
+        CREATE TABLE outbox (
+          id TEXT PRIMARY KEY,
+          source TEXT NOT NULL,
+          ticket_id TEXT,
+          channel_key TEXT NOT NULL,
+          kind TEXT NOT NULL,
+          status TEXT NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          next_attempt_at INTEGER NOT NULL,
+          last_error TEXT,
+          payload TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `)
+      legacyDatabase
+        .prepare(
+          `INSERT INTO outbox (id, source, ticket_id, channel_key, kind, status, attempts, next_attempt_at, payload, created_at, updated_at)
+           VALUES ('legacy_out_1', 'feishu', 'tkt_legacy', 'feishu:c1', 'result', 'sent', 1, 0, ?, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')`,
+        )
+        .run(JSON.stringify({ idempotencyKey: 'legacy_out_1', ticketId: 'tkt_legacy', assignmentId: 'asg_legacy_1', text: 'ok' }))
+
+      expect(migrateOutboxChannelIndex(legacyDatabase)).toEqual({ migrated: true })
+      expect(migrateOutboxChannelIndex(legacyDatabase)).toEqual({ migrated: false })
+      expect(migrateOutboxAssignmentIdColumn(legacyDatabase)).toEqual({ migrated: true })
+      expect(migrateOutboxAssignmentIdColumn(legacyDatabase)).toEqual({ migrated: false })
+
+      const backfilled = legacyDatabase
+        .prepare('SELECT assignment_id FROM outbox WHERE id = ?')
+        .get('legacy_out_1') as { assignment_id: string }
+      expect(backfilled.assignment_id).toBe('asg_legacy_1')
+
+      // Drop only the index to verify index-only recovery branch
+      legacyDatabase.exec('DROP INDEX idx_outbox_ticket_assignment;')
+      expect(migrateOutboxAssignmentIdColumn(legacyDatabase)).toEqual({ migrated: true })
       legacyDatabase.close()
+
+      // Verify all PREVIOUS_MEMORY_UPKEEP_PROMPTS migrate cleanly to DEFAULT_MEMORY_UPKEEP_PROMPT
+      expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('famlr_wiki_save')
+      expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('famlr_complete')
+      for (const legacyPrompt of PREVIOUS_MEMORY_UPKEEP_PROMPTS) {
+        store.sources.save(SourceRecordSchema.parse({
+          id: 'cron',
+          title: 'Cron',
+          kind: 'interval',
+          mode: 'auto',
+          enabled: true,
+          config: { jobs: [{ id: 'memory-upkeep', prompt: legacyPrompt, enabled: true }] },
+        }))
+        expect(migrateMemoryUpkeepPrompt(store.sources)).toEqual({ migrated: true })
+        const jobs = store.sources.get('cron')?.config.jobs as Array<{ prompt: string }>
+        expect(jobs[0].prompt).toBe(DEFAULT_MEMORY_UPKEEP_PROMPT)
+      }
+      expect(migrateMemoryUpkeepPrompt(store.sources)).toEqual({ migrated: false })
+
+      // Verify compact ticket projection and store.query.compactTickets
+      const richTicket: Ticket = {
+        ...makeTicket('tkt_compact', 'compact-slug'),
+        goalId: 'goal-1',
+        parentTicketId: 'tkt_parent',
+        repo: 'famlr',
+        deliveryMode: TicketDeliveryMode.MainReview,
+        silentWhenReady: false,
+        inputs: [{ id: 'in_1', kind: 'trigger', triggerId: 'tr_1', text: 'hi', at: '2026-11-28T10:00:00.000Z', isOwner: true }],
+        undelivered: ['in_1'],
+        attention: { id: 'att_1', question: 'Confirm?', at: '2026-11-28T10:01:00.000Z' },
+        assignments: [{
+          id: 'asg_1',
+          state: 'completed',
+          driver: 'codex',
+          model: 'gpt-5',
+          createdAt: '2026-11-28T10:00:00.000Z',
+          report: { state: 'ready', summary: 'All green', at: '2026-11-28T10:02:00.000Z' },
+        }],
+        ended: { reason: 'ready', at: '2026-11-28T10:02:00.000Z' },
+      }
+      store.tickets.save(richTicket)
+      const compactPage = store.query.compactTickets({ ended: true })
+      expect(compactPage.total).toBe(1)
+      expect(compactPage.items[0]).toEqual(toCompactTicket(richTicket))
+      expect(compactPage.items[0]).toMatchObject({
+        id: 'tkt_compact',
+        slug: 'compact-slug',
+        status: 'ready',
+        goalId: 'goal-1',
+        parentTicketId: 'tkt_parent',
+        repo: 'famlr',
+        deliveryMode: TicketDeliveryMode.MainReview,
+        silentWhenReady: false,
+        driver: 'codex',
+        model: 'gpt-5',
+        summary: 'All green',
+        question: 'Confirm?',
+        assignmentCount: 1,
+        inputCount: 1,
+        undeliveredCount: 1,
+      })
 
       const goal: Goal = {
         id: 'goal-1',

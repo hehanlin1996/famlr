@@ -1,6 +1,7 @@
+import type { TicketDeliveryModeValue } from '../../shared/constants.ts'
 import type { Repositories } from './ports.ts'
 import type { Reason } from './reasons.ts'
-import { TicketWorkerState } from '../../shared/constants.ts'
+import { TicketDeliveryMode, TicketWorkerState } from '../../shared/constants.ts'
 import { threadKey } from '../../shared/ids.ts'
 
 export interface ActorReference {
@@ -19,6 +20,12 @@ export interface ChannelReference {
   thread: ThreadReference
   replyTo?: string
   meta?: Record<string, unknown>
+}
+
+export interface OutboundAttachment {
+  path: string
+  kind?: 'image' | 'file'
+  name?: string
 }
 
 export type Strength = 'explicit' | 'inferred'
@@ -165,6 +172,8 @@ export interface WorkerReport {
   question?: string
   silent?: boolean
   notify?: boolean
+  attachments?: OutboundAttachment[]
+  card?: Record<string, unknown>
   requestTicket?: WorkerTicketRequest
   /**
    * Self-scheduled wakeup time (ISO). Only valid with state `waiting`.
@@ -186,11 +195,14 @@ export interface Assignment {
   driver?: string
   model?: string
   cwd?: string
+  worktreePath?: string
+  worktreeRepoPath?: string
   sessionId?: string
   paneId?: string
   createdAt: string
   startedAt?: string
   endedAt?: string
+  resultDeliveredAt?: string
   report?: WorkerReport
 }
 
@@ -256,6 +268,9 @@ export interface Ticket {
   goalId?: string
   parentTicketId?: string
   autonomousHops?: number
+  repo?: string
+  deliveryMode?: TicketDeliveryModeValue
+  silentWhenReady?: boolean
   mandate?: Mandate
   origin: {
     triggerId: string
@@ -274,6 +289,20 @@ export interface Ticket {
   stalledAt?: string
   createdAt: string
   updatedAt: string
+}
+
+/**
+ * Resolves the effective delivery mode for a Ticket (`'main_review'` when linked to a Goal or parent Ticket, else `'engine_auto'`).
+ */
+export function resolveTicketDeliveryMode(
+  ticket: Pick<Ticket, 'deliveryMode' | 'goalId' | 'parentTicketId'>,
+): TicketDeliveryModeValue {
+  if (ticket.deliveryMode !== undefined) {
+    return ticket.deliveryMode
+  }
+  const hasGoal = ticket.goalId !== undefined && ticket.goalId !== ''
+  const hasParent = ticket.parentTicketId !== undefined && ticket.parentTicketId !== ''
+  return hasGoal || hasParent ? TicketDeliveryMode.MainReview : TicketDeliveryMode.EngineAuto
 }
 
 /**
@@ -345,12 +374,14 @@ function isResumableTicket(ticket: Ticket): boolean {
   return ticket.ended.reason !== 'stopped' && ticket.ended.byOwner !== true
 }
 
-function collectThreadOwners(options: {
+interface CollectThreadOwnersOptions {
   thread: Thread
   records: Pick<Repositories, 'tickets'>
   excluded: Set<string>
   owners: string[]
-}): void {
+}
+
+function collectThreadOwners(options: CollectThreadOwnersOptions): void {
   const { thread, records, excluded, owners } = options
   const contextSet = new Set(thread.context)
   for (const ticketId of thread.subscriptions) {
