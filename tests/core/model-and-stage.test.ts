@@ -1,6 +1,7 @@
 import type { Ticket, Trigger } from '../../src/core/index.ts'
 import { describe, expect, it } from 'vitest'
 import { ZodError } from 'zod'
+import { resolveExecutorModel, resolveMainModel } from '../../src/agent/driver.ts'
 import {
   canRetry,
   DomainError,
@@ -162,39 +163,63 @@ describe('core primitives, followupOwners, ticketStage, and MemoryRepositories',
     expect(() => mergePolicyConfig(initial, { sourcePolicies: ['invalid'] })).toThrow(ZodError)
   })
 
-  it('clears stale defaultMainModel and defaultExecutorModel when switching drivers without specifying a new model', () => {
+  it('scopes defaultMainModels and defaultExecutorModels per driver and preserves models across driver switches', () => {
     const initial = PolicyConfigSchema.parse({
       defaultMainDriver: 'agy',
       defaultMainModel: 'gemini-4-hydrogen-medium',
       defaultExecutorDriver: 'codex',
       defaultExecutorModel: 'o3',
+      executorDrivers: {
+        pi: { defaultModel: 'pi-fallback' },
+      },
     })
 
     // Unrelated patch keeps existing models
     const sameDrivers = mergePolicyConfig(initial, { maxWorkers: 5 })
     expect(sameDrivers.defaultMainModel).toBe('gemini-4-hydrogen-medium')
     expect(sameDrivers.defaultExecutorModel).toBe('o3')
+    expect(resolveMainModel(sameDrivers, 'agy')).toBe('gemini-4-hydrogen-medium')
+    expect(resolveMainModel(sameDrivers, 'traex')).toBeUndefined()
 
-    // Switching drivers without explicit model clears the stale model
-    const switchedImplicit = mergePolicyConfig(initial, {
+    // Switching drivers without explicit model migrates old legacy model into per-driver map & clears legacy field
+    const switchedToTraex = mergePolicyConfig(initial, {
       defaultMainDriver: 'traex',
       defaultExecutorDriver: 'traex',
     })
-    expect(switchedImplicit.defaultMainDriver).toBe('traex')
-    expect(switchedImplicit.defaultMainModel).toBeUndefined()
-    expect(switchedImplicit.defaultExecutorDriver).toBe('traex')
-    expect(switchedImplicit.defaultExecutorModel).toBeUndefined()
+    expect(switchedToTraex.defaultMainDriver).toBe('traex')
+    expect(switchedToTraex.defaultMainModel).toBeUndefined()
+    expect(switchedToTraex.defaultMainModels).toEqual({ agy: 'gemini-4-hydrogen-medium' })
+    expect(switchedToTraex.defaultExecutorDriver).toBe('traex')
+    expect(switchedToTraex.defaultExecutorModel).toBeUndefined()
+    expect(switchedToTraex.defaultExecutorModels).toEqual({ codex: 'o3' })
+    expect(resolveMainModel(switchedToTraex, 'traex')).toBeUndefined()
+    expect(resolveMainModel(switchedToTraex, 'agy')).toBe('gemini-4-hydrogen-medium')
+    expect(resolveExecutorModel(switchedToTraex, 'traex')).toBeUndefined()
+    expect(resolveExecutorModel(switchedToTraex, 'codex')).toBe('o3')
+    expect(resolveExecutorModel(switchedToTraex, 'pi')).toBe('pi-fallback')
 
-    // Switching drivers with explicit model applies the new model
-    const switchedExplicit = mergePolicyConfig(initial, {
+    // Switching back restores agy's remembered model; explicit legacy model writes into the active driver's map
+    const switchedBackWithNew = mergePolicyConfig(switchedToTraex, {
+      defaultMainDriver: 'agy',
+      defaultExecutorModels: { traex: 'glm-5.4', pi: 'pi-scoped' },
+    })
+    expect(resolveMainModel(switchedBackWithNew, 'agy')).toBe('gemini-4-hydrogen-medium')
+    expect(resolveExecutorModel(switchedBackWithNew, 'traex')).toBe('glm-5.4')
+    expect(resolveExecutorModel(switchedBackWithNew, 'pi')).toBe('pi-scoped')
+    expect(resolveExecutorModel(switchedBackWithNew, 'pi', 'explicit-model')).toBe('explicit-model')
+
+    // Clearing a driver's model via null or '' removes it and clears legacy field if active
+    const withLegacyAndScoped = mergePolicyConfig(switchedBackWithNew, {
       defaultMainDriver: 'codex',
       defaultMainModel: 'gpt-5',
-      defaultExecutorDriver: 'agy',
-      defaultExecutorModel: 'gemini-2.5-pro',
     })
-    expect(switchedExplicit.defaultMainDriver).toBe('codex')
-    expect(switchedExplicit.defaultMainModel).toBe('gpt-5')
-    expect(switchedExplicit.defaultExecutorDriver).toBe('agy')
-    expect(switchedExplicit.defaultExecutorModel).toBe('gemini-2.5-pro')
+    expect(withLegacyAndScoped.defaultMainModels?.codex).toBe('gpt-5')
+    const cleared = mergePolicyConfig(withLegacyAndScoped, {
+      defaultMainModels: { codex: null, agy: '' },
+      defaultExecutorModels: { traex: null, codex: null },
+    })
+    expect(cleared.defaultMainModel).toBeUndefined()
+    expect(cleared.defaultMainModels).toBeUndefined()
+    expect(cleared.defaultExecutorModels).toEqual({ pi: 'pi-scoped' })
   })
 })

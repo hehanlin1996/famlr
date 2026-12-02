@@ -81,6 +81,23 @@ export function validateExecutorRouteDriver(
   return undefined
 }
 
+function pickNonEmptyModel(...candidates: Array<string | undefined>): string | undefined {
+  return candidates.find(candidate => candidate !== undefined && candidate !== '')
+}
+
+/**
+ * Resolves the model for the main agent launch without leaking defaultMainModel across drivers.
+ */
+export function resolveMainModel(
+  policy: PolicyConfig,
+  driver: DriverKind,
+): string | undefined {
+  return pickNonEmptyModel(
+    policy.defaultMainModels?.[driver],
+    driver === policy.defaultMainDriver ? policy.defaultMainModel : undefined,
+  )
+}
+
 /**
  * Resolves the model for an executor launch without leaking defaultExecutorModel across drivers.
  */
@@ -89,17 +106,12 @@ export function resolveExecutorModel(
   driver: DriverKind,
   explicitModel?: string,
 ): string | undefined {
-  if (explicitModel !== undefined && explicitModel !== '') {
-    return explicitModel
-  }
-  const driverDefault = policy.executorDrivers?.[driver]?.defaultModel
-  if (driverDefault !== undefined && driverDefault !== '') {
-    return driverDefault
-  }
-  if (driver === policy.defaultExecutorDriver) {
-    return policy.defaultExecutorModel
-  }
-  return undefined
+  return pickNonEmptyModel(
+    explicitModel,
+    policy.defaultExecutorModels?.[driver],
+    policy.executorDrivers?.[driver]?.defaultModel,
+    driver === policy.defaultExecutorDriver ? policy.defaultExecutorModel : undefined,
+  )
 }
 
 /**

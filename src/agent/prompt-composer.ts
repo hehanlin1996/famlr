@@ -6,7 +6,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { asRecord, optionalNonEmptyString } from '../shared/json.ts'
 import { renderSourcePromptSummary } from '../shared/source-adapters.ts'
-import { asDriverKind, resolveAvailableExecutorDrivers } from './driver.ts'
+import { asDriverKind, resolveAvailableExecutorDrivers, resolveExecutorModel, resolveMainModel } from './driver.ts'
 
 function readOptionalFile(filePath: string): string {
   try {
@@ -110,15 +110,19 @@ function renderPolicySection(
   sources?: SourceRecord[],
   installedDrivers?: ReadonlySet<DriverKind>,
 ): string {
+  const mainKind = asDriverKind(policy.defaultMainDriver)
+  const executorKind = asDriverKind(policy.defaultExecutorDriver)
+  const mainModel = mainKind ? resolveMainModel(policy, mainKind) : policy.defaultMainModel
+  const executorModel = executorKind ? resolveExecutorModel(policy, executorKind) : policy.defaultExecutorModel
   const lines: string[] = [
     '## Policy & Proactive Rules (from SQLite PolicyConfig)',
     `- paused: ${policy.paused}`,
     `- acceptMode: ${policy.acceptMode}`,
     `- maxWorkers: ${policy.maxWorkers}`,
     `- defaultMainDriver: ${policy.defaultMainDriver}`,
-    ...(policy.defaultMainModel === undefined ? [] : [`- defaultMainModel: ${policy.defaultMainModel}`]),
+    ...(mainModel === undefined ? [] : [`- defaultMainModel: ${mainModel}`]),
     `- defaultExecutorDriver: ${policy.defaultExecutorDriver}`,
-    ...(policy.defaultExecutorModel === undefined ? [] : [`- defaultExecutorModel: ${policy.defaultExecutorModel}`]),
+    ...(executorModel === undefined ? [] : [`- defaultExecutorModel: ${executorModel}`]),
     renderQuietHours(policy.quietHours),
     ...renderSourcePolicies(policy.sourcePolicies),
     ...renderEnabledSourceSummaries(sources),

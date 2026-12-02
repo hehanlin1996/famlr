@@ -10,7 +10,7 @@ import path from 'node:path'
 import { latestAssignment, logStderr } from '../../core/index.ts'
 import { AgentPaneStateValue, DriverKindValue } from '../../shared/constants.ts'
 import { sleep } from '../../shared/runtime.ts'
-import { asDriverKind, resolveExecutorModel } from '../driver.ts'
+import { asDriverKind, resolveExecutorModel, resolveMainModel } from '../driver.ts'
 import { projectRuntimeSkills } from '../drivers/skill-injection.ts'
 import { composeExecutorPrompt, composeMainPrompt } from '../prompt-composer.ts'
 import { ticketIdFromAgentName, workerAgentName } from './types.ts'
@@ -105,7 +105,8 @@ function isMainSpecMismatched(options: {
   if (!saved) {
     return true
   }
-  if (saved.driver !== policy.defaultMainDriver || saved.model !== (policy.defaultMainModel ?? null)) {
+  const expectedModel = resolveMainModel(policy, asDriverKind(policy.defaultMainDriver) ?? DriverKindValue.Claude) ?? null
+  if (saved.driver !== policy.defaultMainDriver || saved.model !== expectedModel) {
     return true
   }
   if (saved.paneId === undefined || saved.paneId !== paneId) {
@@ -311,7 +312,7 @@ export class PaneLifecycle {
     logStderr('session', 'main.recycled', {
       paneId: info.paneId,
       driver: policy.defaultMainDriver,
-      model: policy.defaultMainModel ?? 'default',
+      model: resolveMainModel(policy, asDriverKind(policy.defaultMainDriver) ?? DriverKindValue.Claude) ?? 'default',
     })
     return true
   }
@@ -347,6 +348,7 @@ export class PaneLifecycle {
     if (await this.canReuseOrDeferMainPane(policy)) {
       return
     }
+    const mainModel = resolveMainModel(policy, driver.kind)
     const sessionId = driver.kind === DriverKindValue.Claude ? randomUUID() : undefined
     const launch = driver.prepareLaunch({
       agentName: MAIN_AGENT_NAME,
@@ -364,7 +366,7 @@ export class PaneLifecycle {
         installedDrivers: this.getInstalledDrivers(),
       }),
       sessionId,
-      model: policy.defaultMainModel,
+      model: mainModel,
       cwd: this.opts.wikiDir,
     })
 
@@ -377,7 +379,7 @@ export class PaneLifecycle {
     })
     writeMainLaunchSpec(this.opts.runtimeDir, {
       driver: policy.defaultMainDriver,
-      model: policy.defaultMainModel ?? null,
+      model: mainModel ?? null,
       paneId: pane.paneId,
       socketPath: this.opts.socketPath,
       mcpCommand: this.opts.mcpCommand ?? null,

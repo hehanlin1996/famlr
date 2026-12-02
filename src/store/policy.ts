@@ -75,6 +75,17 @@ export const ExecutorDriverPolicySchema = z.object({
 
 export type ExecutorDriverPolicy = z.infer<typeof ExecutorDriverPolicySchema>
 
+const DriverKindEnumSchema = z.enum([
+  DriverKindValue.Claude,
+  DriverKindValue.Codex,
+  DriverKindValue.Agy,
+  DriverKindValue.Traex,
+  DriverKindValue.Pi,
+  DriverKindValue.Dsh,
+])
+
+const DriverModelMapSchema = z.partialRecord(DriverKindEnumSchema, z.string().min(1))
+
 export const PolicyConfigSchema = z.object({
   ownerOpenId: z.string().default(''),
   paused: z.boolean().default(false),
@@ -86,16 +97,11 @@ export const PolicyConfigSchema = z.object({
   stallNudgeDelayMs: z.number().int().min(0).max(600_000).default(30_000),
   defaultMainDriver: z.string().min(1).default('claude'),
   defaultMainModel: z.string().min(1).optional(),
+  defaultMainModels: DriverModelMapSchema.optional(),
   defaultExecutorDriver: z.string().min(1).default('claude'),
   defaultExecutorModel: z.string().min(1).optional(),
-  executorDrivers: z.partialRecord(z.enum([
-    DriverKindValue.Claude,
-    DriverKindValue.Codex,
-    DriverKindValue.Agy,
-    DriverKindValue.Traex,
-    DriverKindValue.Pi,
-    DriverKindValue.Dsh,
-  ]), ExecutorDriverPolicySchema).optional(),
+  defaultExecutorModels: DriverModelMapSchema.optional(),
+  executorDrivers: z.partialRecord(DriverKindEnumSchema, ExecutorDriverPolicySchema).optional(),
   acceptMode: z.enum(['off', 'observe', 'auto']).default('observe'),
   sourceCrudApproval: z.enum([ApprovalModeValue.Auto, ApprovalModeValue.RequireApproval]).default(ApprovalModeValue.RequireApproval),
   sourcePolicies: z.record(z.string(), SourcePolicySchema).default({}),
@@ -124,14 +130,59 @@ function mergePerKeyRecord(currentMap: unknown, incomingMap: unknown): unknown {
   return merged
 }
 
-function shouldClearStaleModel(
+function mergeDriverModelMap(currentMap: unknown, incomingMap: unknown): Record<string, unknown> | undefined {
+  const base = asRecord(currentMap) ? { ...(currentMap as Record<string, unknown>) } : {}
+  const incoming = asRecord(incomingMap)
+  if (!incoming) {
+    return Object.keys(base).length > 0 ? base : undefined
+  }
+  for (const [key, value] of Object.entries(incoming)) {
+    if (value === null || value === '') {
+      delete base[key]
+    }
+    else {
+      base[key] = value
+    }
+  }
+  return Object.keys(base).length > 0 ? base : undefined
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined
+}
+
+function isClearingValue(record: Record<string, unknown> | undefined, key: string): boolean {
+  const value = record?.[key]
+  return value === null || value === ''
+}
+
+function syncRoleDriverModels(
   current: PolicyConfig,
   patch: Record<string, unknown>,
-  keys: readonly ['defaultMainDriver' | 'defaultExecutorDriver', 'defaultMainModel' | 'defaultExecutorModel'],
-): boolean {
-  const [driverKey, modelKey] = keys
-  const nextDriver = patch[driverKey]
-  return nextDriver !== undefined && nextDriver !== current[driverKey] && !Object.hasOwn(patch, modelKey)
+  keys: readonly [
+    'defaultMainDriver' | 'defaultExecutorDriver',
+    'defaultMainModel' | 'defaultExecutorModel',
+    'defaultMainModels' | 'defaultExecutorModels',
+  ],
+): { modelMap: Record<string, unknown> | undefined, shouldClearLegacyModel: boolean } {
+  const [driverKey, modelKey, mapKey] = keys
+  const currentDriver = current[driverKey]
+  const nextDriver = nonEmptyString(patch[driverKey]) ?? currentDriver
+  const hasDriverChanged = nextDriver !== currentDriver
+  const modelMap = mergeDriverModelMap(current[mapKey], patch[mapKey]) ?? {}
+  if (hasDriverChanged && current[modelKey] !== undefined && modelMap[currentDriver] === undefined) {
+    modelMap[currentDriver] = current[modelKey]
+  }
+  const explicitLegacy = nonEmptyString(patch[modelKey])
+  if (explicitLegacy !== undefined) {
+    modelMap[nextDriver] = explicitLegacy
+  }
+  const wasEffectiveCleared = isClearingValue(asRecord(patch[mapKey]), nextDriver)
+  const shouldClearLegacyModel = (hasDriverChanged && !Object.hasOwn(patch, modelKey)) || wasEffectiveCleared
+  return {
+    modelMap: Object.keys(modelMap).length > 0 ? modelMap : undefined,
+    shouldClearLegacyModel,
+  }
 }
 
 /**
@@ -140,16 +191,20 @@ function shouldClearStaleModel(
 export function mergePolicyConfig(current: PolicyConfig, patch: Record<string, unknown>): PolicyConfig {
   const sourcePolicies = mergePerKeyRecord(current.sourcePolicies, patch.sourcePolicies)
   const executorDrivers = mergePerKeyRecord(current.executorDrivers, patch.executorDrivers)
+  const mainSync = syncRoleDriverModels(current, patch, ['defaultMainDriver', 'defaultMainModel', 'defaultMainModels'])
+  const executorSync = syncRoleDriverModels(current, patch, ['defaultExecutorDriver', 'defaultExecutorModel', 'defaultExecutorModels'])
   const merged: Record<string, unknown> = {
     ...current,
     ...patch,
     sourcePolicies,
+    defaultMainModels: mainSync.modelMap,
+    defaultExecutorModels: executorSync.modelMap,
     ...(executorDrivers !== undefined && { executorDrivers }),
   }
-  if (shouldClearStaleModel(current, patch, ['defaultMainDriver', 'defaultMainModel'])) {
+  if (mainSync.shouldClearLegacyModel) {
     delete merged.defaultMainModel
   }
-  if (shouldClearStaleModel(current, patch, ['defaultExecutorDriver', 'defaultExecutorModel'])) {
+  if (executorSync.shouldClearLegacyModel) {
     delete merged.defaultExecutorModel
   }
   return PolicyConfigSchema.parse(merged)
