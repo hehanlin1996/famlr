@@ -142,6 +142,7 @@ export interface DriverLaunchSpec {
   promptPath: string
   hooksPath: string
   mcpReadyFile?: string
+  mcpWarmupPrompt?: string
 }
 
 export interface AgentDriver {
