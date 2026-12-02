@@ -33,6 +33,8 @@ export interface SessionManagerOptions {
   executorBusToken?: string
   detectInstalledDrivers?: () => ReadonlySet<DriverKind>
   submitGraceMs?: number
+  mcpReadyTimeoutMs?: number
+  mcpReadyPollMs?: number
 }
 
 export interface ReportReplyFallback {

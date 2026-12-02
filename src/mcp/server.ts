@@ -9,6 +9,7 @@ export interface McpServerOptions {
   input?: Readable
   output?: Writable
   logError?: (message: string) => void
+  onToolsListed?: () => void
   serverName?: string
   serverVersion?: string
 }
@@ -40,6 +41,7 @@ interface StreamListeners {
 }
 
 const CONTENT_LENGTH_PREFIX_REGEX = /^Content-Length:\s*(\d+)/i
+const TOOLS_LIST_METHOD = 'tools/list'
 
 function findHeaderBoundary(buffer: Buffer): { headerEnd: number, delimiterLength: number } | undefined {
   const crlfIndex = buffer.indexOf('\r\n\r\n')
@@ -62,6 +64,7 @@ export class McpServer {
   private readonly input: Readable
   private readonly output: Writable
   private readonly logError: (message: string) => void
+  private readonly onToolsListed?: () => void
   private readonly serverName: string
   private readonly serverVersion: string
   private useContentLengthFraming = false
@@ -75,6 +78,7 @@ export class McpServer {
     this.input = options.input ?? process.stdin
     this.output = options.output ?? process.stdout
     this.logError = options.logError ?? (message => process.stderr.write(`${message}\n`))
+    this.onToolsListed = options.onToolsListed
     this.serverName = options.serverName ?? 'famlr-mcp'
     this.serverVersion = options.serverVersion ?? '0.1.0'
   }
@@ -139,11 +143,23 @@ export class McpServer {
     try {
       const result = await this.dispatch(request.method, request.params ?? {})
       this.writeResponse({ jsonrpc: '2.0', id, result })
+      if (request.method === TOOLS_LIST_METHOD) {
+        this.notifyToolsListed()
+      }
     }
     catch (error) {
       const rpcError = toRpcError(error)
       this.logError(`[famlr-mcp] ${request.method} error: ${rpcError.message}`)
       this.writeResponse({ jsonrpc: '2.0', id, error: rpcError })
+    }
+  }
+
+  private notifyToolsListed(): void {
+    try {
+      this.onToolsListed?.()
+    }
+    catch (error) {
+      this.logError(`[famlr-mcp] onToolsListed error: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
@@ -222,7 +238,7 @@ export class McpServer {
       case 'prompts/list': {
         return { prompts: [] }
       }
-      case 'tools/list': {
+      case TOOLS_LIST_METHOD: {
         return {
           tools: Array.from(this.tools.values(), t => ({
             name: t.name,

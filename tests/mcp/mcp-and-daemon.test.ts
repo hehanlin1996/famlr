@@ -20,7 +20,7 @@ import { BusServer } from '../../src/bus/server.ts'
 import { goalsList, goalsShow, goalsUpdateStatus, runInternalCommand } from '../../src/cli/commands/index.ts'
 import { buildPolicyView, Engine } from '../../src/core/index.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
-import { resolveMcpConnectionOptions } from '../../src/mcp/config.ts'
+import { resolveMcpConnectionOptions, writeMcpReadyMarker } from '../../src/mcp/config.ts'
 import { McpServer } from '../../src/mcp/server.ts'
 import { createMcpTools } from '../../src/mcp/tools.ts'
 import { DurableOutbox, EffectsQueue, openSqliteStore, PolicyConfigSchema } from '../../src/store/index.ts'
@@ -1446,5 +1446,70 @@ describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
     const outboxItems = outbox.items.filter(item => item.ticketId === ticketId && item.kind === 'result')
     expect(outboxItems).toHaveLength(1)
     expect(outboxItems[0].message.text).toBe('Main polished reply')
+  })
+
+  it('writes MCP ready marker on tools/list and isolates onToolsListed errors', async () => {
+    const temporaryDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-mcp-ready-'))
+    try {
+      const readyPath = path.join(temporaryDirectory, 'nested', 'mcp-ready.json')
+      expect(resolveMcpConnectionOptions(['--ready-file', readyPath], {}).mcpReadyFile).toBe(readyPath)
+      expect(resolveMcpConnectionOptions([], { FAMLR_MCP_READY_FILE: readyPath }).mcpReadyFile).toBe(readyPath)
+
+      writeMcpReadyMarker()
+      expect(fs.existsSync(readyPath)).toBe(false)
+
+      const input = new PassThrough()
+      const output = new PassThrough()
+      const chunks: string[] = []
+      output.on('data', (chunk: Buffer) => {
+        chunks.push(chunk.toString('utf8'))
+      })
+
+      const server = new McpServer({
+        tools: [],
+        input,
+        output,
+        onToolsListed: () => writeMcpReadyMarker(readyPath),
+      })
+      server.start()
+      input.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} })}\n`)
+      await new Promise(r => setTimeout(r, 30))
+      server.close()
+
+      expect(chunks.join('')).toContain('"tools":[]')
+      const marker = JSON.parse(fs.readFileSync(readyPath, 'utf8')) as { readyAt?: string, pid?: number }
+      expect(marker.readyAt).toBeTruthy()
+      expect(marker.pid).toBe(process.pid)
+
+      const errorLogs: string[] = []
+      const input2 = new PassThrough()
+      const output2 = new PassThrough()
+      const chunks2: string[] = []
+      output2.on('data', (chunk: Buffer) => {
+        chunks2.push(chunk.toString('utf8'))
+      })
+
+      const throwingServer = new McpServer({
+        tools: [],
+        input: input2,
+        output: output2,
+        logError: (message) => {
+          errorLogs.push(message)
+        },
+        onToolsListed: () => {
+          throw new Error('disk full')
+        },
+      })
+      throwingServer.start()
+      input2.write(`${JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })}\n`)
+      await new Promise(r => setTimeout(r, 30))
+      throwingServer.close()
+
+      expect(chunks2.join('')).toContain('"id":2')
+      expect(errorLogs.some(line => line.includes('onToolsListed error: disk full'))).toBe(true)
+    }
+    finally {
+      fs.rmSync(temporaryDirectory, { recursive: true, force: true })
+    }
   })
 })

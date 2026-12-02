@@ -106,7 +106,17 @@ export class AgyDriver implements AgentDriver {
       },
     }
 
-    const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, hooksPayload, DriverKindValue.Agy)
+    const mcpReadyFile = path.join(context.runtimeDir, 'mcp-ready.json')
+    fs.rmSync(mcpReadyFile, { force: true })
+
+    const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(
+      context,
+      hooksPayload,
+      {
+        driverKind: DriverKindValue.Agy,
+        extraMcpEnvironment: { FAMLR_MCP_READY_FILE: mcpReadyFile },
+      },
+    )
     const isAutonomous = context.autonomous !== false
     const settingsPath = path.join(context.runtimeDir, 'agy-settings.json')
     const settingsPayload = buildAgySettings({
@@ -139,6 +149,7 @@ export class AgyDriver implements AgentDriver {
       mcpConfigPath,
       promptPath,
       hooksPath,
+      mcpReadyFile,
     }
   }
 }

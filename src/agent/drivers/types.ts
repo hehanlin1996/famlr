@@ -141,6 +141,7 @@ export interface DriverLaunchSpec {
   mcpConfigPath: string
   promptPath: string
   hooksPath: string
+  mcpReadyFile?: string
 }
 
 export interface AgentDriver {
@@ -178,15 +179,18 @@ function buildMcpServerEnvironment(baseEnvironment: Record<string, string>): Rec
 export function writeCommonRuntimeFiles(
   context: DriverLaunchContext,
   hooksPayload: unknown,
-  driverKind?: DriverKind,
+  options?: { driverKind?: DriverKind, extraMcpEnvironment?: Record<string, string> },
 ): { mcpConfigPath: string, promptPath: string, hooksPath: string, env: Record<string, string> } {
   fs.mkdirSync(context.runtimeDir, { recursive: true })
   projectRuntimeSkills({
     cwd: context.cwd,
     famlrHome: context.famlrHome,
-    driverKind,
+    driverKind: options?.driverKind,
   })
   const environment = buildAgentEnvironment(context)
+  const mcpEnvironment = options?.extraMcpEnvironment
+    ? { ...environment, ...options.extraMcpEnvironment }
+    : environment
   const mcpCommand = context.mcpCommand ?? 'famlr-mcp'
   const mcpArguments = context.mcpArgs ?? []
 
@@ -200,7 +204,7 @@ export function writeCommonRuntimeFiles(
         type: 'stdio',
         command: mcpCommand,
         args: mcpArguments,
-        env: buildMcpServerEnvironment(environment),
+        env: buildMcpServerEnvironment(mcpEnvironment),
       },
     },
   }

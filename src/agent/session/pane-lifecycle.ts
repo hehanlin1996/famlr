@@ -9,6 +9,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { latestAssignment, logStderr } from '../../core/index.ts'
 import { AgentPaneStateValue, DriverKindValue } from '../../shared/constants.ts'
+import { sleep } from '../../shared/runtime.ts'
 import { asDriverKind, resolveExecutorModel } from '../driver.ts'
 import { projectRuntimeSkills } from '../drivers/skill-injection.ts'
 import { composeExecutorPrompt, composeMainPrompt } from '../prompt-composer.ts'
@@ -201,6 +202,39 @@ export class PaneLifecycle {
     projectRuntimeSkills({ cwd: this.opts.wikiDir, famlrHome, driverKind })
   }
 
+  private async waitForMcpReady(readyFile: string | undefined, agentName: string): Promise<void> {
+    if (readyFile === undefined || readyFile === '') {
+      return
+    }
+    const timeoutMs = this.opts.mcpReadyTimeoutMs ?? 0
+    if (timeoutMs <= 0) {
+      return
+    }
+    const pollMs = this.opts.mcpReadyPollMs ?? 100
+    const startedAt = Date.now()
+    while (Date.now() - startedAt < timeoutMs) {
+      if (fs.existsSync(readyFile)) {
+        await sleep(Math.min(200, pollMs * 2))
+        logStderr('session', 'mcp.ready', { agentName, waitMs: Date.now() - startedAt })
+        return
+      }
+      await sleep(pollMs)
+    }
+    logStderr('session', 'mcp.ready.timeout', { agentName, timeoutMs })
+  }
+
+  private shouldWaitForMcpReady(readyFile: string | undefined): boolean {
+    return (this.opts.mcpReadyTimeoutMs ?? 0) > 0
+      && readyFile !== undefined
+      && readyFile !== ''
+  }
+
+  private resolveWorkerSessionId(driverName: DriverKind, resumeSessionId: string | undefined): string | undefined {
+    const isFreshClaude = driverName === DriverKindValue.Claude
+      && (resumeSessionId === undefined || resumeSessionId === '')
+    return isFreshClaude ? randomUUID() : undefined
+  }
+
   getAgentDriverKind(agentName: string): DriverKind {
     const policy = this.opts.getPolicy()
     if (agentName === MAIN_AGENT_NAME) {
@@ -310,6 +344,7 @@ export class PaneLifecycle {
       title: MAIN_AGENT_NAME,
       displayAgent: 'Famlr Main',
     })
+    await this.waitForMcpReady(launch.mcpReadyFile, MAIN_AGENT_NAME)
   }
 
   async ensureWorkerPane(
@@ -326,8 +361,7 @@ export class PaneLifecycle {
     const famlrHome = this.getFamlrHome()
     const cwd = assignment.cwd ?? path.join(famlrHome, 'work', `${ticket.id}-${ticket.slug}`)
     fs.mkdirSync(cwd, { recursive: true })
-    const shouldPreassignSessionId = driverName === DriverKindValue.Claude && (resumeSessionId === undefined || resumeSessionId === '')
-    const sessionId = shouldPreassignSessionId ? randomUUID() : undefined
+    const sessionId = this.resolveWorkerSessionId(driverName, resumeSessionId)
 
     const launch = driver.prepareLaunch({
       agentName,
@@ -350,6 +384,10 @@ export class PaneLifecycle {
       cwd,
     })
 
+    const shouldWaitMcp = this.shouldWaitForMcpReady(launch.mcpReadyFile)
+    const hasExistingPane = shouldWaitMcp
+      ? (await this.opts.host.getAgentState(agentName)) !== AgentPaneStateValue.Missing
+      : false
     const pane = await this.opts.host.ensureAgentPane({
       agentName,
       kind: launch.herdrKind,
@@ -362,6 +400,9 @@ export class PaneLifecycle {
       displayAgent: `Executor ${ticket.slug} (${driverName})`,
       tokens: { ticket: ticket.id, driver: driverName },
     })
+    if (shouldWaitMcp && !hasExistingPane) {
+      await this.waitForMcpReady(launch.mcpReadyFile, agentName)
+    }
     return { ...pane, sessionId: pane.sessionId ?? sessionId, driverName }
   }
 
