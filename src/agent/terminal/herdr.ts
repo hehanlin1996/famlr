@@ -1,5 +1,5 @@
 import type { DriverKind } from '../drivers/index.ts'
-import type { ManagedPaneEntry } from './herdr-parsers.ts'
+import type { ManagedPaneEntry, ManagedPaneTimings } from './herdr-parsers.ts'
 import type {
   AgentPaneState,
   EnsureAgentPaneSpec,
@@ -21,10 +21,12 @@ import {
   extractRecordArray,
   extractTextFromReadResult,
   findMatchingWorkspaceId,
+  isManagedPaneBooted,
   isUnsupportedKindError,
   parseAgentInfoFromJson,
   parseJsonSafe,
   resolveManagedPaneState,
+  resolveManagedPaneTimings,
 } from './herdr-parsers.ts'
 import {
   extractStartupGateKey,
@@ -58,6 +60,7 @@ export interface HerdrHostOptions {
   herdrBin?: string
   exec?: ExecCommandFunction
   spawnServer?: () => void
+  managedPaneTimings?: Partial<ManagedPaneTimings>
 }
 
 /**
@@ -69,6 +72,7 @@ export class HerdrHost implements TerminalHost {
   private readonly herdrBin: string
   private readonly exec: ExecCommandFunction
   private readonly spawnServer?: () => void
+  private readonly managedPaneTimings: ManagedPaneTimings
   private readonly managedPanes = new Map<string, ManagedPaneEntry>()
   private readonly kindByAgent = new Map<string, DriverKind>()
   private readonly managedSnapshots = new Map<string, { text: string, changedAtMs: number }>()
@@ -82,6 +86,7 @@ export class HerdrHost implements TerminalHost {
     this.defaultCwd = options.defaultCwd ?? process.cwd()
     this.herdrBin = options.herdrBin ?? 'herdr'
     this.exec = options.exec ?? defaultExecCommand
+    this.managedPaneTimings = resolveManagedPaneTimings(Boolean(options.exec), options.managedPaneTimings)
     this.spawnServer = options.spawnServer ?? (options.exec
       ? undefined
       : () => {
@@ -346,8 +351,28 @@ export class HerdrHost implements TerminalHost {
       throw new Error(`herdr --session ${this.sessionName} pane run failed: ${detail}`)
     }
     this.managedPanes.set(spec.agentName, { paneId, kind: spec.kind, cwd: spec.cwd })
+    await this.waitForManagedPaneBoot(paneId)
     await this.acceptInteractiveGates({ agentName: spec.agentName, kind: spec.kind, paneId })
     return this.resolveFinalPaneInfo(spec, paneId)
+  }
+
+  private async waitForManagedPaneBoot(paneId: string): Promise<void> {
+    if (this.managedPaneTimings.bootWaitMs <= 0) {
+      return
+    }
+    const deadline = Date.now() + this.managedPaneTimings.bootWaitMs
+    const rawBaseline = await this.readPaneVisibleText(paneId, 40)
+    const baseline = rawBaseline.trim()
+    if (isManagedPaneBooted(baseline, baseline)) {
+      return
+    }
+    while (Date.now() < deadline) {
+      await sleep(this.managedPaneTimings.bootPollMs)
+      const screenText = await this.readPaneVisibleText(paneId, 40)
+      if (isManagedPaneBooted(screenText, baseline)) {
+        return
+      }
+    }
   }
 
   private async resolveFinalPaneInfo(spec: EnsureAgentPaneSpec, paneId: string): Promise<PaneInfo> {
@@ -439,6 +464,9 @@ export class HerdrHost implements TerminalHost {
     const managed = this.managedPanes.get(agentName)
     if (managed) {
       await this.runHerdr([PANE_COMMAND, 'send-text', managed.paneId, text])
+      if (this.managedPaneTimings.submitDelayMs > 0) {
+        await sleep(this.managedPaneTimings.submitDelayMs)
+      }
       await this.runHerdr([PANE_COMMAND, 'send-keys', managed.paneId, 'Enter'])
       return
     }

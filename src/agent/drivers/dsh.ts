@@ -10,7 +10,7 @@ export class DshDriver implements AgentDriver {
 
   prepareLaunch(context: DriverLaunchContext): DriverLaunchSpec {
     const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, {})
-    const profile = context.dshProfile ?? 'headless'
+    const profile = context.dshProfile ?? 'tui'
     const arguments_: string[] = ['--profile', profile]
 
     if (context.resumeSessionId !== undefined && context.resumeSessionId !== '') {

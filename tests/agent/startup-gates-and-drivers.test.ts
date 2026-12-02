@@ -527,4 +527,75 @@ describe('e2E: main agent startup gates, managed Herdr panes, and DeliveryQueue 
       store.close()
     }
   })
+
+  it('waits for managed pane boot and settles before Enter when boot/submit delays are configured', async () => {
+    const cwd = makeTemporaryDirectory()
+    const sim: ManagedPaneSim = {
+      hasPane: false,
+      isGateCleared: true,
+      screenText: '',
+      sentTexts: [],
+      sentKeys: [],
+    }
+    const baseExec = createManagedHerdrExec(sim)
+    let readCount = 0
+    const pollingExec: ExecCommandFunction = async (command, arguments_, options) => {
+      if (arguments_.includes('read')) {
+        readCount += 1
+        if (readCount >= 2) {
+          sim.screenText = 'traex ready\n> '
+        }
+      }
+      return baseExec(command, arguments_, options)
+    }
+
+    const host = new HerdrHost({
+      sessionName: 'managed-boot',
+      defaultCwd: cwd,
+      exec: pollingExec,
+      managedPaneTimings: { bootWaitMs: 50, bootPollMs: 5, submitDelayMs: 5 },
+    })
+    const pane = await host.ensureAgentPane({
+      agentName: 'famlr-main',
+      kind: 'traex',
+      cwd,
+      args: [],
+    })
+    expect(pane.paneId).toBe('w1:p2')
+    expect(readCount).toBeGreaterThanOrEqual(2)
+
+    await host.submitPrompt('famlr-main', 'hello delayed')
+    expect(sim.sentTexts).toEqual(['hello delayed'])
+    expect(sim.sentKeys).toContainEqual(['Enter'])
+
+    const alreadyBootedSim: ManagedPaneSim = {
+      hasPane: false,
+      isGateCleared: true,
+      screenText: 'traex ready\n> ',
+      sentTexts: [],
+      sentKeys: [],
+    }
+    const fastHost = new HerdrHost({
+      sessionName: 'managed-fast',
+      defaultCwd: cwd,
+      exec: createManagedHerdrExec(alreadyBootedSim),
+      managedPaneTimings: { bootWaitMs: 50, bootPollMs: 5 },
+    })
+    await fastHost.ensureAgentPane({ agentName: 'famlr-fast', kind: 'traex', cwd, args: [] })
+
+    const shellOnlySim: ManagedPaneSim = {
+      hasPane: false,
+      isGateCleared: true,
+      screenText: 'zsh %',
+      sentTexts: [],
+      sentKeys: [],
+    }
+    const timeoutHost = new HerdrHost({
+      sessionName: 'managed-timeout',
+      defaultCwd: cwd,
+      exec: createManagedHerdrExec(shellOnlySim),
+      managedPaneTimings: { bootWaitMs: 15, bootPollMs: 5 },
+    })
+    await timeoutHost.ensureAgentPane({ agentName: 'famlr-timeout', kind: 'traex', cwd, args: [] })
+  })
 })
