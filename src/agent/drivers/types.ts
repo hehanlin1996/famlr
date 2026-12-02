@@ -4,6 +4,7 @@ import path from 'node:path'
 import process from 'node:process'
 import { DriverKindValue } from '../../shared/constants.ts'
 import { resolveExecutable } from '../../shared/runtime.ts'
+import { installExecutorSandboxShims } from './executor-sandbox.ts'
 import { projectRuntimeSkills } from './skill-injection.ts'
 
 export type DriverKind = 'claude' | 'codex' | 'agy' | 'traex' | 'pi' | 'dsh'
@@ -189,6 +190,24 @@ function buildMcpServerEnvironment(baseEnvironment: Record<string, string>): Rec
   return nextPath === '' ? baseEnvironment : { ...baseEnvironment, PATH: nextPath }
 }
 
+export function shellQuote(argument: string): string {
+  const escaped = argument.replaceAll('\'', String.raw`'\''`)
+  return `'${escaped}'`
+}
+
+export function resolveCliInvocation(bin: string): string[] {
+  return bin.endsWith('.js') || bin.endsWith('.mjs') || bin.endsWith('.cjs')
+    ? [process.execPath, bin]
+    : [bin]
+}
+
+export function hookCommand(context: DriverLaunchContext, event: string): string {
+  const bin = context.famlrBin ?? 'famlr'
+  return [...resolveCliInvocation(bin), INTERNAL_SUBCOMMAND, HOOK_EVENT_SUBCOMMAND, '--agent', context.agentName, '--event', event]
+    .map(argument => shellQuote(argument))
+    .join(' ')
+}
+
 export function writeCommonRuntimeFiles(
   context: DriverLaunchContext,
   hooksPayload: unknown,
@@ -200,10 +219,19 @@ export function writeCommonRuntimeFiles(
     famlrHome: context.famlrHome,
     driverKind: options?.driverKind,
   })
-  const environment = buildAgentEnvironment(context)
+  const baseEnvironment = buildAgentEnvironment(context)
   const mcpEnvironment = options?.extraMcpEnvironment
-    ? { ...environment, ...options.extraMcpEnvironment }
-    : environment
+    ? { ...baseEnvironment, ...options.extraMcpEnvironment }
+    : baseEnvironment
+  const environment = context.role === 'executor'
+    ? {
+        ...baseEnvironment,
+        PATH: installExecutorSandboxShims({
+          runtimeDir: context.runtimeDir,
+          famlrInvocation: context.famlrBin === undefined ? undefined : resolveCliInvocation(context.famlrBin),
+        }).pathEnv,
+      }
+    : baseEnvironment
   const mcpCommand = context.mcpCommand ?? 'famlr-mcp'
   const mcpArguments = context.mcpArgs ?? []
 
@@ -227,22 +255,4 @@ export function writeCommonRuntimeFiles(
   fs.writeFileSync(hooksPath, `${JSON.stringify(hooksPayload, null, 2)}\n`, 'utf8')
 
   return { mcpConfigPath, promptPath, hooksPath, env: environment }
-}
-
-export function shellQuote(argument: string): string {
-  const escaped = argument.replaceAll('\'', String.raw`'\''`)
-  return `'${escaped}'`
-}
-
-export function resolveCliInvocation(bin: string): string[] {
-  return bin.endsWith('.js') || bin.endsWith('.mjs') || bin.endsWith('.cjs')
-    ? [process.execPath, bin]
-    : [bin]
-}
-
-export function hookCommand(context: DriverLaunchContext, event: string): string {
-  const bin = context.famlrBin ?? 'famlr'
-  return [...resolveCliInvocation(bin), INTERNAL_SUBCOMMAND, HOOK_EVENT_SUBCOMMAND, '--agent', context.agentName, '--event', event]
-    .map(argument => shellQuote(argument))
-    .join(' ')
 }

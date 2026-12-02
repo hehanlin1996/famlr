@@ -1,15 +1,16 @@
 import type { AgentDriver, DriverKind, DriverLaunchContext, DriverLaunchSpec } from './types.ts'
 import { DriverKindValue } from '../../shared/constants.ts'
-import { writeCommonRuntimeFiles } from './types.ts'
+import { hookCommand, writeCommonRuntimeFiles } from './types.ts'
 
 /**
- * Generates launch specs, mcp.json, and prompt.md for DeepSeek Harness (`dsh`).
+ * Generates launch specs, mcp.json, prompt.md, and symmetric stop hooks for DeepSeek Harness (`dsh`).
  */
 export class DshDriver implements AgentDriver {
   readonly kind: DriverKind = DriverKindValue.Dsh
 
   prepareLaunch(context: DriverLaunchContext): DriverLaunchSpec {
-    const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, {})
+    const hooksPayload = { stop: hookCommand(context, 'stop') }
+    const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, hooksPayload)
     const profile = context.dshProfile ?? 'tui'
     const arguments_: string[] = ['--profile', profile]
 

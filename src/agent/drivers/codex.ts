@@ -45,7 +45,9 @@ export class CodexDriver implements AgentDriver {
       `mcp_servers.famlr.command=${JSON.stringify(mcpCommand)}`,
       '-c',
       `mcp_servers.famlr.args=${JSON.stringify(mcpArguments)}`,
-      ...Object.entries(env).flatMap(([k, v]) => ['-c', `mcp_servers.famlr.env.${k}=${JSON.stringify(v)}`]),
+      ...Object.entries(env)
+        .filter(([k]) => k !== 'PATH')
+        .flatMap(([k, v]) => ['-c', `mcp_servers.famlr.env.${k}=${JSON.stringify(v)}`]),
       '-c',
       `notify=${JSON.stringify(notifyTuple)}`,
       '-c',

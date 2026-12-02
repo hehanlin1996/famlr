@@ -4,9 +4,43 @@ import type { DriverKind } from './driver.ts'
 import fs from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
+import { DriverKindValue } from '../shared/constants.ts'
 import { asRecord, optionalNonEmptyString } from '../shared/json.ts'
 import { renderSourcePromptSummary } from '../shared/source-adapters.ts'
 import { asDriverKind, resolveAvailableExecutorDrivers, resolveExecutorModel, resolveMainModel } from './driver.ts'
+
+export interface RecentTicketSummary {
+  id: string
+  slug: string
+  status: string
+  title: string
+}
+
+export interface ComposeMainPromptOptions {
+  basePromptPath?: string
+  famlrHome?: string
+  sources?: SourceRecord[]
+  installedDrivers?: ReadonlySet<DriverKind>
+}
+
+export interface ComposeExecutorPromptOptions {
+  basePromptPath?: string
+  famlrHome?: string
+  sources?: SourceRecord[]
+}
+
+export interface FormatCandidateEnvelopeOptions {
+  availableDrivers?: readonly DriverKind[]
+  recentTickets?: readonly RecentTicketSummary[]
+}
+
+interface ExecutorTicketFields {
+  id: string
+  slug: string
+  title: string
+  scope: string
+  repo?: string
+}
 
 function readOptionalFile(filePath: string): string {
   try {
@@ -15,6 +49,14 @@ function readOptionalFile(filePath: string): string {
   catch {
     return ''
   }
+}
+
+function stripLeadingH1(content: string): string {
+  if (!/^#\s/.test(content)) {
+    return content
+  }
+  const newlineIndex = content.indexOf('\n')
+  return newlineIndex === -1 ? '' : content.slice(newlineIndex + 1).trim()
 }
 
 function renderQuietHours(quietHours: PolicyConfig['quietHours']): string {
@@ -88,7 +130,7 @@ function renderAvailableExecutorDrivers(
     return []
   }
   const available = resolveAvailableExecutorDrivers(policy, installedDrivers)
-  const defaultDriver = asDriverKind(policy.defaultExecutorDriver) ?? 'claude'
+  const defaultDriver = asDriverKind(policy.defaultExecutorDriver) ?? DriverKindValue.Claude
   const lines = ['### Available Executor Drivers']
   if (available.length === 0) {
     lines.push('- none (no enabled and installed executor drivers)')
@@ -133,22 +175,6 @@ function renderPolicySection(
   return lines.join('\n')
 }
 
-function renderExecutorPolicySection(
-  policy: PolicyConfig,
-  sources?: SourceRecord[],
-): string {
-  const lines: string[] = [
-    '## Policy Constraints (from SQLite PolicyConfig)',
-    `- paused: ${policy.paused}`,
-    `- maxWorkers: ${policy.maxWorkers}`,
-    renderQuietHours(policy.quietHours),
-    ...renderEnabledSourceSummaries(sources),
-    ...renderPolicyRules(policy.rules),
-  ]
-
-  return lines.join('\n')
-}
-
 function listWikiSlugs(directoryPath: string): string[] {
   try {
     const entries = fs.readdirSync(directoryPath, { withFileTypes: true })
@@ -187,9 +213,9 @@ export function renderWikiIndex(wikiDirectory: string): string {
 }
 
 function renderWikiIdentity(wikiDirectory: string): string {
-  const identity = readOptionalFile(path.join(wikiDirectory, 'IDENTITY.md'))
-  const user = readOptionalFile(path.join(wikiDirectory, 'USER.md'))
-  const memory = readOptionalFile(path.join(wikiDirectory, 'MEMORY.md'))
+  const identity = stripLeadingH1(readOptionalFile(path.join(wikiDirectory, 'IDENTITY.md')))
+  const user = stripLeadingH1(readOptionalFile(path.join(wikiDirectory, 'USER.md')))
+  const memory = stripLeadingH1(readOptionalFile(path.join(wikiDirectory, 'MEMORY.md')))
 
   const sections: string[] = []
   if (identity)
@@ -241,12 +267,12 @@ function renderWorkspacePaths(wikiDirectory: string, famlrHome?: string): string
 
 const DEFAULT_MAIN_FALLBACK = [
   'You are `famlr-main`, the single Assessor & Chief-of-Staff for Famlr.',
-  'Evaluate incoming trigger candidates, route via `famlr_route` (with `outcome` or `attachTicketId`) / `famlr_reply`, and keep decisions concise.',
+  'Evaluate incoming trigger candidates, route via `famlr_decide_candidate` / `famlr_reply`, and keep decisions concise.',
 ].join('\n')
 
 const DEFAULT_EXECUTOR_FALLBACK = [
   'You are a Famlr Executor worker assigned to a single Ticket.',
-  'Read inputs carefully, execute the scoped work, and report progress/results exclusively via `famlr_report`.',
+  'Read inputs carefully, execute the scoped work, and report completion/progress via `famlr_complete` / `famlr_progress`.',
 ].join('\n')
 
 /**
@@ -256,12 +282,7 @@ const DEFAULT_EXECUTOR_FALLBACK = [
 export function composeMainPrompt(
   wikiDirectory: string,
   policy: PolicyConfig,
-  options?: {
-    basePromptPath?: string
-    famlrHome?: string
-    sources?: SourceRecord[]
-    installedDrivers?: ReadonlySet<DriverKind>
-  },
+  options?: ComposeMainPromptOptions,
 ): string {
   const base = resolveDefaultPrompt('main.md', DEFAULT_MAIN_FALLBACK, options?.basePromptPath)
   const paths = renderWorkspacePaths(wikiDirectory, options?.famlrHome)
@@ -272,28 +293,29 @@ export function composeMainPrompt(
 }
 
 /**
- * Composes the system prompt for a ticket Executor from `prompts/executor.md`, `wikiDir` markdown files,
- * ticket scope metadata, and the live SQLite `PolicyConfig`.
+ * Composes the lean system prompt for a ticket Executor from `prompts/executor.md`,
+ * ticket scope metadata, and `wikiDir` markdown files (without main admission policy noise).
  */
 export function composeExecutorPrompt(
   wikiDirectory: string,
   ticket: Ticket,
-  ...rest: [policy: PolicyConfig, options?: { basePromptPath?: string, famlrHome?: string, sources?: SourceRecord[] }]
+  ...rest: [policy?: PolicyConfig, options?: ComposeExecutorPromptOptions]
 ): string {
-  const [policy, options] = rest
+  const options = rest[1]
+  const ticketView: ExecutorTicketFields = ticket
   const base = resolveDefaultPrompt('executor.md', DEFAULT_EXECUTOR_FALLBACK, options?.basePromptPath)
   const paths = renderWorkspacePaths(wikiDirectory, options?.famlrHome)
   const wiki = renderWikiIdentity(wikiDirectory)
   const wikiIndex = renderWikiIndex(wikiDirectory)
-  const policyText = renderExecutorPolicySection(policy, options?.sources)
   const ticketSection = [
     '## Assigned Ticket',
-    `- ticketId: ${ticket.id}`,
-    `- slug: ${ticket.slug}`,
-    `- title: ${ticket.title}`,
-    `- scope: ${ticket.scope}`,
+    `- ticketId: ${ticketView.id}`,
+    `- slug: ${ticketView.slug}`,
+    `- title: ${ticketView.title}`,
+    `- scope: ${ticketView.scope}`,
+    ...(ticketView.repo !== undefined && ticketView.repo !== '' ? [`- repo: ${ticketView.repo}`] : []),
   ].join('\n')
-  return [base, ticketSection, paths, wiki, wikiIndex, policyText].filter(Boolean).join('\n\n')
+  return [base, ticketSection, paths, wiki, wikiIndex].filter(Boolean).join('\n\n')
 }
 
 function optionalFiniteNumber(record: Record<string, unknown>, field: string): number | undefined {
@@ -375,13 +397,23 @@ function renderCandidateTriggerLines(trigger: Trigger): string[] {
   return lines
 }
 
+function renderRecentTicketLines(recentTickets?: readonly RecentTicketSummary[]): string[] {
+  if (!recentTickets || recentTickets.length === 0) {
+    return []
+  }
+  return [
+    'recentTickets:',
+    ...recentTickets.map(item => `- ${item.id} | ${item.slug} | ${item.status} | ${item.title}`),
+  ]
+}
+
 /**
  * Formats an evaluation candidate envelope for delivery to `famlr-main`.
  */
 export function formatCandidateEnvelope(
   candidate: Candidate,
   triggers: Trigger[] = [],
-  options?: { availableDrivers?: readonly DriverKind[] },
+  options?: FormatCandidateEnvelopeOptions,
 ): string {
   const lines: string[] = [
     '[FAMLR CANDIDATE]',
@@ -393,6 +425,7 @@ export function formatCandidateEnvelope(
     ...(options?.availableDrivers === undefined
       ? []
       : [`availableDrivers: ${options.availableDrivers.length > 0 ? options.availableDrivers.join(', ') : 'none'}`]),
+    ...renderRecentTicketLines(options?.recentTickets),
   ]
 
   if (triggers.length > 0) {
@@ -402,7 +435,7 @@ export function formatCandidateEnvelope(
     }
   }
 
-  lines.push('Use `famlr_route` (with `triggerId` and `outcome` or `attachTicketId`) to decide.')
+  lines.push('Use `famlr_decide_candidate` (with `evalId`, `triggerId`, and `decision`) to route.')
   return lines.join('\n')
 }
 
@@ -486,6 +519,6 @@ export function formatWorkerEnvelope(
     }
   }
 
-  lines.push('Report progress or completion via `famlr_report` (do not rely on terminal text for reporting).')
+  lines.push('Close your turn via `famlr_complete` or `famlr_progress` (or hand back unrelated inputs via `famlr_handback`; never rely on terminal text).')
   return lines.join('\n')
 }

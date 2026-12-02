@@ -10,6 +10,13 @@ export { AgyDriver } from './agy.ts'
 export { ClaudeDriver } from './claude.ts'
 export { CodexDriver } from './codex.ts'
 export { DshDriver } from './dsh.ts'
+export {
+  type ExecutorSandboxOptions,
+  installExecutorSandboxShims,
+  isDirectoryExecutable,
+  resolveExecutorShimDirectory,
+  type ResolveShimDirectoryOptions,
+} from './executor-sandbox.ts'
 export { PiDriver } from './pi.ts'
 export { TraexDriver } from './traex.ts'
 export {

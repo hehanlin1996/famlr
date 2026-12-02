@@ -1,14 +1,20 @@
+import type { Ticket } from '../../core/index.ts'
 import type { AgentPaneState } from '../terminal-host.ts'
 import type { PaneLifecycle } from './pane-lifecycle.ts'
 import type { PendingDelivery, ReportReplyFallback, SessionManagerOptions } from './types.ts'
 import type { WorkerSlots } from './worker-slots.ts'
-import { key, logStderr, runningAssignment } from '../../core/index.ts'
-import { AgentPaneStateValue } from '../../shared/constants.ts'
+import { key, latestAssignment, logStderr, runningAssignment } from '../../core/index.ts'
+import { AgentPaneStateValue, GoalStatusValue } from '../../shared/constants.ts'
 import { isIdleCloseableState, ticketIdFromAgentName } from './types.ts'
 
 const MAIN_AGENT_NAME = 'famlr-main'
 const DEFAULT_SUBMIT_GRACE_MS = 2500
 const SESSION_LOG_SCOPE = 'session'
+const STOPPED_TICKET_REASONS = new Set<string>(['stopped', GoalStatusValue.Cancelled])
+
+interface FallbackTicketView extends Ticket {
+  silentWhenReady?: boolean
+}
 
 function shouldQueueForState(state: AgentPaneState, activeTurnCount: number): boolean {
   return (
@@ -20,6 +26,22 @@ function shouldQueueForState(state: AgentPaneState, activeTurnCount: number): bo
 
 function isSettledState(state: AgentPaneState): boolean {
   return state === AgentPaneStateValue.Idle || state === AgentPaneStateValue.Done
+}
+
+function isTicketSuppressedForFallback(
+  ticket: FallbackTicketView | undefined,
+  purpose: ReportReplyFallback['purpose'],
+): boolean {
+  if (!ticket || ticket.channels.length === 0) {
+    return true
+  }
+  if (purpose === 'result' && ticket.silentWhenReady === true) {
+    return true
+  }
+  if (!ticket.ended) {
+    return false
+  }
+  return STOPPED_TICKET_REASONS.has(ticket.ended.reason)
 }
 
 async function readPolledAgentInfo(
@@ -205,27 +227,41 @@ export class DeliveryQueue {
     }
   }
 
-  private ensureMainReportFallback(fallback: ReportReplyFallback): void {
+  private hasMainProgressedTicket(ticket: Ticket, fallback: ReportReplyFallback): boolean {
+    if (fallback.assignmentId !== undefined && latestAssignment(ticket)?.id !== fallback.assignmentId) {
+      return true
+    }
     if (this.opts.outbox.hasTicketReplySince?.(fallback.ticketId, fallback.reportedAt) === true) {
+      return true
+    }
+    return this.opts.store.tickets
+      .list()
+      .some(candidate => candidate.parentTicketId === ticket.id && candidate.createdAt >= fallback.reportedAt)
+  }
+
+  private ensureMainReportFallback(fallback: ReportReplyFallback): void {
+    const ticket: FallbackTicketView | undefined = this.opts.store.tickets.get(fallback.ticketId)
+    if (!ticket || isTicketSuppressedForFallback(ticket, fallback.purpose)) {
       return
     }
-    const ticket = this.opts.store.tickets.get(fallback.ticketId)
-    const channel = ticket?.channels[0]
-    if (!channel) {
+    if (this.hasMainProgressedTicket(ticket, fallback)) {
       return
     }
-    this.opts.outbox.enqueue({
-      idempotencyKey: fallback.idempotencyKey,
+    const replyRequest = {
       ticketId: fallback.ticketId,
-      channel,
-      kind: fallback.purpose,
+      ...(fallback.assignmentId !== undefined && { assignmentId: fallback.assignmentId }),
+      channel: ticket.channels[0],
+      purpose: fallback.purpose,
       text: fallback.text,
-      at: this.now(),
-    })
-    logStderr(SESSION_LOG_SCOPE, 'main.notice.fallback_reply', {
-      ticketId: fallback.ticketId,
-      kind: fallback.purpose,
-    })
+      idempotencyKey: fallback.idempotencyKey,
+    }
+    const outcome = this.opts.engine.reply(replyRequest)
+    if (outcome.status === 'enqueued') {
+      logStderr(SESSION_LOG_SCOPE, 'main.notice.fallback_reply', {
+        ticketId: fallback.ticketId,
+        kind: fallback.purpose,
+      })
+    }
   }
 
   private recordCompletedItem(item: PendingDelivery): void {
