@@ -888,9 +888,15 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
 
     const agySettings = JSON.parse(
       fs.readFileSync(path.join(runtimeDirectory, 'agy-main', 'agy-settings.json'), 'utf8'),
-    ) as { trustedWorkspaces?: string[], model?: string, orchestrator?: unknown }
+    ) as { trustedWorkspaces?: string[], model?: string, orchestrator?: unknown, mcpServers?: unknown, security?: unknown }
     expect(agySettings.trustedWorkspaces).toContain(workspaceDirectory)
     expect(agySettings.trustedWorkspaces).toContain(fs.realpathSync(workspaceDirectory))
+    expect(agySettings.mcpServers).toBeUndefined()
+    expect(agySettings.security).toBeUndefined()
+    const pluginMcp = JSON.parse(fs.readFileSync(path.join(pluginDirectory, 'mcp_config.json'), 'utf8')) as {
+      mcpServers?: { famlr?: { command?: string } }
+    }
+    expect(pluginMcp.mcpServers?.famlr?.command).toBe(process.execPath)
 
     const fastLaunch = agy.prepareLaunch({
       agentName: 'famlr-main',
