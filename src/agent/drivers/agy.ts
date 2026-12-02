@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { DriverKindValue } from '../../shared/constants.ts'
+import { ensureGitInfoExclude } from './skill-injection.ts'
 import {
   HOOK_EVENT_SUBCOMMAND,
   INTERNAL_SUBCOMMAND,
@@ -12,26 +13,14 @@ import {
   writeCommonRuntimeFiles,
 } from './types.ts'
 
-function ensurePluginGitignore(cwd: string): void {
-  if (!fs.existsSync(path.join(cwd, '.git'))) {
-    return
-  }
-  const gitignorePath = path.join(cwd, '.gitignore')
-  const entry = '.agents/plugins/famlr/'
-  const current = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, 'utf8') : ''
-  if (current.split(/\r?\n/).some(line => line.trim() === entry)) {
-    return
-  }
-  const prefix = current.length > 0 && !current.endsWith('\n') ? '\n' : ''
-  fs.writeFileSync(gitignorePath, `${current}${prefix}${entry}\n`, 'utf8')
-}
-
-function writeAgyPluginBundle(options: {
+interface AgyPluginBundleOptions {
   cwd: string
   mcpConfigPath: string
   hooksPayload: unknown
   systemPrompt: string
-}): void {
+}
+
+function writeAgyPluginBundle(options: AgyPluginBundleOptions): void {
   const pluginDirectory = path.join(options.cwd, '.agents', 'plugins', 'famlr')
   const rulesDirectory = path.join(pluginDirectory, 'rules')
   fs.mkdirSync(rulesDirectory, { recursive: true })
@@ -39,7 +28,7 @@ function writeAgyPluginBundle(options: {
   fs.copyFileSync(options.mcpConfigPath, path.join(pluginDirectory, 'mcp_config.json'))
   fs.writeFileSync(path.join(pluginDirectory, 'hooks.json'), `${JSON.stringify(options.hooksPayload, null, 2)}\n`, 'utf8')
   fs.writeFileSync(path.join(rulesDirectory, 'AGENTS.md'), options.systemPrompt, 'utf8')
-  ensurePluginGitignore(options.cwd)
+  ensureGitInfoExclude(options.cwd)
 }
 
 function asPlainRecord(value: unknown): Record<string, unknown> {

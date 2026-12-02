@@ -1,9 +1,10 @@
 import type { Assignment, Ticket } from '../../core/index.ts'
 import type { PolicyConfig } from '../../store/index.ts'
-import type { AgentDriver, DriverKind } from '../driver.ts'
+import type { AgentDriver, DriverKind, DriverLaunchSpec } from '../driver.ts'
 import type { PaneInfo } from '../terminal-host.ts'
 import type { SessionManagerOptions } from './types.ts'
 import type { WorkerSlots } from './worker-slots.ts'
+import type { PersistPaneFieldsInput, ResolvedWorkerWorkspace, WorktreeAssignmentFields } from './worktree-manager.ts'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -14,123 +15,45 @@ import { asDriverKind, resolveExecutorModel, resolveMainModel } from '../driver.
 import { projectRuntimeSkills } from '../drivers/skill-injection.ts'
 import { composeExecutorPrompt, composeMainPrompt } from '../prompt-composer.ts'
 import { ticketIdFromAgentName, workerAgentName } from './types.ts'
+import {
+  applyPersistedPaneFields,
+  cleanupEndedTicketWorktree,
+  findSavedSessionId,
+  isMainSpecMismatched,
+  readMainLaunchSpec,
+  resolveWorkerWorkspace,
+  writeMainLaunchSpec,
+} from './worktree-manager.ts'
 
 const MAIN_AGENT_NAME = 'famlr-main'
+const SESSION_LOG_SCOPE = 'session'
 
-interface MainLaunchSpec {
-  driver: string
-  model: string | null
-  paneId?: string
-  socketPath?: string
-  mcpCommand?: string | null
+export interface EnsuredWorkerPane extends PaneInfo {
+  driverName: DriverKind
+  worktreePath?: string
+  worktreeRepoPath?: string
 }
 
-function mainLaunchSpecPath(runtimeDirectory: string): string {
-  return path.join(runtimeDirectory, MAIN_AGENT_NAME, 'launch.json')
+interface PreparedWorkerLaunch {
+  agentName: string
+  driverName: DriverKind
+  sessionId?: string
+  workspace: ResolvedWorkerWorkspace
+  launch: DriverLaunchSpec
 }
 
-function mainMcpConfigPath(runtimeDirectory: string): string {
-  return path.join(runtimeDirectory, MAIN_AGENT_NAME, 'mcp.json')
-}
-
-function parseOptionalMcpCommand(value: unknown): string | null | undefined {
-  if (typeof value === 'string' || value === null) {
-    return value
+function stampAssignmentWorkspace(
+  assignment: Assignment,
+  workspace: ResolvedWorkerWorkspace,
+): void {
+  const mutableAssignment: WorktreeAssignmentFields = assignment
+  mutableAssignment.cwd = workspace.cwd
+  if (workspace.worktreePath !== undefined) {
+    mutableAssignment.worktreePath = workspace.worktreePath
   }
-  return undefined
-}
-
-function parseMainLaunchSpecRecord(record: Record<string, unknown>): MainLaunchSpec | undefined {
-  if (typeof record.driver !== 'string') {
-    return undefined
+  if (workspace.worktreeRepoPath !== undefined) {
+    mutableAssignment.worktreeRepoPath = workspace.worktreeRepoPath
   }
-  return {
-    driver: record.driver,
-    model: typeof record.model === 'string' ? record.model : null,
-    paneId: typeof record.paneId === 'string' ? record.paneId : undefined,
-    socketPath: typeof record.socketPath === 'string' ? record.socketPath : undefined,
-    mcpCommand: parseOptionalMcpCommand(record.mcpCommand),
-  }
-}
-
-function readMainLaunchSpec(runtimeDirectory: string): MainLaunchSpec | undefined {
-  const filePath = mainLaunchSpecPath(runtimeDirectory)
-  if (!fs.existsSync(filePath)) {
-    return undefined
-  }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown
-    if (parsed === null || typeof parsed !== 'object') {
-      return undefined
-    }
-    return parseMainLaunchSpecRecord(parsed as Record<string, unknown>)
-  }
-  catch {
-    return undefined
-  }
-}
-
-function writeMainLaunchSpec(runtimeDirectory: string, spec: MainLaunchSpec): void {
-  const directory = path.join(runtimeDirectory, MAIN_AGENT_NAME)
-  fs.mkdirSync(directory, { recursive: true })
-  const target = mainLaunchSpecPath(runtimeDirectory)
-  const temporaryPath = `${target}.tmp`
-  fs.writeFileSync(temporaryPath, JSON.stringify(spec), 'utf8')
-  fs.renameSync(temporaryPath, target)
-}
-
-function isMainRuntimeMismatched(
-  saved: MainLaunchSpec,
-  expected: { runtimeDir: string, socketPath: string, mcpCommand?: string },
-): boolean {
-  if (!fs.existsSync(mainMcpConfigPath(expected.runtimeDir))) {
-    return true
-  }
-  if (saved.socketPath !== undefined && saved.socketPath !== expected.socketPath) {
-    return true
-  }
-  const expectedMcpCommand = expected.mcpCommand ?? null
-  return saved.mcpCommand !== undefined && saved.mcpCommand !== expectedMcpCommand
-}
-
-function isMainSpecMismatched(options: {
-  saved: MainLaunchSpec | undefined
-  policy: PolicyConfig
-  paneId: string
-  runtimeDir: string
-  socketPath: string
-  mcpCommand?: string
-}): boolean {
-  const { saved, policy, paneId, runtimeDir, socketPath, mcpCommand } = options
-  if (!saved) {
-    return true
-  }
-  const expectedModel = resolveMainModel(policy, asDriverKind(policy.defaultMainDriver) ?? DriverKindValue.Claude) ?? null
-  if (saved.driver !== policy.defaultMainDriver || saved.model !== expectedModel) {
-    return true
-  }
-  if (saved.paneId === undefined || saved.paneId !== paneId) {
-    return true
-  }
-  return isMainRuntimeMismatched(saved, { runtimeDir, socketPath, mcpCommand })
-}
-
-function findSavedSessionId(
-  ticket: Ticket,
-  driverName: DriverKind,
-  defaultDriver: DriverKind,
-): string | undefined {
-  for (let index = ticket.assignments.length - 1; index >= 0; index -= 1) {
-    const entry = ticket.assignments[index]
-    const entryDriver = asDriverKind(entry.driver ?? defaultDriver) ?? DriverKindValue.Claude
-    if (entryDriver !== driverName) {
-      continue
-    }
-    if (entry.sessionId !== undefined && entry.sessionId !== '') {
-      return entry.sessionId
-    }
-  }
-  return undefined
 }
 
 export class PaneLifecycle {
@@ -216,7 +139,7 @@ export class PaneLifecycle {
       return true
     }
     catch (error) {
-      logStderr('session', 'mcp.warmup.failed', {
+      logStderr(SESSION_LOG_SCOPE, 'mcp.warmup.failed', {
         agentName,
         error: error instanceof Error ? error.message : String(error),
       })
@@ -232,7 +155,7 @@ export class PaneLifecycle {
       await this.opts.host.sendKeys(agentName, ['Escape'])
     }
     catch (error) {
-      logStderr('session', 'mcp.warmup.dismiss_failed', {
+      logStderr(SESSION_LOG_SCOPE, 'mcp.warmup.dismiss_failed', {
         agentName,
         error: error instanceof Error ? error.message : String(error),
       })
@@ -258,13 +181,13 @@ export class PaneLifecycle {
       if (fs.existsSync(readyFile)) {
         await this.dismissMcpWarmupUi(agentName, didWarmup)
         await sleep(Math.min(200, pollMs * 2))
-        logStderr('session', 'mcp.ready', { agentName, waitMs: Date.now() - startedAt })
+        logStderr(SESSION_LOG_SCOPE, 'mcp.ready', { agentName, waitMs: Date.now() - startedAt })
         return
       }
       await sleep(pollMs)
     }
     await this.dismissMcpWarmupUi(agentName, didWarmup)
-    logStderr('session', 'mcp.ready.timeout', { agentName, timeoutMs })
+    logStderr(SESSION_LOG_SCOPE, 'mcp.ready.timeout', { agentName, timeoutMs })
   }
 
   private shouldWaitForMcpReady(readyFile: string | undefined): boolean {
@@ -277,6 +200,46 @@ export class PaneLifecycle {
     const isFreshClaude = driverName === DriverKindValue.Claude
       && (resumeSessionId === undefined || resumeSessionId === '')
     return isFreshClaude ? randomUUID() : undefined
+  }
+
+  private prepareWorkerLaunchSpec(ticket: Ticket, assignment: Assignment): PreparedWorkerLaunch {
+    const agentName = workerAgentName(ticket.id)
+    const policy = this.opts.getPolicy()
+    const defaultDriver = asDriverKind(policy.defaultExecutorDriver) ?? DriverKindValue.Claude
+    const driverName = asDriverKind(assignment.driver ?? defaultDriver) ?? DriverKindValue.Claude
+    const resumeSessionId = findSavedSessionId(ticket, driverName, defaultDriver)
+    const driver = this.getDriver(driverName)
+    const model = resolveExecutorModel(policy, driverName, assignment.model)
+    const famlrHome = this.getFamlrHome()
+    const workspace = resolveWorkerWorkspace({
+      ticket,
+      assignment,
+      famlrHome,
+      wikiDir: this.opts.wikiDir,
+    })
+    stampAssignmentWorkspace(assignment, workspace)
+    const sessionId = this.resolveWorkerSessionId(driverName, resumeSessionId)
+    const launch = driver.prepareLaunch({
+      agentName,
+      role: 'executor',
+      ticketId: ticket.id,
+      famlrHome,
+      runtimeDir: path.join(this.opts.runtimeDir, agentName),
+      socketPath: this.opts.socketPath,
+      busToken: this.opts.executorBusToken,
+      mcpCommand: this.opts.mcpCommand,
+      mcpArgs: this.opts.mcpArgs,
+      famlrBin: this.opts.famlrBin,
+      systemPrompt: composeExecutorPrompt(this.opts.wikiDir, ticket, policy, {
+        famlrHome,
+        sources: this.opts.store.sources.list(),
+      }),
+      resumeSessionId,
+      sessionId,
+      model,
+      cwd: workspace.cwd,
+    })
+    return { agentName, driverName, sessionId, workspace, launch }
   }
 
   getAgentDriverKind(agentName: string): DriverKind {
@@ -301,15 +264,15 @@ export class PaneLifecycle {
   }
 
   async closeMainPaneIfIdle(info: PaneInfo): Promise<boolean> {
-    if (info.state === 'working' || info.state === AgentPaneStateValue.Blocked) {
+    if (info.state === AgentPaneStateValue.Working || info.state === AgentPaneStateValue.Blocked) {
       this.mainRecyclePending = true
-      logStderr('session', 'main.recycle.deferred', { paneId: info.paneId, state: info.state })
+      logStderr(SESSION_LOG_SCOPE, 'main.recycle.deferred', { paneId: info.paneId, state: info.state })
       return false
     }
     const policy = this.opts.getPolicy()
     await this.opts.host.closePane(info.paneId)
     this.mainRecyclePending = false
-    logStderr('session', 'main.recycled', {
+    logStderr(SESSION_LOG_SCOPE, 'main.recycled', {
       paneId: info.paneId,
       driver: policy.defaultMainDriver,
       model: resolveMainModel(policy, asDriverKind(policy.defaultMainDriver) ?? DriverKindValue.Claude) ?? 'default',
@@ -395,40 +358,8 @@ export class PaneLifecycle {
   async ensureWorkerPane(
     ticket: Ticket,
     assignment: Assignment,
-  ): Promise<PaneInfo & { driverName: DriverKind }> {
-    const agentName = workerAgentName(ticket.id)
-    const policy = this.opts.getPolicy()
-    const defaultDriver = asDriverKind(policy.defaultExecutorDriver) ?? DriverKindValue.Claude
-    const driverName = asDriverKind(assignment.driver ?? defaultDriver) ?? DriverKindValue.Claude
-    const resumeSessionId = findSavedSessionId(ticket, driverName, defaultDriver)
-    const driver = this.getDriver(driverName)
-    const model = resolveExecutorModel(policy, driverName, assignment.model)
-    const famlrHome = this.getFamlrHome()
-    const cwd = assignment.cwd ?? path.join(famlrHome, 'work', `${ticket.id}-${ticket.slug}`)
-    fs.mkdirSync(cwd, { recursive: true })
-    const sessionId = this.resolveWorkerSessionId(driverName, resumeSessionId)
-
-    const launch = driver.prepareLaunch({
-      agentName,
-      role: 'executor',
-      ticketId: ticket.id,
-      famlrHome,
-      runtimeDir: path.join(this.opts.runtimeDir, agentName),
-      socketPath: this.opts.socketPath,
-      busToken: this.opts.executorBusToken,
-      mcpCommand: this.opts.mcpCommand,
-      mcpArgs: this.opts.mcpArgs,
-      famlrBin: this.opts.famlrBin,
-      systemPrompt: composeExecutorPrompt(this.opts.wikiDir, ticket, policy, {
-        famlrHome,
-        sources: this.opts.store.sources.list(),
-      }),
-      resumeSessionId,
-      sessionId,
-      model,
-      cwd,
-    })
-
+  ): Promise<EnsuredWorkerPane> {
+    const { agentName, driverName, sessionId, workspace, launch } = this.prepareWorkerLaunchSpec(ticket, assignment)
     const shouldWaitMcp = this.shouldWaitForMcpReady(launch.mcpReadyFile)
     const hasExistingPane = shouldWaitMcp
       ? (await this.opts.host.getAgentState(agentName)) !== AgentPaneStateValue.Missing
@@ -436,7 +367,7 @@ export class PaneLifecycle {
     const pane = await this.opts.host.ensureAgentPane({
       agentName,
       kind: launch.herdrKind,
-      cwd,
+      cwd: workspace.cwd,
       args: launch.args,
       env: launch.env,
     })
@@ -448,28 +379,28 @@ export class PaneLifecycle {
     if (shouldWaitMcp && !hasExistingPane) {
       await this.waitForMcpReady(launch.mcpReadyFile, agentName, launch.mcpWarmupPrompt)
     }
-    return { ...pane, sessionId: pane.sessionId ?? sessionId, driverName }
+    return {
+      ...pane,
+      cwd: workspace.cwd,
+      sessionId: pane.sessionId ?? sessionId,
+      driverName,
+      ...(workspace.worktreePath !== undefined && { worktreePath: workspace.worktreePath }),
+      ...(workspace.worktreeRepoPath !== undefined && { worktreeRepoPath: workspace.worktreeRepoPath }),
+    }
   }
 
   persistAssignmentPane(
     ticketId: string,
     assignmentId: string,
-    pane: { paneId: string, sessionId?: string, driverName?: DriverKind },
+    pane: PersistPaneFieldsInput,
   ): void {
     this.opts.store.atomic(() => {
       const ticket = this.opts.store.tickets.get(ticketId)
-      if (!ticket)
+      const assignment = ticket?.assignments.find(a => a.id === assignmentId)
+      if (!ticket || !assignment) {
         return
-      const assignment = ticket.assignments.find(a => a.id === assignmentId)
-      if (!assignment)
-        return
-      assignment.paneId = pane.paneId
-      if (pane.sessionId !== undefined && pane.sessionId !== '') {
-        assignment.sessionId = pane.sessionId
       }
-      if (assignment.driver === undefined && pane.driverName !== undefined) {
-        assignment.driver = pane.driverName
-      }
+      applyPersistedPaneFields(assignment, pane)
       this.opts.store.tickets.save(ticket)
     })
   }
@@ -497,6 +428,7 @@ export class PaneLifecycle {
     if (paneId !== undefined && paneId !== '') {
       await this.opts.host.closePane(paneId)
     }
+    cleanupEndedTicketWorktree(ticket, this.opts.wikiDir)
     this.slots.release(ticketId)
   }
 }

@@ -1,13 +1,17 @@
 import type { BusClient } from '../../bus/client.ts'
-import type { Ticket, Trigger } from '../../core/index.ts'
+import type { OutboundMessage, Ticket, Trigger } from '../../core/index.ts'
 import type { OutboxRow } from '../../store/index.ts'
 import type { FeishuNotice, LarkCommandResult, LarkRunner, ParsedLarkError } from './types.ts'
+import path from 'node:path'
 import { key, logStderr } from '../../core/index.ts'
 import { DecisionKindValue } from '../../shared/constants.ts'
 import { asString } from '../../shared/json.ts'
 import { checkWithdrawnReplyError, parseLarkErrorEnvelope } from './lark-cli.ts'
 
+const LARK_IM_DOMAIN = 'im'
 const LARK_MESSAGES_REPLY_CMD = '+messages-reply'
+const LARK_AS_FLAG = '--as'
+const LARK_BOT_ACTOR = 'bot'
 const LARK_MESSAGE_ID_FLAG = '--message-id'
 const LARK_REPLY_IN_THREAD_FLAG = '--reply-in-thread'
 const LARK_IDEMPOTENCY_KEY_FLAG = '--idempotency-key'
@@ -15,6 +19,31 @@ const FEISHU_LOG_SOURCE = 'feishu'
 const REACTION_FAILED_EVENT = 'reaction.failed'
 const OUTBOX_GONE_EVENT = 'outbox.gone'
 const OUTBOX_RETRY_EVENT = 'outbox.retry'
+const IMAGE_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.bmp',
+  '.tiff',
+  '.tif',
+  '.ico',
+  '.heic',
+])
+
+interface RichOutboundAttachment {
+  path: string
+  kind?: 'image' | 'file'
+  name?: string
+}
+
+interface RichOutboundMessageView {
+  channel: OutboundMessage['channel']
+  text: string
+  card?: Record<string, unknown>
+  attachments?: RichOutboundAttachment[]
+}
 
 export type FeishuOutboxClientPort = Pick<BusClient, 'claimOutbox' | 'settleOutbox' | 'rpc'>
 
@@ -44,39 +73,87 @@ function isReactionPermissionError(result: LarkCommandResult, errorInfo: ParsedL
     || /missing_scope|permission denied|99991672|99991663/i.test(combined)
 }
 
-function buildReplyCommandArguments(row: OutboxRow, messageId: string): string[] {
-  const idempotencyKey = row.id.length > 50 ? key('feishu-idem', row.id) : row.id
-  const cardJson = asString(row.message.channel.meta?.cardJson)
-  if (cardJson === undefined) {
-    return [
-      'im',
-      LARK_MESSAGES_REPLY_CMD,
-      '--as',
-      'bot',
-      LARK_MESSAGE_ID_FLAG,
-      messageId,
-      '--markdown',
-      row.message.text,
-      LARK_REPLY_IN_THREAD_FLAG,
-      LARK_IDEMPOTENCY_KEY_FLAG,
-      idempotencyKey,
-    ]
+function isImageAttachment(attachment: RichOutboundAttachment): boolean {
+  if (attachment.kind === 'image') {
+    return true
   }
+  if (attachment.kind === 'file') {
+    return false
+  }
+  return IMAGE_EXTENSIONS.has(path.extname(attachment.path).toLowerCase())
+}
+
+function buildReplyBasePrefix(messageId: string): string[] {
   return [
-    'im',
+    LARK_IM_DOMAIN,
     LARK_MESSAGES_REPLY_CMD,
-    '--as',
-    'bot',
+    LARK_AS_FLAG,
+    LARK_BOT_ACTOR,
     LARK_MESSAGE_ID_FLAG,
     messageId,
-    '--msg-type',
-    'interactive',
-    '--content',
-    cardJson,
+  ]
+}
+
+function buildReplyTailFlags(idempotencyKey: string): string[] {
+  return [
     LARK_REPLY_IN_THREAD_FLAG,
     LARK_IDEMPOTENCY_KEY_FLAG,
     idempotencyKey,
   ]
+}
+
+function resolveCardJsonPayload(message: RichOutboundMessageView): string | undefined {
+  if (message.card !== undefined) {
+    return JSON.stringify(message.card)
+  }
+  return asString(message.channel.meta?.cardJson)
+}
+
+function resolveValidAttachments(message: RichOutboundMessageView): RichOutboundAttachment[] {
+  if (!Array.isArray(message.attachments)) {
+    return []
+  }
+  return message.attachments.filter(item => typeof item?.path === 'string' && item.path !== '')
+}
+
+function buildReplyCommandSequence(row: OutboxRow, messageId: string): string[][] {
+  const message: RichOutboundMessageView = row.message
+  const baseIdempotencyKey = row.id.length > 50 ? key('feishu-idem', row.id) : row.id
+  const cardJson = resolveCardJsonPayload(message)
+  const attachments = resolveValidAttachments(message)
+  const commands: string[][] = []
+
+  if (cardJson !== undefined) {
+    commands.push([
+      ...buildReplyBasePrefix(messageId),
+      '--msg-type',
+      'interactive',
+      '--content',
+      cardJson,
+      ...buildReplyTailFlags(baseIdempotencyKey),
+    ])
+  }
+  else if (attachments.length === 0 || message.text.trim() !== '') {
+    commands.push([
+      ...buildReplyBasePrefix(messageId),
+      '--markdown',
+      message.text,
+      ...buildReplyTailFlags(baseIdempotencyKey),
+    ])
+  }
+
+  for (const [index, attachment] of attachments.entries()) {
+    const attachmentFlag = isImageAttachment(attachment) ? '--image' : '--file'
+    const attachmentKey = key('feishu-att', row.id, String(index))
+    commands.push([
+      ...buildReplyBasePrefix(messageId),
+      attachmentFlag,
+      attachment.path,
+      ...buildReplyTailFlags(attachmentKey),
+    ])
+  }
+
+  return commands
 }
 
 export class FeishuOutbox {
@@ -106,11 +183,11 @@ export class FeishuOutbox {
     }
     try {
       const result = await this.dependencies.runner.exec([
-        'im',
+        LARK_IM_DOMAIN,
         'reactions',
         'create',
-        '--as',
-        'bot',
+        LARK_AS_FLAG,
+        LARK_BOT_ACTOR,
         '--params',
         JSON.stringify({ message_id: messageId }),
         '--data',
@@ -150,7 +227,7 @@ export class FeishuOutbox {
         target: 'ticket',
         id: ticketId,
       })
-      const matching = ticket.channels?.find(c => c.source === 'feishu')
+      const matching = ticket.channels?.find(c => c.source === FEISHU_LOG_SOURCE)
       const ticketTarget = asString(matching?.meta?.reactToMessageId) ?? matching?.replyTo
       return ticketTarget !== undefined && ticketTarget !== '' ? ticketTarget : undefined
     }
@@ -188,6 +265,33 @@ export class FeishuOutbox {
     await this.addReactionSafe(messageId, 'DONE')
   }
 
+  private async settleCommandFailure(
+    row: OutboxRow,
+    messageId: string,
+    result: LarkCommandResult,
+  ): Promise<void> {
+    const { withdrawn, message } = checkWithdrawnReplyError(result)
+    if (withdrawn) {
+      logStderr(FEISHU_LOG_SOURCE, OUTBOX_GONE_EVENT, {
+        outboxId: row.id,
+        kind: row.kind,
+        ticketId: row.ticketId,
+        messageId,
+        reason: message,
+      })
+      await this.dependencies.client.settleOutbox(row.id, { status: 'gone', reason: message })
+      return
+    }
+    logStderr(FEISHU_LOG_SOURCE, OUTBOX_RETRY_EVENT, {
+      outboxId: row.id,
+      kind: row.kind,
+      ticketId: row.ticketId,
+      messageId,
+      error: message,
+    })
+    await this.dependencies.client.settleOutbox(row.id, { status: 'retry', error: message })
+  }
+
   private async deliverOutboxRow(row: OutboxRow): Promise<void> {
     const messageId = extractReplyTarget(row)
     if (messageId === undefined) {
@@ -197,23 +301,17 @@ export class FeishuOutbox {
     }
 
     try {
-      const result = await this.dependencies.runner.exec(buildReplyCommandArguments(row, messageId))
-      if (result.exitCode === 0) {
-        logStderr(FEISHU_LOG_SOURCE, 'outbox.sent', { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId })
-        await this.dependencies.client.settleOutbox(row.id, { status: 'sent' })
-        await this.maybeReactCompletion(row)
-        return
+      const commandSequence = buildReplyCommandSequence(row, messageId)
+      for (const commandArguments of commandSequence) {
+        const result = await this.dependencies.runner.exec(commandArguments)
+        if (result.exitCode !== 0) {
+          await this.settleCommandFailure(row, messageId, result)
+          return
+        }
       }
-
-      const { withdrawn, message } = checkWithdrawnReplyError(result)
-      if (withdrawn) {
-        logStderr(FEISHU_LOG_SOURCE, OUTBOX_GONE_EVENT, { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId, reason: message })
-        await this.dependencies.client.settleOutbox(row.id, { status: 'gone', reason: message })
-        return
-      }
-
-      logStderr(FEISHU_LOG_SOURCE, OUTBOX_RETRY_EVENT, { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId, error: message })
-      await this.dependencies.client.settleOutbox(row.id, { status: 'retry', error: message })
+      logStderr(FEISHU_LOG_SOURCE, 'outbox.sent', { outboxId: row.id, kind: row.kind, ticketId: row.ticketId, messageId })
+      await this.dependencies.client.settleOutbox(row.id, { status: 'sent' })
+      await this.maybeReactCompletion(row)
     }
     catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -255,7 +353,7 @@ export class FeishuOutbox {
     }
     this.outboxInFlight = true
     try {
-      const items = await this.dependencies.client.claimOutbox('feishu', 10)
+      const items = await this.dependencies.client.claimOutbox(FEISHU_LOG_SOURCE, 10)
       for (const row of items) {
         if (this.dependencies.isStopped()) {
           break
@@ -265,7 +363,7 @@ export class FeishuOutbox {
     }
     catch (error) {
       if (!this.dependencies.isStopped()) {
-        logStderr('feishu', 'outbox.poll_failed', {
+        logStderr(FEISHU_LOG_SOURCE, 'outbox.poll_failed', {
           error: error instanceof Error ? error.message : String(error),
         })
       }
