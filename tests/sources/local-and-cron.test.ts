@@ -752,7 +752,8 @@ describe('local & cron sources', () => {
       strength: 'explicit',
       at: '2026-11-26T10:00:00.000Z',
       text: 'Run silent check',
-      meta: {},
+      channel: { source: 'local', thread: { source: 'local', id: 'cli-silent' } },
+      meta: { silentUpkeep: true },
     })
     await new Promise(resolve => setTimeout(resolve, 60))
     engine.evaluateDue()
@@ -762,21 +763,60 @@ describe('local & cron sources', () => {
       scope: 'Check',
     })
     const ticketId = decision.ticketId!
+    expect(store.tickets.get(ticketId)!.silentWhenReady).toBe(true)
     const assignmentId = store.tickets.get(ticketId)!.assignments[0].id
     engine.assignmentStarted(ticketId, assignmentId)
 
     const client = new BusClient(socketPath)
     const tools = createMcpTools({ client, role: 'executor', ticketId })
-    const reportTool = tools.find(tool => tool.name === 'famlr_report')!
-    await reportTool.handler({
-      state: 'ready',
+    expect(tools.some(tool => tool.name === 'famlr_report')).toBe(false)
+    const completeTool = tools.find(tool => tool.name === 'famlr_complete')!
+    await completeTool.handler({
+      outcome: 'ready',
       summary: 'No changes detected',
-      silent: true,
     })
 
     const updatedTicket = store.tickets.get(ticketId)!
     expect(updatedTicket.ended?.reason).toBe('ready')
-    expect(updatedTicket.assignments[0].report?.silent).toBe(true)
+    expect(observedNotices).toHaveLength(0)
+    expect(outbox.list().total).toBe(0)
+
+    // Internal report RPC with silent: true also suppresses Main notice and Outbox delivery
+    engine.receive({
+      id: 'trig_silent_2',
+      source: 'local',
+      threads: [{ source: 'local', id: 'cli-silent-2' }],
+      actor: { source: 'local', id: 'owner-1' },
+      isOwner: true,
+      strength: 'explicit',
+      at: '2026-11-26T10:01:00.000Z',
+      text: 'Run second silent check',
+      channel: { source: 'local', thread: { source: 'local', id: 'cli-silent-2' } },
+      meta: {},
+    })
+    await new Promise(resolve => setTimeout(resolve, 60))
+    engine.evaluateDue()
+    const decision2 = engine.decide('trig_silent_2', {
+      kind: 'accept',
+      title: 'Silent RPC Check',
+      scope: 'Check RPC silent flag',
+      deliveryMode: 'main_review',
+    })
+    const ticketId2 = decision2.ticketId!
+    engine.assignmentStarted(ticketId2, store.tickets.get(ticketId2)!.assignments[0].id)
+    await client.rpc({
+      method: 'report',
+      ticketId: ticketId2,
+      report: {
+        state: 'ready',
+        summary: 'Silent via internal report RPC',
+        silent: true,
+        at: '2026-11-26T10:02:00.000Z',
+      },
+    })
+    const updatedTicket2 = store.tickets.get(ticketId2)!
+    expect(updatedTicket2.ended?.reason).toBe('ready')
+    expect(updatedTicket2.assignments[0].report?.silent).toBe(true)
     expect(observedNotices).toHaveLength(0)
     expect(outbox.list().total).toBe(0)
   })

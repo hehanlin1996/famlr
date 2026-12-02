@@ -186,22 +186,31 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
       client: {
         rpc: async <T = unknown>(payload: Record<string, unknown>): Promise<T> => {
           await Promise.resolve()
-          return { id: String(payload.ticketId ?? 't1') } as T
+          return { id: String(payload.ticketId ?? 't1'), ended: { reason: 'ready', at: '2026-11-29T06:05:00.000Z' } } as T
         },
       },
       role: 'executor',
       ticketId: 't1',
     })
-    const reportTool = tools.find(tool => tool.name === 'famlr_report')
-    expect(reportTool).toBeDefined()
-    const toolResult = await reportTool?.handler({
+    expect(tools.some(tool => tool.name === 'famlr_report')).toBe(false)
+    const progressTool = tools.find(tool => tool.name === 'famlr_progress')
+    expect(progressTool).toBeDefined()
+    const toolResult = await progressTool!.handler({
       ticketId: 't1',
-      state: 'progress',
+      mode: 'milestone',
       summary: 'step',
-      notify: true,
+      notifyUser: true,
       requestTicket: { title: 'Followup', scope: 'Run' },
     })
-    expect(toolResult).toMatchObject({ ok: true, state: 'progress' })
+    expect(toolResult).toMatchObject({ ok: true, mode: 'milestone', state: 'progress' })
+    const completeTool = tools.find(tool => tool.name === 'famlr_complete')
+    expect(completeTool).toBeDefined()
+    const completeResult = await completeTool!.handler({
+      ticketId: 't1',
+      outcome: 'ready',
+      summary: 'done',
+    })
+    expect(completeResult).toMatchObject({ ok: true, outcome: 'ready', state: 'ready' })
 
     const root = makeTemporaryDirectory('famlr-e2e-skills-')
     const bundled = path.join(root, 'pkg-skills')
@@ -578,10 +587,13 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
         at: '2026-11-29T07:00:00.000Z',
         meta: { goalId: 'goal-alpha' },
       })
+      engine.evaluateDue()
+      const evalId1 = engine.candidate('tr-reopen-1')!.evalId
       await dispatchBusRpc(rpcContext, {
-        method: 'route',
+        method: 'decideCandidate',
+        evalId: evalId1,
         triggerId: 'tr-reopen-1',
-        outcome: {
+        decision: {
           kind: 'accept',
           title: 'Initial task',
           scope: 'Do initial work',
@@ -632,7 +644,7 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
       engine.receive({
         id: 'tr-reopen-2',
         source: 'local',
-        threads: [{ source: 'local', id: 'thread-reopen' }],
+        threads: [{ source: 'local', id: 'thread-reopen-2' }],
         actor: { source: 'local', id: 'owner', name: 'Owner' },
         isOwner: true,
         strength: 'explicit',
@@ -641,10 +653,16 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
         at: '2026-11-29T07:05:00.000Z',
         meta: {},
       })
+      engine.evaluateDue()
+      const evalId2 = engine.candidate('tr-reopen-2')!.evalId
       await dispatchBusRpc(rpcContext, {
-        method: 'route',
+        method: 'decideCandidate',
+        evalId: evalId2,
         triggerId: 'tr-reopen-2',
-        attachTicketId: initialTicket.id,
+        decision: {
+          kind: 'attach',
+          ticketId: initialTicket.id,
+        },
       })
       const reopenedByOwner = store.tickets.get(initialTicket.id)
       expect(reopenedByOwner?.ended).toBeUndefined()
@@ -780,34 +798,43 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
 
       const mainTools = createMcpTools({
         client: {
-          rpc: async (payload) => {
+          rpc: async <T = unknown>(payload: Parameters<typeof dispatchBusRpc>[1]): Promise<T> => {
             const result = await dispatchBusRpc(rpcContext, payload)
-            return result
+            return result as T
           },
-        } as Parameters<typeof createMcpTools>[0]['client'],
+        },
         role: 'main',
       })
-      const dispatchTool = mainTools.find(tool => tool.name === 'famlr_dispatch')
-      expect(dispatchTool).toBeDefined()
-      const mcpResult = await dispatchTool!.handler({
-        action: 'create',
+      expect(mainTools.some(tool => tool.name === 'famlr_route')).toBe(false)
+      expect(mainTools.some(tool => tool.name === 'famlr_dispatch')).toBe(false)
+      expect(mainTools.some(tool => tool.name === 'famlr_report')).toBe(false)
+      const decideTool = mainTools.find(tool => tool.name === 'famlr_decide_candidate')
+      const dispatchTicketTool = mainTools.find(tool => tool.name === 'famlr_dispatch_ticket')
+      const followupTicketTool = mainTools.find(tool => tool.name === 'famlr_followup_ticket')
+      expect(decideTool).toBeDefined()
+      expect(dispatchTicketTool).toBeDefined()
+      expect(followupTicketTool).toBeDefined()
+      const mcpResult = await dispatchTicketTool!.handler({
         title: 'MCP Dispatched',
-        scope: 'Via famlr_dispatch tool',
-      }) as { ok?: boolean }
+        scope: 'Via famlr_dispatch_ticket tool',
+      }) as { ok?: boolean, ticket: Ticket }
       expect(mcpResult.ok).toBe(true)
+      const followupMcpResult = await followupTicketTool!.handler({
+        ticketId: mcpResult.ticket.id,
+        text: 'Follow up via famlr_followup_ticket tool',
+      }) as { ok?: boolean }
+      expect(followupMcpResult.ok).toBe(true)
 
-      // 6. Stopped ticket still rejects attachTicketId and dispatch followup
+      // 6. Stopped ticket still rejects attach via famlr_decide_candidate and followup via famlr_followup_ticket
       engine.stopTicket(initialTicket.id, 'owner')
-      await expect(dispatchBusRpc(rpcContext, {
-        method: 'dispatch',
-        action: 'followup',
+      await expect(followupTicketTool!.handler({
         ticketId: initialTicket.id,
         text: 'Cannot followup stopped ticket',
       })).rejects.toThrow(/stopped/i)
       engine.receive({
         id: 'tr-reopen-3',
         source: 'local',
-        threads: [{ source: 'local', id: 'thread-reopen' }],
+        threads: [{ source: 'local', id: 'thread-reopen-3' }],
         actor: { source: 'local', id: 'owner', name: 'Owner' },
         isOwner: true,
         strength: 'explicit',
@@ -816,24 +843,36 @@ describe('e2e worker progress/ticket-request, host bridges, skill injection, and
         at: '2026-11-29T07:06:00.000Z',
         meta: {},
       })
-      await expect(dispatchBusRpc(rpcContext, {
-        method: 'route',
+      engine.evaluateDue()
+      const evalId3 = engine.candidate('tr-reopen-3')!.evalId
+      await expect(decideTool!.handler({
+        evalId: evalId3,
         triggerId: 'tr-reopen-3',
-        attachTicketId: initialTicket.id,
+        decision: { kind: 'attach', ticketId: initialTicket.id },
       })).rejects.toThrow(/stopped/i)
 
-      // 7. Executor role cannot access famlr_dispatch tool or dispatch Bus RPC
+      // 7. Executor role cannot access main orchestration tools or admin RPCs
       const executorTools = createMcpTools({
         client: {} as Parameters<typeof createMcpTools>[0]['client'],
         role: 'executor',
         ticketId: child.ticket.id,
       })
-      expect(executorTools.some(tool => tool.name === 'famlr_dispatch')).toBe(false)
+      expect(executorTools.some(tool => tool.name === 'famlr_decide_candidate')).toBe(false)
+      expect(executorTools.some(tool => tool.name === 'famlr_dispatch_ticket')).toBe(false)
+      expect(executorTools.some(tool => tool.name === 'famlr_followup_ticket')).toBe(false)
+      expect(executorTools.some(tool => tool.name === 'famlr_complete')).toBe(true)
+      expect(executorTools.some(tool => tool.name === 'famlr_progress')).toBe(true)
       expect(isExecutorAllowedRpc({
         method: 'dispatch',
         action: 'create',
         title: 'Spoof',
         scope: 'Not allowed',
+      })).toBe(false)
+      expect(isExecutorAllowedRpc({
+        method: 'decideCandidate',
+        evalId: evalId3,
+        triggerId: 'tr-reopen-3',
+        decision: { kind: 'ignore' },
       })).toBe(false)
       expect(startedTickets.length).toBeGreaterThanOrEqual(2)
     }

@@ -888,7 +888,8 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     const hooksText = fs.readFileSync(path.join(pluginDirectory, 'hooks.json'), 'utf8')
     expect(hooksText).toContain('famlr-stop')
     expect(hooksText).toContain('/abs/dist/cli/main.js')
-    expect(fs.readFileSync(path.join(workspaceDirectory, '.gitignore'), 'utf8')).toContain('.agents/plugins/famlr/')
+    expect(fs.existsSync(path.join(workspaceDirectory, '.gitignore'))).toBe(false)
+    expect(fs.readFileSync(path.join(workspaceDirectory, '.git', 'info', 'exclude'), 'utf8')).toContain('.agents/plugins/famlr/')
 
     const agySettings = JSON.parse(
       fs.readFileSync(path.join(runtimeDirectory, 'agy-main', 'agy-settings.json'), 'utf8'),
@@ -1004,8 +1005,11 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     const promptFlagIndex = executorLaunch!.args.indexOf('--append-system-prompt-file')
     expect(promptFlagIndex).toBeGreaterThanOrEqual(0)
     const executorRulesPath = executorLaunch!.args[promptFlagIndex + 1]
-    expect(fs.readFileSync(executorRulesPath, 'utf8')).toContain('feishuScope:')
-    expect(fs.readFileSync(executorRulesPath, 'utf8')).toContain('lark-cli im +messages-mget')
+    const executorRulesText = fs.readFileSync(executorRulesPath, 'utf8')
+    expect(executorRulesText).toContain('famlr_context')
+    expect(executorRulesText).not.toContain('feishuScope:')
+    expect(executorRulesText).not.toContain('lark-cli')
+    expect(composeMainPrompt(wikiDirectory, policy, { sources: store.sources.list() })).toContain('feishuScope:')
 
     // Deliver follow-up input with new trigger metadata
     const tr2: Trigger = {
@@ -1025,7 +1029,7 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(followupPrompt?.text).toContain('messageId: om_msg_2')
     expect(followupPrompt?.text).toContain('parentId: om_msg_1')
 
-    // When feishu source is disabled, renderFeishuScopeSummary omits feishuScope
+    // When feishu source is disabled, renderFeishuPromptSummary omits feishuScope from Main prompt as well
     store.sources.save({
       id: 'feishu',
       title: 'Feishu',
@@ -1035,6 +1039,7 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       enabled: false,
       config: {},
     })
+    expect(composeMainPrompt(wikiDirectory, policy, { sources: store.sources.list() })).not.toContain('feishuScope:')
     const disabledPrompt = composeExecutorPrompt(wikiDirectory, store.tickets.get(ticketId)!, policy, {
       sources: store.sources.list(),
     })
@@ -1089,8 +1094,9 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(executorPrompt).toContain('## Wiki Index')
     expect(executorPrompt).toContain('- projects: alpha, beta')
     expect(executorPrompt).toContain('- topics: git-ops')
-    expect(executorPrompt).toContain('## Post-Ticket Wiki Learning')
-    expect(executorPrompt).toContain('git -C <wikiDir> add --')
+    expect(executorPrompt).toContain('## 2. Durable Knowledge & Safety')
+    expect(executorPrompt).toContain('famlr_wiki_save')
+    expect(executorPrompt).not.toContain('git -C <wikiDir> add')
   })
 
   it('detects installed drivers, resolves available drivers, and resolves executor models without cross-driver leakage', () => {
@@ -1510,15 +1516,17 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     const mainPrompt = composeMainPrompt(wikiDirectory, policy, {
       sources: store.sources.list(),
     })
-    expect(mainPrompt).toContain('## Repositories')
-    expect(mainPrompt).toContain('Repository routing')
-    expect(mainPrompt).toContain('famlr_route')
+    expect(mainPrompt).toContain('`USER.md`')
+    expect(mainPrompt).toContain('`repo` alias from `USER.md`')
+    expect(mainPrompt).toContain('famlr_decide_candidate')
+    expect(mainPrompt).toContain('recentTickets')
 
     const sampleTicket = {
       id: 'tk_wt_1',
       slug: 'worktree-check',
       title: 'Worktree check',
       scope: 'Update repo via worktree',
+      repo: 'famlr',
       origin: { triggerId: 'trg_wt_1', triggerIds: ['trg_wt_1'] },
       channels: [ownerChannel],
       inputs: [],
@@ -1528,12 +1536,12 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
       updatedAt: '2026-11-26T10:00:00.000Z',
     }
     const executorPrompt = composeExecutorPrompt(wikiDirectory, sampleTicket, policy)
-    expect(executorPrompt).toContain('## Real-Repository Coding Rules')
-    expect(executorPrompt).toContain('git worktree')
-    expect(executorPrompt).toContain('famlr/<ticketId>-<slug>')
+    expect(executorPrompt).toContain('## 1. Execution & Turn Completion')
+    expect(executorPrompt).toContain('isolated `git worktree`')
+    expect(executorPrompt).toContain('- repo: famlr')
     expect(executorPrompt).toContain('Draft PR/MR')
     expect(executorPrompt).not.toContain('gh pr create --draft')
-    expect(executorPrompt).toContain('NEVER')
+    expect(executorPrompt).toContain('never merge into default branches')
 
     const initHome = path.join(temporaryDirectory, 'init-home')
     await initFamlrHome(initHome, { probeBins: false })
@@ -1630,7 +1638,10 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(mainPrompt).not.toContain('workflowsDir')
     expect(mainPrompt).toContain('[Worker Report]')
     expect(mainPrompt).toContain('famlr_goal')
-    expect(mainPrompt).toContain('meta.goalId')
+    expect(mainPrompt).toContain('`goalId`')
+    expect(mainPrompt).toContain('famlr_decide_candidate')
+    expect(mainPrompt).toContain('famlr_dispatch_ticket')
+    expect(mainPrompt).toContain('famlr_followup_ticket')
     expect(mainPrompt).toContain('[Goal Auto-Paused]')
     expect(mainPrompt).toContain('`unavailable`')
     expect(mainPrompt).toContain('`MEMORY.md`')
@@ -1655,27 +1666,30 @@ describe('agent Plane: Drivers, PromptComposer, and SessionManager', () => {
     expect(execPrompt).toContain('## Owner (USER.md)')
     expect(execPrompt).toContain('- skillsDir:')
     expect(execPrompt).not.toContain('workflowsDir')
-    expect(execPrompt).toContain('## Policy Constraints (from SQLite PolicyConfig)')
-    expect(execPrompt).toContain('- maxWorkers: 3')
-    expect(execPrompt).toContain('quietHours:')
-    expect(execPrompt).toContain('Auto-handle owner DMs')
+    expect(execPrompt).not.toContain('Policy Constraints')
+    expect(execPrompt).not.toContain('Policy & Proactive Rules')
+    expect(execPrompt).not.toContain('maxWorkers:')
+    expect(execPrompt).not.toContain('quietHours:')
+    expect(execPrompt).not.toContain('Auto-handle owner DMs')
     expect(execPrompt).not.toContain('acceptMode:')
     expect(execPrompt).not.toContain('defaultMainDriver:')
     expect(execPrompt).not.toContain('defaultExecutorDriver:')
     expect(execPrompt).not.toContain('sourcePolicies:')
     expect(execPrompt).not.toContain('### Available Executor Drivers')
 
-    expect(execPrompt).toContain('silent: true')
-    expect(execPrompt).toContain('silentUpkeep: true')
-    expect(execPrompt).toContain('wiki/goals/')
-    expect(execPrompt).toContain('wiki/people/')
-    expect(execPrompt).toContain('memory/')
+    expect(execPrompt).toContain('famlr_complete')
+    expect(execPrompt).toContain('famlr_progress')
+    expect(execPrompt).toContain('famlr_handback')
+    expect(execPrompt).toContain('famlr_context')
+    expect(execPrompt).toContain('famlr_wiki_save')
 
     expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('wiki/goals/')
     expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('wiki/people/')
     expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('memory/')
-    expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('silent: true')
+    expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('famlr_wiki_save')
+    expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('famlr_complete')
     expect(DEFAULT_MEMORY_UPKEEP_PROMPT).toContain('silentUpkeep: true')
+    expect(DEFAULT_MEMORY_UPKEEP_PROMPT).not.toContain('git -C <wikiDir> add --')
 
     const initHome = path.join(temporaryDirectory, 'init-no-workflows')
     await initFamlrHome(initHome, { probeBins: false })
