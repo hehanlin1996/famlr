@@ -34,6 +34,7 @@ function writeStatefulHerdrBinary(binDirectory: string, stateFilePath: string): 
     'const load = () => fs.existsSync(statePath) ? JSON.parse(fs.readFileSync(statePath, "utf8")) : { seq: 0, workspaces: [], panes: {}, agents: {} };',
     'const save = (s) => fs.writeFileSync(statePath, JSON.stringify(s, null, 2), "utf8");',
     'const args = process.argv.slice(2);',
+    String.raw`if (args.includes("--version")) { process.stdout.write("herdr 0.9.5\n"); process.exit(0); }`,
     'const startIdx = args[0] === "--session" ? 2 : 0;',
     'const cmd = args[startIdx] ?? "";',
     'const sub = args[startIdx + 1] ?? "";',
@@ -181,15 +182,176 @@ async function waitForCondition(isReady: () => boolean, timeoutMs = 4000): Promi
   throw new Error(`Condition timed out after ${timeoutMs}ms`)
 }
 
-async function sendMcpJsonRpc(
-  input: PassThrough,
-  responses: Array<Record<string, unknown>>,
-  payload: Record<string, unknown>,
-): Promise<Record<string, unknown>> {
-  const targetId = payload.id
-  input.write(`${JSON.stringify(payload)}\n`)
-  await waitForCondition(() => responses.some(item => item.id === targetId))
-  return responses.find(item => item.id === targetId)!
+interface LineMcpHarness {
+  call: (payload: Record<string, unknown>) => Promise<Record<string, unknown>>
+  close: () => void
+}
+
+function createLineMcpHarness(options: {
+  client: BusClient
+  role: 'main' | 'executor'
+  ticketId?: string
+}): LineMcpHarness {
+  const input = new PassThrough()
+  const output = new PassThrough()
+  const responses: Array<Record<string, unknown>> = []
+  output.setEncoding('utf8')
+  let lineBuffer = ''
+  output.on('data', (chunk: string) => {
+    lineBuffer += chunk
+    let newlineIndex = lineBuffer.indexOf('\n')
+    while (newlineIndex !== -1) {
+      const line = lineBuffer.slice(0, newlineIndex).trim()
+      lineBuffer = lineBuffer.slice(newlineIndex + 1)
+      if (line !== '') {
+        responses.push(JSON.parse(line) as Record<string, unknown>)
+      }
+      newlineIndex = lineBuffer.indexOf('\n')
+    }
+  })
+  const server = new McpServer({
+    tools: createMcpTools({ client: options.client, role: options.role, ticketId: options.ticketId }),
+    input,
+    output,
+  })
+  server.start()
+
+  return {
+    call: async (payload: Record<string, unknown>): Promise<Record<string, unknown>> => {
+      const targetId = payload.id
+      input.write(`${JSON.stringify(payload)}\n`)
+      await waitForCondition(() => responses.some(item => item.id === targetId))
+      return responses.find(item => item.id === targetId)!
+    },
+    close: (): void => {
+      input.end()
+      server.close()
+    },
+  }
+}
+
+async function exerciseMainAndExecutorMcpFlow(
+  daemon: FamlrDaemon,
+  home: string,
+  cleanups: Array<() => Promise<void> | void>,
+): Promise<{ goalId: string, activeTicketId: string }> {
+  const mainClient = new BusClient(daemon.socketPath, { famlrHome: home, clientOrigin: 'mcp' })
+  const mainMcp = createLineMcpHarness({ client: mainClient, role: 'main' })
+  cleanups.push(() => mainMcp.close())
+
+  await mainMcp.call({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
+  const toolsResp = await mainMcp.call({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
+  const toolsJson = JSON.stringify(toolsResp)
+  expect(toolsJson).toContain('famlr_dispatch_ticket')
+  expect(toolsJson).toContain('famlr_followup_ticket')
+  expect(toolsJson).toContain('famlr_decide_candidate')
+
+  const goalResp = await mainMcp.call({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'tools/call',
+    params: { name: 'famlr_goal', arguments: { action: 'create', title: 'MCP E2E Goal' } },
+  })
+  expect(JSON.stringify(goalResp)).toContain('MCP E2E Goal')
+  const goalId = daemon.store.goals.list()[0].id
+
+  const dispatchCreateResp = await mainMcp.call({
+    jsonrpc: '2.0',
+    id: 4,
+    method: 'tools/call',
+    params: {
+      name: 'famlr_dispatch_ticket',
+      arguments: {
+        title: 'Dispatched Worker Task',
+        scope: 'Verify dispatch_ticket, followup_ticket, progress, and complete',
+        goalId,
+      },
+    },
+  })
+  expect(JSON.stringify(dispatchCreateResp)).toContain('Dispatched Worker Task')
+  const firstTicketId = daemon.store.query.tickets({ limit: 5 }).items[0].id
+  await daemon.runPass()
+
+  const dispatchFollowupResp = await mainMcp.call({
+    jsonrpc: '2.0',
+    id: 5,
+    method: 'tools/call',
+    params: {
+      name: 'famlr_followup_ticket',
+      arguments: { ticketId: firstTicketId, text: 'Continue phase 2 verification' },
+    },
+  })
+  expect(JSON.stringify(dispatchFollowupResp)).toContain(firstTicketId)
+
+  const authTokens = JSON.parse(fs.readFileSync(path.join(home, 'runtime', 'bus-auth.json'), 'utf8')) as {
+    executor: string
+  }
+  const executorClient = new BusClient(daemon.socketPath, {
+    token: authTokens.executor,
+    clientOrigin: 'mcp',
+  })
+  const executorMcp = createLineMcpHarness({
+    client: executorClient,
+    role: 'executor',
+    ticketId: firstTicketId,
+  })
+  cleanups.push(() => executorMcp.close())
+
+  await executorMcp.call({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} })
+  const execListResp = await executorMcp.call({ jsonrpc: '2.0', id: 11, method: 'tools/list', params: {} })
+  expect(JSON.stringify(execListResp)).toContain('famlr_complete')
+  expect(JSON.stringify(execListResp)).toContain('famlr_progress')
+
+  const progressResp = await executorMcp.call({
+    jsonrpc: '2.0',
+    id: 12,
+    method: 'tools/call',
+    params: {
+      name: 'famlr_progress',
+      arguments: { mode: 'milestone', summary: 'Halfway through phase 2', notifyUser: true },
+    },
+  })
+  expect(JSON.stringify(progressResp)).toContain('"state":"progress"')
+
+  const sleepResp = await executorMcp.call({
+    jsonrpc: '2.0',
+    id: 13,
+    method: 'tools/call',
+    params: {
+      name: 'famlr_progress',
+      arguments: { mode: 'sleep', summary: 'Waiting briefly on check', wakeInSec: 15 },
+    },
+  })
+  expect(JSON.stringify(sleepResp)).toContain('"state":"waiting"')
+
+  const completeResp = await executorMcp.call({
+    jsonrpc: '2.0',
+    id: 14,
+    method: 'tools/call',
+    params: {
+      name: 'famlr_complete',
+      arguments: { outcome: 'ready', summary: 'Phase 2 completed cleanly' },
+    },
+  })
+  expect(JSON.stringify(completeResp)).toContain('"outcome":"ready"')
+
+  const secondTicketResp = await mainMcp.call({
+    jsonrpc: '2.0',
+    id: 6,
+    method: 'tools/call',
+    params: {
+      name: 'famlr_dispatch_ticket',
+      arguments: {
+        title: 'Active CLI Stop Target',
+        scope: 'Remain open so CLI stop subcommand exercises live ticket control',
+      },
+    },
+  })
+  expect(JSON.stringify(secondTicketResp)).toContain('Active CLI Stop Target')
+  const activeTicket = daemon.store.tickets.list().find(item => item.ended === undefined)!
+  await daemon.runPass()
+
+  return { goalId, activeTicketId: activeTicket.id }
 }
 
 describe('full-stack HerdrHost, MCP server, CLI commands, Cron/Telemetry internal sources, and Feishu binary E2E', () => {
@@ -201,7 +363,7 @@ describe('full-stack HerdrHost, MCP server, CLI commands, Cron/Telemetry interna
     }
   })
 
-  it('drives stateful HerdrHost CLI, McpServer dispatch/goal/report tools, and runCli subcommands end-to-end', async () => {
+  it('drives stateful HerdrHost CLI, McpServer dispatch_ticket/followup_ticket/progress/complete tools, and runCli subcommands end-to-end', async () => {
     const home = createShortTestTemporaryDirectory('famlr-herdr-mcp-e2e-')
     cleanups.push(() => fs.rmSync(home, { recursive: true, force: true }))
     const binDirectory = path.join(home, 'bin')
@@ -262,82 +424,14 @@ describe('full-stack HerdrHost, MCP server, CLI commands, Cron/Telemetry interna
     await daemon.start()
     cleanups.push(async () => daemon.stop())
 
-    const mcpClient = new BusClient(daemon.socketPath, { famlrHome: home })
-    const mcpInput = new PassThrough()
-    const mcpOutput = new PassThrough()
-    const mcpResponses: Array<Record<string, unknown>> = []
-    mcpOutput.setEncoding('utf8')
-    let lineBuffer = ''
-    mcpOutput.on('data', (chunk: string) => {
-      lineBuffer += chunk
-      let newlineIndex = lineBuffer.indexOf('\n')
-      while (newlineIndex !== -1) {
-        const line = lineBuffer.slice(0, newlineIndex).trim()
-        lineBuffer = lineBuffer.slice(newlineIndex + 1)
-        if (line !== '') {
-          mcpResponses.push(JSON.parse(line) as Record<string, unknown>)
-        }
-        newlineIndex = lineBuffer.indexOf('\n')
-      }
-    })
-    const mcpServer = new McpServer({
-      tools: createMcpTools({ client: mcpClient, role: 'main' }),
-      input: mcpInput,
-      output: mcpOutput,
-    })
-    mcpServer.start()
-    cleanups.push(() => {
-      mcpInput.end()
-    })
-
-    await sendMcpJsonRpc(mcpInput, mcpResponses, { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })
-    const toolsResp = await sendMcpJsonRpc(mcpInput, mcpResponses, { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} })
-    expect(JSON.stringify(toolsResp)).toContain('famlr_dispatch')
-
-    const goalResp = await sendMcpJsonRpc(mcpInput, mcpResponses, {
-      jsonrpc: '2.0',
-      id: 3,
-      method: 'tools/call',
-      params: { name: 'famlr_goal', arguments: { action: 'create', title: 'MCP E2E Goal' } },
-    })
-    expect(JSON.stringify(goalResp)).toContain('MCP E2E Goal')
-    const goalId = daemon.store.goals.list()[0].id
-
-    const dispatchCreateResp = await sendMcpJsonRpc(mcpInput, mcpResponses, {
-      jsonrpc: '2.0',
-      id: 4,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_dispatch',
-        arguments: {
-          action: 'create',
-          title: 'Dispatched Worker Task',
-          scope: 'Verify dispatch create and followup',
-          goalId,
-        },
-      },
-    })
-    expect(JSON.stringify(dispatchCreateResp)).toContain('Dispatched Worker Task')
-    const ticketId = daemon.store.query.tickets({ limit: 5 }).items[0].id
-    await daemon.runPass()
-
-    const dispatchFollowupResp = await sendMcpJsonRpc(mcpInput, mcpResponses, {
-      jsonrpc: '2.0',
-      id: 5,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_dispatch',
-        arguments: { action: 'followup', ticketId, text: 'Continue phase 2 verification' },
-      },
-    })
-    expect(JSON.stringify(dispatchFollowupResp)).toContain(ticketId)
+    const { goalId, activeTicketId } = await exerciseMainAndExecutorMcpFlow(daemon, home, cleanups)
 
     const cliSubcommands: Array<{ args: string[], expectedText?: string }> = [
       { args: ['internal', 'hook-event', '--agent', 'famlr-main', '--event', 'stop', '{"session_id":"sess-cli-77"}'] },
       { args: ['status'] },
       { args: ['doctor', '--json'] },
-      { args: ['tickets', 'list'], expectedText: ticketId },
-      { args: ['tickets', 'show', ticketId], expectedText: 'Dispatched Worker Task' },
+      { args: ['tickets', 'list'], expectedText: activeTicketId },
+      { args: ['tickets', 'show', activeTicketId], expectedText: 'Active CLI Stop Target' },
       { args: ['goals', 'list'], expectedText: goalId },
       { args: ['goals', 'show', goalId], expectedText: 'MCP E2E Goal' },
       { args: ['goals', 'pause', goalId] },
@@ -351,7 +445,7 @@ describe('full-stack HerdrHost, MCP server, CLI commands, Cron/Telemetry interna
       { args: ['policy', 'history'], expectedText: 'revision' },
       { args: ['policy', 'rollback', '1'] },
       { args: ['trace', '--json'] },
-      { args: ['tickets', 'stop', ticketId] },
+      { args: ['tickets', 'stop', activeTicketId] },
     ]
     for (const item of cliSubcommands) {
       const cliResult = await captureCliRun(['--home', home, ...item.args])
@@ -549,12 +643,13 @@ describe('full-stack HerdrHost, MCP server, CLI commands, Cron/Telemetry interna
 
     const drivers = Object.values(createBuiltinDrivers())
     for (const driver of drivers) {
+      const runtimeDirectory = path.join(bgHome, 'runtime', driver.kind)
       const built = driver.prepareLaunch({
         agentName: `worker-${driver.kind}`,
         role: 'executor',
         cwd: bgHome,
         famlrHome: bgHome,
-        runtimeDir: path.join(bgHome, 'runtime'),
+        runtimeDir: runtimeDirectory,
         socketPath: path.join(bgHome, 'famlr.sock'),
         systemPrompt: 'Verify all drivers',
         mcpCommand: 'node',
@@ -564,6 +659,7 @@ describe('full-stack HerdrHost, MCP server, CLI commands, Cron/Telemetry interna
         sessionId: `sess-${driver.kind}`,
       })
       expect(built.args.length).toBeGreaterThan(0)
+      expect(fs.existsSync(path.join(runtimeDirectory, 'hooks.json'))).toBe(true)
     }
     const trustPrompt = 'Do you trust the files in this folder?\n1. Yes, proceed\n2. No'
     expect(extractStartupGateKey(trustPrompt)).toBeDefined()
@@ -600,12 +696,16 @@ describe('full-stack HerdrHost, MCP server, CLI commands, Cron/Telemetry interna
     if (capturedEvalId !== '') {
       memEngine.candidateDelivered(capturedEvalId)
     }
-    const memDecided = memEngine.decide('trig_mem_1', {
-      kind: 'accept',
-      title: 'Memory Repo E2E Ticket',
-      scope: 'Exercise in-memory Engine lifecycle',
+    const memDecided = memEngine.decideCandidate({
+      evalId: capturedEvalId,
+      triggerId: 'trig_mem_1',
+      decision: {
+        kind: 'accept',
+        title: 'Memory Repo E2E Ticket',
+        scope: 'Exercise in-memory Engine lifecycle',
+      },
     })
-    expect(memDecided.ticketId).toBeDefined()
+    expect('ticketId' in memDecided ? memDecided.ticketId : memDecided.id).toBeDefined()
     const mandateCheck = revalidateMandate({
       policy: parsedPolicy,
       sources: localSourceMap,

@@ -4,6 +4,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import { createBuiltinDrivers } from '../../src/agent/driver.ts'
 import { BusClient } from '../../src/bus/client.ts'
 import { sendLocalMessage } from '../../src/bus/local-chat.ts'
@@ -15,7 +16,7 @@ import {
 } from '../../src/daemon/daemon.ts'
 import { resolveMcpConnectionOptions } from '../../src/mcp/config.ts'
 import { McpServer } from '../../src/mcp/server.ts'
-import { createMcpTools } from '../../src/mcp/tools.ts'
+import { createMcpTools, toMcpInputSchema } from '../../src/mcp/tools.ts'
 import {
   assertWebBindAllowed,
   isBusHttpRouteAllowed,
@@ -110,6 +111,60 @@ function assertAgyMcpSettings(agyRuntime: string, agyCwd: string): void {
   expect(server.env.PATH).toBeTruthy()
 }
 
+function sortedToolNames(tools: Array<{ name: string }>): string[] {
+  return tools.map(tool => tool.name).toSorted((left, right) => left.localeCompare(right))
+}
+
+function assertSanitizedMcpSchemas(client: BusClient): void {
+  const mainTools = createMcpTools({ client, role: 'main' })
+  const executorTools = createMcpTools({ client, role: 'executor', ticketId: 'tkt_pin_1' })
+  const cliTools = createMcpTools({ client, role: 'cli' })
+
+  expect(sortedToolNames(mainTools)).toEqual([
+    'famlr_configure',
+    'famlr_context',
+    'famlr_decide_candidate',
+    'famlr_dispatch_ticket',
+    'famlr_followup_ticket',
+    'famlr_goal',
+    'famlr_query',
+    'famlr_reply',
+    'famlr_wiki_save',
+  ])
+  expect(sortedToolNames(executorTools)).toEqual([
+    'famlr_complete',
+    'famlr_context',
+    'famlr_handback',
+    'famlr_progress',
+    'famlr_wiki_save',
+  ])
+  expect(cliTools).toHaveLength(12)
+
+  for (const tool of cliTools) {
+    const serialized = JSON.stringify(tool.inputSchema)
+    expect(serialized).not.toContain('"$schema"')
+    expect(serialized).not.toContain('"propertyNames"')
+    expect(serialized).not.toContain('"const"')
+    expect(serialized).not.toContain('"exclusiveMinimum"')
+    expect(serialized).not.toContain('"default":{"description":"Arbitrary JSON value"}')
+  }
+
+  const recordSchema = z.record(z.string(), z.unknown())
+  const optionalDefaultRecord = recordSchema.default({}).optional()
+  const defaultedObjectSchema = z.object({ id: z.string(), config: optionalDefaultRecord })
+  const defaultedSchema = toMcpInputSchema(defaultedObjectSchema)
+  const properties = defaultedSchema.properties as Record<string, Record<string, unknown>>
+  expect(properties.config.default).toEqual({})
+
+  const modeAlpha = z.literal('a')
+  const modeBeta = z.literal('b')
+  const alphaBranch = z.object({ mode: modeAlpha, value: z.string() })
+  const betaBranch = z.object({ mode: modeBeta, count: z.number() })
+  const unionSchema = toMcpInputSchema(z.discriminatedUnion('mode', [alphaBranch, betaBranch]))
+  expect(unionSchema.type).toBe('object')
+  expect(Array.isArray(unionSchema.oneOf)).toBe(true)
+}
+
 describe('e2e security boundaries, multi-thread chat pagination, daemon lifecycle, and MCP loading fixes', () => {
   const cleanupTasks: Array<() => Promise<void> | void> = []
 
@@ -145,11 +200,20 @@ describe('e2e security boundaries, multi-thread chat pagination, daemon lifecycl
     expect(isBusHttpRouteAllowed('executor', 'POST', '/v1/rpc')).toBe(true)
     expect(isBusHttpRouteAllowed('admin', 'GET', '/v1/sources/feishu/cursor')).toBe(true)
     expect(isBusRpcAllowed('executor', { method: 'route' })).toBe(false)
+    expect(isBusRpcAllowed('executor', { method: 'decideCandidate' })).toBe(false)
+    expect(isBusRpcAllowed('executor', { method: 'handback' })).toBe(true)
+    expect(isBusRpcAllowed('executor', { method: 'wikiSave' })).toBe(true)
+    expect(isBusRpcAllowed('executor', { method: 'fetchContext' })).toBe(true)
     expect(isBusRpcAllowed('executor', { method: 'subscription', action: 'unsubscribe' })).toBe(false)
     expect(isBusRpcAllowed('executor', { method: 'subscription', action: 'followForContext' })).toBe(true)
-    expect(isMcpToolAllowed('famlr_route', 'main')).toBe(true)
-    expect(isMcpToolAllowed('famlr_route', undefined)).toBe(true)
-    expect(isMcpToolAllowed('famlr_route', 'executor')).toBe(false)
+    expect(isMcpToolAllowed('famlr_decide_candidate', 'main')).toBe(true)
+    expect(isMcpToolAllowed('famlr_decide_candidate', undefined)).toBe(true)
+    expect(isMcpToolAllowed('famlr_decide_candidate', 'executor')).toBe(false)
+    expect(isMcpToolAllowed('famlr_complete', 'executor')).toBe(true)
+    expect(isMcpToolAllowed('famlr_complete', 'main')).toBe(false)
+    expect(isMcpToolAllowed('famlr_complete', 'cli')).toBe(true)
+    expect(isMcpToolAllowed('famlr_context', 'executor')).toBe(true)
+    expect(isMcpToolAllowed('famlr_wiki_save', 'executor')).toBe(true)
     expect(
       verifyWebAccess({
         requiredAccess: 'owner',
@@ -341,15 +405,8 @@ describe('e2e security boundaries, multi-thread chat pagination, daemon lifecycl
     const client = new BusClient(daemon.socketPath, {
       token: fs.readFileSync(daemon.busTokenPath, 'utf8').trim(),
     })
+    assertSanitizedMcpSchemas(client)
     const tools = createMcpTools({ client, role: 'main' })
-    expect(tools.map(t => t.name)).toContain('famlr_route')
-    for (const tool of tools) {
-      const serialized = JSON.stringify(tool.inputSchema)
-      expect(serialized).not.toContain('"$schema"')
-      expect(serialized).not.toContain('"propertyNames"')
-      expect(serialized).not.toContain('"const"')
-      expect(serialized).not.toContain('"exclusiveMinimum"')
-    }
 
     const input = new PassThrough()
     const output = new PassThrough()
@@ -379,7 +436,8 @@ describe('e2e security boundaries, multi-thread chat pagination, daemon lifecycl
 
     const rawFramedOutput = Buffer.concat(chunks).toString('utf8')
     expect(rawFramedOutput).toContain('Content-Length:')
-    expect(rawFramedOutput).toContain('"famlr_route"')
+    expect(rawFramedOutput).toContain('"famlr_decide_candidate"')
+    expect(rawFramedOutput).toContain('"famlr_dispatch_ticket"')
     expect(rawFramedOutput).toContain('"resources":[]')
     expect(rawFramedOutput).toContain('"resourceTemplates":[]')
     expect(rawFramedOutput).toContain('"prompts":[]')
@@ -422,7 +480,6 @@ describe('e2e security boundaries, multi-thread chat pagination, daemon lifecycl
     const traversal = await fetch(`${web.url}/..%2fpackage.json`)
     expect(traversal.status).toBe(404)
 
-    // Exercise PaneLifecycle launch-spec mismatch arms (non-object JSON, socket mismatch, paneId mismatch, clean reuse)
     await daemon.sessionManager.deliverMainNotice('bootstrap-1')
     await daemon.sessionManager.deliverMainNotice('reuse-clean-2')
     const mainDirectory = path.join(root, 'runtime', MAIN_AGENT_ID)
