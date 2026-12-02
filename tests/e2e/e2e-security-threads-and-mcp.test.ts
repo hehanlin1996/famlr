@@ -88,11 +88,22 @@ function createTrackingHost(): {
   }
 }
 
-function assertAgyMcpSettings(agyRuntime: string): void {
-  const raw = JSON.parse(fs.readFileSync(path.join(agyRuntime, 'agy-settings.json'), 'utf8')) as {
+function assertAgyMcpSettings(agyRuntime: string, agyCwd: string): void {
+  const settings = JSON.parse(fs.readFileSync(path.join(agyRuntime, 'agy-settings.json'), 'utf8')) as {
+    trustedWorkspaces?: string[]
+    mcpServers?: unknown
+    security?: unknown
+  }
+  expect(settings.trustedWorkspaces).toContain(agyCwd)
+  expect(settings.mcpServers).toBeUndefined()
+  expect(settings.security).toBeUndefined()
+
+  const pluginMcp = JSON.parse(
+    fs.readFileSync(path.join(agyCwd, '.agents', 'plugins', 'famlr', 'mcp_config.json'), 'utf8'),
+  ) as {
     mcpServers: Record<string, { type: string, command: string, env: Record<string, string> }>
   }
-  const server = raw.mcpServers.famlr
+  const server = pluginMcp.mcpServers.famlr
   expect(server.type).toBe('stdio')
   expect(server.command).toBe('famlr-mcp')
   expect(server.env.FAMLR_ROLE).toBe('main')
@@ -271,6 +282,7 @@ describe('e2e security boundaries, multi-thread chat pagination, daemon lifecycl
 
     const drivers = createBuiltinDrivers()
     const agyRuntime = path.join(root, 'runtime', MAIN_AGENT_ID)
+    const agyCwd = path.join(root, 'wiki')
     const agySpec = drivers.agy.prepareLaunch({
       agentName: MAIN_AGENT_ID,
       role: 'main',
@@ -279,9 +291,9 @@ describe('e2e security boundaries, multi-thread chat pagination, daemon lifecycl
       socketPath: path.join(root, 'famlr.sock'),
       busToken: 'admin-tok',
       systemPrompt: 'Main coordinator',
-      cwd: path.join(root, 'wiki'),
+      cwd: agyCwd,
     })
-    assertAgyMcpSettings(agyRuntime)
+    assertAgyMcpSettings(agyRuntime, agyCwd)
     expect(agySpec.args).toContain('--settings')
 
     const parsedOptions = resolveMcpConnectionOptions(
