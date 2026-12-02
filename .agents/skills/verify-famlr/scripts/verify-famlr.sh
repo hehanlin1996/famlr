@@ -241,6 +241,9 @@ cmd_smoke_l1() {
   printf 'old' >"$old_att/old.png"
   printf 'new' >"$today_att/new.png"
 
+  local bus_auth_before
+  bus_auth_before="$(cat "$FAMLR_HOME/runtime/bus-auth.json")"
+
   famlr --home "$FAMLR_HOME" daemon restart >"$out_dir/daemon-restart.json"
   famlr --home "$FAMLR_HOME" daemon status >"$out_dir/daemon-status-after-restart.json"
   if [[ -d "$FAMLR_HOME/attachments/2000-01-01" || ! -f "$today_att/new.png" ]]; then
@@ -253,13 +256,22 @@ cmd_smoke_l1() {
     exit 1
   fi
 
-  local sock_mode token_mode
+  local sock_mode token_mode auth_mode bus_auth_after
   sock_mode="$(node -e 'const fs = require("node:fs"); console.log((fs.statSync(process.argv[1]).mode & 0o777).toString(8));' "$FAMLR_HOME/famlr.sock")"
   token_mode="$(node -e 'const fs = require("node:fs"); console.log((fs.statSync(process.argv[1]).mode & 0o777).toString(8));' "$FAMLR_HOME/runtime/bus.token")"
-  if [[ "$sock_mode" != "600" || "$token_mode" != "600" ]]; then
-    echo "ERROR: expected 600 perms on famlr.sock ($sock_mode) and runtime/bus.token ($token_mode)" >&2
+  auth_mode="$(node -e 'const fs = require("node:fs"); console.log((fs.statSync(process.argv[1]).mode & 0o777).toString(8));' "$FAMLR_HOME/runtime/bus-auth.json")"
+  if [[ "$sock_mode" != "600" || "$token_mode" != "600" || "$auth_mode" != "600" ]]; then
+    echo "ERROR: expected 600 perms on famlr.sock ($sock_mode), runtime/bus.token ($token_mode), and runtime/bus-auth.json ($auth_mode)" >&2
     exit 1
   fi
+  bus_auth_after="$(cat "$FAMLR_HOME/runtime/bus-auth.json")"
+  node -e '
+    const before = JSON.parse(process.argv[1]);
+    const after = JSON.parse(process.argv[2]);
+    if (!before.admin || !before.executor || before.admin !== after.admin || before.executor !== after.executor) {
+      throw new Error("Expected admin/executor tokens in runtime/bus-auth.json to persist unchanged across restart");
+    }
+  ' "$bus_auth_before" "$bus_auth_after"
 
   grep -q '## Repositories' "$FAMLR_HOME/wiki/USER.md"
   test -f "$FAMLR_HOME/wiki/wiki/goals/.gitkeep"
