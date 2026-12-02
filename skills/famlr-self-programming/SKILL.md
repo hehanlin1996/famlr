@@ -1,6 +1,6 @@
 ---
 name: famlr-self-programming
-description: Guide for Famlr Executors creating or updating custom Source scripts, Bus trigger contracts, and generic source policy configuration.
+description: Guide for Famlr Agents creating or updating custom Source scripts, Bus trigger contracts, and generic source policy configuration.
 ---
 
 # Famlr Self-Programming Guide
@@ -23,15 +23,15 @@ Accepts either a single `TriggerInput` object or `{ "triggers": [ ... ] }`:
 {
   "triggers": [
     {
-      "source": "<sourceId>",
+      "source": "custom-feed",
       "externalId": "unique-upstream-event-id",
-      "threads": [{ "source": "<sourceId>", "id": "thread-123" }],
-      "actor": { "source": "<sourceId>", "id": "user-456", "name": "Alice" },
+      "threads": [{ "source": "custom-feed", "id": "thread-123" }],
+      "actor": { "source": "custom-feed", "id": "user-456", "name": "Alice" },
       "strength": "explicit",
       "text": "Human-readable event summary or message",
       "channel": {
-        "source": "<sourceId>",
-        "thread": { "source": "<sourceId>", "id": "thread-123" },
+        "source": "custom-feed",
+        "thread": { "source": "custom-feed", "id": "thread-123" },
         "replyTo": "msg-789"
       },
       "meta": {}
@@ -61,21 +61,21 @@ Response: `{ "results": [{ "id": "...", "status": "stored" | "duplicate" | "filt
 
 ## 2. Source Policy & Scope Configuration (`famlr_configure`)
 
-Always read the current config via `famlr_query` (`target: "policy"` or `"sources"`) before applying updates so existing fields and sibling sources/scopes are preserved.
+`famlr_configure` deep-merges `patchPolicy` and `patchSourceConfig` updates. Creating a new non-builtin external source or deleting a source when `policy.sourceCrudApproval === "require_approval"` returns a server-issued `approvalId` that can be finalized via `confirmApproval` once the Owner confirms.
 
 ### Updating `PolicyConfig` (`sourcePolicies` & `acceptMode`)
 
 ```json
 {
-  "target": "policy",
+  "action": "patchPolicy",
   "policy": {
     "acceptMode": "auto",
     "sourcePolicies": {
-      "<sourceId>": {
+      "custom-feed": {
         "allowedActors": ["actor_1"],
         "allowedBots": ["bot_1"],
         "admission": {
-          "<scopeKey>": {
+          "default": {
             "listedUnaddressed": "inferred",
             "unlistedAddressed": "explicit",
             "unlistedUnaddressed": "ignore"
@@ -84,17 +84,17 @@ Always read the current config via `famlr_query` (`target: "policy"` or `"source
       }
     }
   },
-  "reason": "Allow listed actors and bot in <scopeKey>"
+  "reason": "Allow listed actors and bot in default scope"
 }
 ```
 
-### Updating a Source Record (`famlr_configure`)
+### Registering or Updating a Source Record (`upsertSource`)
 
 ```json
 {
-  "target": "source",
+  "action": "upsertSource",
   "source": {
-    "id": "<sourceId>",
+    "id": "custom-feed",
     "title": "Custom Source",
     "kind": "daemon",
     "command": "node ./my-source.mjs",
@@ -105,6 +105,16 @@ Always read the current config via `famlr_query` (`target: "policy"` or `"source
 }
 ```
 
-For Feishu-specific interactive card rules, listening scope (`chats`, `otherChats`), and `lark-cli` context-fetching commands, see `skills/feishu-adapter/SKILL.md`.
+### Confirming a Pending Source Approval (`confirmApproval`)
+
+```json
+{
+  "action": "confirmApproval",
+  "approvalId": "apr-example-123",
+  "reason": "Owner approved custom-feed registration"
+}
+```
+
+For Feishu-specific interactive card rules, listening scope (`chats`, `otherChats`), and read-only `famlr_context` fetching, see `skills/feishu-adapter/SKILL.md`.
 
 Every policy/source mutation is versioned in SQLite (`famlr policy history` / `famlr policy rollback <rev>`).

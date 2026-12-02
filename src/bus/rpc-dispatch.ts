@@ -4,6 +4,12 @@ import { DomainError } from '../core/index.ts'
 import { HttpError } from './rpc-handlers.ts'
 
 type DispatchRpcRequest = Extract<RpcRequest, { method: 'dispatch' }>
+type BaseDispatchCreateOptions = Parameters<BusRpcContext['engine']['dispatchCreate']>[0]
+type ExtendedDispatchCreateOptions = BaseDispatchCreateOptions & {
+  repo?: string
+  deliveryMode?: 'engine_auto' | 'main_review'
+  silentWhenReady?: boolean
+}
 
 function assertRequiredText(value: string | undefined, field: string): string {
   if (value === undefined || value.trim() === '') {
@@ -41,6 +47,42 @@ function toHttpDispatchError(error: unknown): never {
   throw error
 }
 
+function buildDispatchCreatePayload(options: {
+  title: string
+  scope: string
+  request: DispatchRpcRequest
+  autonomousHops: number
+}): ExtendedDispatchCreateOptions {
+  const { title, scope, request, autonomousHops } = options
+  return {
+    title,
+    scope,
+    slug: request.slug,
+    parentTicketId: request.parentTicketId,
+    goalId: request.goalId,
+    driver: request.driver,
+    model: request.model,
+    ...(request.repo !== undefined && { repo: request.repo }),
+    ...(request.deliveryMode !== undefined && { deliveryMode: request.deliveryMode }),
+    ...(request.silentWhenReady !== undefined && { silentWhenReady: request.silentWhenReady }),
+    channel: request.channel,
+    autonomousHops,
+  }
+}
+
+function resolveCreateHopCount(context: BusRpcContext, parentTicketId: string | undefined, maxHops: number): number {
+  const hasParent = parentTicketId !== undefined && parentTicketId !== ''
+  const parent = hasParent ? context.store.tickets.get(parentTicketId) : undefined
+  if (hasParent && !parent) {
+    throw new HttpError(404, 'unknownTicket', `Unknown parent ticket: ${parentTicketId}`)
+  }
+  const nextHops = parent ? (parent.autonomousHops ?? 0) + 1 : 1
+  if (nextHops > maxHops) {
+    throw new HttpError(409, 'autonomousHopLimit', `Autonomous dispatch hop limit (${maxHops}) reached; ask Owner before continuing`)
+  }
+  return nextHops
+}
+
 function handleDispatchCreate(
   context: BusRpcContext,
   request: DispatchRpcRequest,
@@ -48,27 +90,10 @@ function handleDispatchCreate(
 ): { ok: true, ticket: ReturnType<BusRpcContext['engine']['dispatchCreate']> } {
   const title = assertRequiredText(request.title, 'title')
   const scope = assertRequiredText(request.scope, 'scope')
-  const hasParent = request.parentTicketId !== undefined && request.parentTicketId !== ''
-  const parent = hasParent ? context.store.tickets.get(request.parentTicketId!) : undefined
-  if (hasParent && !parent) {
-    throw new HttpError(404, 'unknownTicket', `Unknown parent ticket: ${request.parentTicketId}`)
-  }
-  const nextHops = parent ? (parent.autonomousHops ?? 0) + 1 : 1
-  if (nextHops > maxHops) {
-    throw new HttpError(409, 'autonomousHopLimit', `Autonomous dispatch hop limit (${maxHops}) reached; ask Owner before continuing`)
-  }
+  const autonomousHops = resolveCreateHopCount(context, request.parentTicketId, maxHops)
+  const dispatchPayload = buildDispatchCreatePayload({ title, scope, request, autonomousHops })
   try {
-    const ticket = context.engine.dispatchCreate({
-      title,
-      scope,
-      slug: request.slug,
-      parentTicketId: request.parentTicketId,
-      goalId: request.goalId,
-      driver: request.driver,
-      model: request.model,
-      channel: request.channel,
-      autonomousHops: nextHops,
-    })
+    const ticket = context.engine.dispatchCreate(dispatchPayload)
     return { ok: true, ticket }
   }
   catch (error) {
