@@ -1,6 +1,6 @@
 # Init, Daemon, and MCP
 
-Init, daemon, and MCP lets a user initialize an isolated `famlr` home directory, manage the background daemon over the Unix domain socket, inspect diagnostic traces/logs, and verify `famlr-mcp` exposes all 9 tools over stdio JSON-RPC.
+Init, daemon, and MCP lets a user initialize an isolated `famlr` home directory, manage the background daemon over the Unix domain socket, inspect diagnostic traces/logs, and verify `famlr-mcp` exposes role-scoped tools (`12` for `cli` default, `9` for `main`, `5` for `executor`) over stdio JSON-RPC.
 
 ## Sub-features
 
@@ -28,11 +28,11 @@ Preconditions:
 
 - **Run L1 smoke.** Execute `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l1 --env "$VERIFY_ENV_FILE"`. Exit code is `0` and stdout prints `SMOKE_L1_OK`.
 - **Verify daemon restart and attachment pruning.** Inspect `$EVIDENCE_DIR/l1/daemon-status-after-restart.json` (`"running": true` and live PID) and confirm `attachments/2000-01-01` was pruned while today's attachment remains.
-- **Verify MCP handshake, role isolation, and Bus auth.** Inspect `$EVIDENCE_DIR/l1/mcp-tools.jsonl` (9 tools via `famlr-mcp --home "$FAMLR_HOME"`). `smoke-l1` also verifies `famlr doctor --json`, `! -d "$FAMLR_HOME/workflows"`, `0o600` perms on `famlr.sock`/`runtime/bus.token`, `FAMLR_ROLE=executor` 5-tool isolation + `ticketId` pinning, and `401`/`403` Bus auth gates.
+- **Verify MCP handshake, role isolation, and Bus auth.** Inspect `$EVIDENCE_DIR/l1/mcp-tools.jsonl` (12 tools via `famlr-mcp --home "$FAMLR_HOME"` defaulting to role `cli`, and 9 tools when `--role main` / `FAMLR_ROLE=main` is passed). `smoke-l1` also verifies `famlr doctor --json`, `! -d "$FAMLR_HOME/workflows"`, `0o600` perms on `famlr.sock`/`runtime/bus.token`, `FAMLR_ROLE=executor` 5-tool isolation + `ticketId` pinning, and `401`/`403` Bus auth gates.
 - **Verify bare-OS installer (Docker).** Run `.agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-docker-install` to confirm `scripts/install.sh` bootstraps Node 24, `pnpm`, `herdr`, and `famlr` shims on a clean `ubuntu:24.04` image (`DOCKER_INSTALL_VERIFY_OK`).
 - **Capture snapshot.** Run `.agents/skills/verify-famlr/scripts/verify-famlr.sh capture-evidence --env "$VERIFY_ENV_FILE"`. `$EVIDENCE_DIR/snapshot/state-summary.json` confirms `versions >= 1`, `sources >= 4` (`local`, `cron`, `telemetry`, `feishu`), and `goals >= 0`.
 
 ## Gotchas
 
-- `famlr-mcp` parses `--home`, `--socket`, `--role`, and `--ticket-id` CLI flags (taking precedence over `FAMLR_HOME`, `FAMLR_SOCKET`, `FAMLR_ROLE`, and `FAMLR_TICKET_ID`) and resolves bearer auth from `FAMLR_BUS_TOKEN`, `<famlrHome>/runtime/bus.token`, `<socketDir>/runtime/bus.token`, or `<socketPath>.token` (the sidecar written when `<famlrHome>/famlr.sock` exceeds 100 bytes and hashes to a shorter socket path).
+- `famlr-mcp` parses `--home`, `--socket`, `--role`, and `--ticket-id` CLI flags (taking precedence over `FAMLR_HOME`, `FAMLR_SOCKET`, `FAMLR_ROLE`, and `FAMLR_TICKET_ID`) and resolves bearer auth from `FAMLR_BUS_TOKEN`, `<famlrHome>/runtime/bus.token`, `<socketDir>/runtime/bus.token`, or `<socketPath>.token` (the sidecar written when `<famlrHome>/famlr.sock` exceeds 100 bytes and hashes to a shorter socket path) — except when `FAMLR_ROLE=executor`, where `BusClient` explicitly skips `bus.token` file fallback and requires `FAMLR_BUS_TOKEN`.
 - Do not skip `pnpm build` after editing `src/`; `VERIFY_BIN` symlinks directly to `dist/`.
