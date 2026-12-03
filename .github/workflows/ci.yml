@@ -74,6 +74,127 @@ jobs:
       - name: Run Compiled Artifact Smoke Suite
         run: bash scripts/ci-smoke.sh
 
+  artifact-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Configure git identity for tests
+        run: |
+          git config --global user.name "famlr-ci"
+          git config --global user.email "ci@famlr.local"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+
+      - name: Build CLI, MCP, and Web Console
+        run: pnpm build
+
+      - name: Launch isolated verification environment
+        run: |
+          OUT="$(.agents/skills/verify-famlr/scripts/verify-famlr.sh launch)"
+          echo "$OUT"
+          ENV_FILE="$(printf '%s\n' "$OUT" | sed -n 's/^VERIFY_ENV_FILE=//p')"
+          echo "VERIFY_ENV_FILE=$ENV_FILE" >> "$GITHUB_ENV"
+
+      - name: Run 0-token compiled artifact smokes (L1, Web, Feishu, Goals, v0.6)
+        run: |
+          .agents/skills/verify-famlr/scripts/verify-famlr.sh doctor --env "$VERIFY_ENV_FILE"
+          .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l1 --env "$VERIFY_ENV_FILE"
+          .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web --env "$VERIFY_ENV_FILE"
+          .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-l3a-feishu --env "$VERIFY_ENV_FILE"
+          .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-v05-goals --env "$VERIFY_ENV_FILE"
+          .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-v06 --env "$VERIFY_ENV_FILE"
+
+      - name: Cleanup isolated verification environment
+        if: always() && env.VERIFY_ENV_FILE != ''
+        run: .agents/skills/verify-famlr/scripts/verify-famlr.sh cleanup --env "$VERIFY_ENV_FILE"
+
+  web-browser-e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 12
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Setup Python and Playwright
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Playwright (and Chromium if system Chrome missing)
+        run: |
+          python3 -m pip install --no-input playwright
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            python3 -m playwright install chromium
+          fi
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --config.strict-dep-builds=false
+
+      - name: Build CLI, MCP, and Web Console
+        run: pnpm build
+
+      - name: Launch isolated verification environment
+        run: |
+          OUT="$(.agents/skills/verify-famlr/scripts/verify-famlr.sh launch)"
+          echo "$OUT"
+          ENV_FILE="$(printf '%s\n' "$OUT" | sed -n 's/^VERIFY_ENV_FILE=//p')"
+          EVIDENCE_DIR="$(printf '%s\n' "$OUT" | sed -n 's/^EVIDENCE_DIR=//p')"
+          echo "VERIFY_ENV_FILE=$ENV_FILE" >> "$GITHUB_ENV"
+          echo "EVIDENCE_DIR=$EVIDENCE_DIR" >> "$GITHUB_ENV"
+
+      - name: Run Desktop & Mobile Browser E2E Smokes
+        run: |
+          .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web-browser --env "$VERIFY_ENV_FILE"
+          .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-web-mobile --env "$VERIFY_ENV_FILE"
+
+      - name: Upload Browser E2E Screenshots & UX Report
+        if: always() && env.EVIDENCE_DIR != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-browser-e2e-evidence
+          path: |
+            ${{ env.EVIDENCE_DIR }}/web-browser/
+            ${{ env.EVIDENCE_DIR }}/web-mobile/
+          if-no-files-found: ignore
+
+      - name: Cleanup isolated verification environment
+        if: always() && env.VERIFY_ENV_FILE != ''
+        run: .agents/skills/verify-famlr/scripts/verify-famlr.sh cleanup --env "$VERIFY_ENV_FILE"
+
+  docker-install-smoke:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Run bare ubuntu:24.04 Docker installer verification
+        run: .agents/skills/verify-famlr/scripts/verify-famlr.sh smoke-docker-install
+
   dependency-review:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
