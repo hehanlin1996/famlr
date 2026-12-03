@@ -878,7 +878,7 @@ describe('blueprint §4.1 deterministic invariants (sandbox, envelopes, and work
 
     const unbornRepo = path.join(root, 'unborn-repo')
     fs.mkdirSync(unbornRepo, { recursive: true })
-    execFileSync(GIT_BIN, ['init', '-b', 'main', unbornRepo], { stdio: 'ignore' })
+    fs.writeFileSync(path.join(unbornRepo, '.git'), 'gitdir: /nonexistent-corrupt-gitdir\n', 'utf8')
 
     fs.writeFileSync(
       path.join(wikiDirectory, 'USER.md'),
