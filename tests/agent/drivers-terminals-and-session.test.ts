@@ -441,9 +441,11 @@ describe('e2E: agent drivers & helpers', () => {
     expect(agySpec.args).toContain('--resume')
     expect(agySpec.args).not.toContain('--dangerously-skip-permissions')
     expect(agySpec.args).toContain('--model')
-    expect(fs.readFileSync(path.join(agyContext.cwd, '.gitignore'), 'utf8')).toContain('.agents/plugins/famlr/')
+    expect(fs.readFileSync(path.join(agyContext.cwd, '.gitignore'), 'utf8')).toBe('node_modules')
+    const agyExcludePath = path.join(agyContext.cwd, '.git', 'info', 'exclude')
+    expect(fs.readFileSync(agyExcludePath, 'utf8')).toContain('.agents/plugins/famlr/')
     drivers.agy.prepareLaunch(agyContext)
-    const lines = fs.readFileSync(path.join(agyContext.cwd, '.gitignore'), 'utf8')
+    const lines = fs.readFileSync(agyExcludePath, 'utf8')
       .split('\n')
       .filter(line => line.includes('.agents/plugins/famlr/'))
     expect(lines).toHaveLength(1)
@@ -455,6 +457,9 @@ describe('e2E: agent drivers & helpers', () => {
     const piResume = drivers.pi.prepareLaunch(makeLaunchContext({ resumeSessionId: 'pi-1', model: 'pi-m' }))
     expect(piResume.args).toContain('--session')
     expect(piResume.env.PI_MCP_CONFIG).toBe(piResume.mcpConfigPath)
+    const piHooks = JSON.parse(fs.readFileSync(piResume.hooksPath, 'utf8')) as { stop?: string }
+    expect(piHooks.stop).toContain('hook-event')
+    expect(piHooks.stop).toContain('--event')
     const piSession = drivers.pi.prepareLaunch(makeLaunchContext({ sessionId: 'pi-new' }))
     expect(piSession.args).toContain('--session-id')
 
@@ -466,6 +471,9 @@ describe('e2E: agent drivers & helpers', () => {
     expect(dshSpec.args).toEqual(['--profile', 'custom', '--session-id', 'dsh-1'])
     expect(dshSpec.env.DSH_MCP_CONFIG).toBe(dshSpec.mcpConfigPath)
     expect(dshSpec.env.DSH_SYSTEM_PROMPT_FILE).toBe(dshSpec.promptPath)
+    const dshHooks = JSON.parse(fs.readFileSync(dshSpec.hooksPath, 'utf8')) as { stop?: string }
+    expect(dshHooks.stop).toContain('hook-event')
+    expect(dshHooks.stop).toContain('--event')
 
     const dshAuto = drivers.dsh.prepareLaunch(makeLaunchContext())
     expect(dshAuto.args).toEqual(['--profile', 'tui', '--approval-policy', 'never'])

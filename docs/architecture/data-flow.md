@@ -16,35 +16,34 @@ sequenceDiagram
   Bus->>Eng: engine.receive(trigger)
   Note over Eng: Wait evalWindowMs for burst batching
   Eng->>Main: [FAMLR CANDIDATE] (via DeliveryQueue)
-  Main->>Bus: famlr_route(accept / direct_reply / attach)
+  Main->>Bus: famlr_decide_candidate(accept / direct_reply / attach)
   alt direct_reply
     Eng->>Out: enqueue direct_reply
     Out-->>Src: Deliver reply
   else accept (background ticket)
     Eng->>Out: enqueue ack
     Eng->>Wrk: Spawn isolated pane & deliver [FAMLR WORKER INPUTS]
-    Wrk->>Bus: famlr_report(progress / ready / attention)
-    alt ready or dropped
+    Wrk->>Bus: famlr_progress / famlr_complete
+    alt deliveryMode = engine_auto & outcome = ready
       Eng->>Wrk: Close worker pane & release slot
+      Eng->>Out: Single-exit result delivery (assignment_id locked)
+      Out-->>Src: Deliver final result (0 extra Main turns)
+    else deliveryMode = main_review or outcome in attention/blocked/failed
       Eng->>Main: [Worker Report]
-      alt Main calls famlr_reply
-        Main->>Bus: famlr_reply(purpose="result")
-      else Main omits famlr_reply
-        Eng->>Out: Deterministic fallback reply
-      end
-      Out-->>Src: Deliver final result
+      Main->>Bus: famlr_reply(purpose="result" | "attention")
+      Out-->>Src: Deliver reviewed reply
     end
   end
 ```
 
-## Deterministic Fallback Reply (Option A)
+## Single-Exit Delivery & Deterministic Fallback
 
-When a worker reports `ready`, `attention`, `blocked`, `failed`, or `dropped`, `Daemon` delivers `[Worker Report]` to `famlr-main` with a structured `ReportReplyFallback` payload:
+Each ticket carries `deliveryMode` (`engine_auto` by default, or `main_review` when linked to a `goalId` or explicitly requested):
 
-- If `famlr-main` calls `famlr_reply` during its turn, `DurableOutbox.hasTicketReplySince()` records the reply and no fallback is emitted.
-- If `famlr-main` finishes its turn (or disappears mid-turn) without calling `famlr_reply`, `DeliveryQueue.ensureMainReportFallback()` deterministically enqueues the worker's `summary` / `question` into `DurableOutbox` so the user never misses a response.
+- In **`engine_auto`** mode, `famlr_complete({ outcome: 'ready', summary, attachments? })` enqueues the final `result` directly into `DurableOutbox` (keyed by `(ticketId, assignmentId)`) and closes the worker without waking `famlr-main` for a redundant relay turn.
+- In **`main_review`** mode (or on `attention` / `blocked` / `failed` / `requestFollowup`), `Daemon` delivers `[Worker Report]` to `famlr-main`; if `famlr-main` finishes its turn without calling `famlr_reply`, `DeliveryQueue.ensureMainReportFallback()` deterministically enqueues the fallback response, while `Replies.send` enforces a hard one-shot `result` lock per `(ticketId, assignmentId)`.
 
 ## Terminal Report & Session Sync
 
-- Calling `famlr_report(state: 'ready' | 'dropped')` immediately triggers `executor.stopTicket()`, closing the worker pane and freeing the concurrency slot even if the underlying CLI hangs on post-report LLM retries.
+- Calling `famlr_complete(outcome: 'ready' | 'dropped')` immediately triggers `executor.stopTicket()`, closing the worker pane (and cleaning up clean `git worktree`s) to free the concurrency slot.
 - During `pollSingleAgent()`, `DeliveryQueue` syncs Herdr's observed real `sessionId` into `assignment.sessionId` so `agy` and `codex` workers support `--resume` and crash recovery without fabricating UUIDs.

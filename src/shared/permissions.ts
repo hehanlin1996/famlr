@@ -6,29 +6,36 @@ export type McpRole = 'main' | 'executor' | 'cli'
 export type WebRouteAccess = 'public_asset' | 'owner'
 
 export type BusRpcMethodName
-  = | 'route'
+  = | 'decideCandidate'
+    | 'route'
     | 'reply'
     | 'ack'
     | 'report'
+    | 'handback'
     | 'subscription'
     | 'query'
     | 'configure'
     | 'policyAction'
     | 'goals'
     | 'dispatch'
+    | 'wikiSave'
+    | 'fetchContext'
     | 'hookEvent'
     | 'daemonStatus'
 
 export type McpToolName
-  = | 'famlr_route'
+  = | 'famlr_decide_candidate'
+    | 'famlr_dispatch_ticket'
+    | 'famlr_followup_ticket'
     | 'famlr_reply'
-    | 'famlr_ack'
-    | 'famlr_report'
-    | 'famlr_subscription'
     | 'famlr_query'
     | 'famlr_configure'
     | 'famlr_goal'
-    | 'famlr_dispatch'
+    | 'famlr_complete'
+    | 'famlr_progress'
+    | 'famlr_handback'
+    | 'famlr_context'
+    | 'famlr_wiki_save'
 
 export const WEB_AUTH_COOKIE_NAME = 'famlr_web_token'
 export const WEB_AUTH_ENV_VAR = 'FAMLR_WEB_TOKEN'
@@ -41,6 +48,7 @@ const LOOPBACK_LITERALS = new Set(['localhost', '::1', '0:0:0:0:0:0:0:1'])
 const ADMIN_ONLY_ROLES: readonly BusAuthRole[] = ['admin']
 const ADMIN_AND_EXECUTOR_ROLES: readonly BusAuthRole[] = ['admin', 'executor']
 const MAIN_AND_CLI_MCP_ROLES: readonly McpRole[] = ['main', 'cli']
+const EXECUTOR_AND_CLI_MCP_ROLES: readonly McpRole[] = ['executor', 'cli']
 const ALL_MCP_ROLES: readonly McpRole[] = ['main', 'executor', 'cli']
 
 export interface RpcPermissionTarget {
@@ -54,10 +62,12 @@ interface RpcAccessRule {
 }
 
 export const BUS_RPC_ACCESS_MATRIX: Readonly<Record<BusRpcMethodName, RpcAccessRule>> = {
+  decideCandidate: { roles: ADMIN_ONLY_ROLES },
   route: { roles: ADMIN_ONLY_ROLES },
   reply: { roles: ADMIN_ONLY_ROLES },
   ack: { roles: ADMIN_AND_EXECUTOR_ROLES },
   report: { roles: ADMIN_AND_EXECUTOR_ROLES },
+  handback: { roles: ADMIN_AND_EXECUTOR_ROLES },
   subscription: {
     roles: ADMIN_AND_EXECUTOR_ROLES,
     allowExecutorAction: action => action !== 'unsubscribe',
@@ -67,6 +77,8 @@ export const BUS_RPC_ACCESS_MATRIX: Readonly<Record<BusRpcMethodName, RpcAccessR
   policyAction: { roles: ADMIN_ONLY_ROLES },
   goals: { roles: ADMIN_ONLY_ROLES },
   dispatch: { roles: ADMIN_ONLY_ROLES },
+  wikiSave: { roles: ADMIN_AND_EXECUTOR_ROLES },
+  fetchContext: { roles: ADMIN_AND_EXECUTOR_ROLES },
   hookEvent: { roles: ADMIN_AND_EXECUTOR_ROLES },
   daemonStatus: { roles: ADMIN_ONLY_ROLES },
 }
@@ -88,15 +100,18 @@ const BUS_HTTP_ROUTES: readonly BusHttpRouteRule[] = [
 ]
 
 export const MCP_TOOL_ACCESS_MATRIX: Readonly<Record<McpToolName, readonly McpRole[]>> = {
-  famlr_route: MAIN_AND_CLI_MCP_ROLES,
+  famlr_decide_candidate: MAIN_AND_CLI_MCP_ROLES,
+  famlr_dispatch_ticket: MAIN_AND_CLI_MCP_ROLES,
+  famlr_followup_ticket: MAIN_AND_CLI_MCP_ROLES,
   famlr_reply: MAIN_AND_CLI_MCP_ROLES,
-  famlr_ack: ALL_MCP_ROLES,
-  famlr_report: ALL_MCP_ROLES,
-  famlr_subscription: ALL_MCP_ROLES,
   famlr_query: MAIN_AND_CLI_MCP_ROLES,
   famlr_configure: MAIN_AND_CLI_MCP_ROLES,
   famlr_goal: MAIN_AND_CLI_MCP_ROLES,
-  famlr_dispatch: MAIN_AND_CLI_MCP_ROLES,
+  famlr_complete: EXECUTOR_AND_CLI_MCP_ROLES,
+  famlr_progress: EXECUTOR_AND_CLI_MCP_ROLES,
+  famlr_handback: EXECUTOR_AND_CLI_MCP_ROLES,
+  famlr_context: ALL_MCP_ROLES,
+  famlr_wiki_save: ALL_MCP_ROLES,
 }
 
 /**
@@ -183,7 +198,7 @@ function normalizeMcpRole(role: string | undefined): McpRole {
 }
 
 /**
- * Checks whether an MCP tool should be exposed to `role` (`main` / `cli` by default when omitted).
+ * Checks whether an MCP tool should be exposed to `role` (`cli` by default when omitted).
  */
 export function isMcpToolAllowed(toolName: McpToolName, role: string | undefined): boolean {
   return MCP_TOOL_ACCESS_MATRIX[toolName].includes(normalizeMcpRole(role))

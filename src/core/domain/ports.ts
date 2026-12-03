@@ -9,12 +9,14 @@ import type {
   GoalStatus,
   Mandate,
   MandateBasis,
+  OutboundAttachment,
   ReportState,
   Strength,
   Thread,
   Ticket,
   Trigger,
   TriggerDisposition,
+  WorkerTicketRequest,
 } from './model.ts'
 import type { Reason } from './reasons.ts'
 
@@ -92,15 +94,19 @@ export interface ExecutorPort {
 export interface OutboundMessage {
   idempotencyKey: string
   ticketId?: string
+  assignmentId?: string
   channel: ChannelReference
   kind: 'direct_reply' | 'ack' | 'attention' | 'result' | 'proactive' | 'would_reply'
   text: string
+  attachments?: OutboundAttachment[]
+  card?: Record<string, unknown>
   at: string
 }
 
 export interface OutboxPort {
   enqueue: (message: OutboundMessage) => void
   hasTicketReplySince?: (ticketId: string, sinceIso: string) => boolean
+  hasAssignmentResult?: (ticketId: string, assignmentId: string, sinceIso?: string) => boolean
 }
 
 export type DomainEvent
@@ -120,7 +126,8 @@ export type DomainEvent
       state: ReportState
       silent?: boolean
       notify?: boolean
-      requestTicket?: import('./model.ts').WorkerTicketRequest
+      autoDelivered?: boolean
+      requestTicket?: WorkerTicketRequest
       at: string
     }
     | { type: 'goal.auto_paused', goalId: string, slug: string, consecutiveFailures: number, ticketId: string, at: string }

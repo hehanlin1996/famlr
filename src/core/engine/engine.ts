@@ -8,8 +8,9 @@ import type {
   PolicyView,
   Repositories,
 } from '../domain/ports.ts'
+import type { HandbackByInputOptions, HandbackByInputResult } from './assignments.ts'
 import type { DispatchCreateOptions, DispatchFollowupOptions } from './dispatch.ts'
-import type { DecisionOutcome } from './evals.ts'
+import type { DecideCandidateOptions, DecisionOutcome } from './evals.ts'
 import type { EngineConfig, PartDependencies } from './part.ts'
 import type { ReplyRequest, ReplyResult } from './replies.ts'
 import { Assignments } from './assignments.ts'
@@ -19,6 +20,8 @@ import { Intake } from './intake.ts'
 import { Replies } from './replies.ts'
 import { Tickets } from './tickets.ts'
 import { fireDueWakeups } from './watchdog.ts'
+
+export type { CandidateDecisionInput, DecideCandidateOptions } from './evals.ts'
 
 export interface EngineOptions {
   repo: Repositories
@@ -94,6 +97,10 @@ export class Engine {
     this.deps.repo.atomic(() => this.evals.candidateDelivered(evalId))
   }
 
+  decideCandidate(options: DecideCandidateOptions): Decision | Ticket {
+    return this.deps.repo.atomic(() => this.evals.decideCandidate(options))
+  }
+
   decide(triggerId: string, outcome: DecisionOutcome): Decision {
     return this.deps.repo.atomic(() => this.evals.decide(triggerId, outcome))
   }
@@ -164,6 +171,10 @@ export class Engine {
     return this.deps.repo.atomic(() => this.assignments.handback(ticketId, triggerId, reason))
   }
 
+  handbackByInput(options: HandbackByInputOptions): HandbackByInputResult {
+    return this.deps.repo.atomic(() => this.assignments.handbackByInput(options))
+  }
+
   assignmentInterrupted(ticketId: string, assignmentId: string): void {
     this.deps.repo.atomic(() => this.assignments.assignmentInterrupted(ticketId, assignmentId))
   }
@@ -195,7 +206,14 @@ export type EngineForSources = Pick<Engine, 'receive' | 'bindThread'>
 
 export type EngineForMain = Pick<
   Engine,
-  'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'note' | 'requestStatus'
+  | 'candidate'
+  | 'candidateDelivered'
+  | 'decideCandidate'
+  | 'decide'
+  | 'attach'
+  | 'reply'
+  | 'note'
+  | 'requestStatus'
 >
 
 export type EngineForExecutor = Pick<
@@ -210,6 +228,7 @@ export type EngineForExecutor = Pick<
   | 'followForContext'
   | 'markUnrelated'
   | 'handback'
+  | 'handbackByInput'
   | 'assignmentInterrupted'
 >
 

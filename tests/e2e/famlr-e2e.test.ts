@@ -8,7 +8,6 @@ import type {
 import type { LarkCommandResult, LarkConsumeHandle, LarkRunner } from '../../src/sources/feishu.ts'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -23,28 +22,71 @@ import {
 import { initFamlrHome } from '../../src/cli/init.ts'
 import { queryTrace } from '../../src/cli/trace.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
+import { createMcpTools } from '../../src/mcp/tools.ts'
 import { FeishuSourceConfigSchema, FeishuSourceDaemon } from '../../src/sources/feishu.ts'
 import { runLocalOutboxDrainer, sendLocalMessage } from '../../src/sources/local.ts'
 import { openSqliteStore } from '../../src/store/index.ts'
+import { createShortTestTemporaryDirectory } from '../helpers/short-temporary.ts'
 
 async function waitFor(isReady: () => boolean | Promise<boolean>, timeoutMs = 4000): Promise<void> {
   const deadline = Date.now() + timeoutMs
   while (Date.now() < deadline) {
-    if (await isReady())
+    if (await isReady()) {
       return
-    await new Promise(r => setTimeout(r, 15))
+    }
+    await new Promise(resolve => setTimeout(resolve, 15))
   }
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`)
 }
 
-function extractCandidateId(promptText: string): string | undefined {
-  const match
-    = /triggerIds:\s*([^\s,]+)/.exec(promptText)
-      ?? /triggerId:\s*([^\s,]+)/.exec(promptText)
-      ?? /-\s*\[([^\]]+)\]/.exec(promptText)
-  if (match?.[1] !== undefined && match[1] !== '')
-    return match[1]
-  return undefined
+interface ParsedCandidateEnvelope {
+  evalId: string
+  triggerId: string
+  triggersSection: string
+  raw: string
+}
+
+function parseCandidateEnvelope(promptText: string): ParsedCandidateEnvelope | undefined {
+  if (!promptText.includes('[FAMLR CANDIDATE]')) {
+    return undefined
+  }
+  const evalMatch = /^evalId:\s*(\S+)/m.exec(promptText)
+  const triggerMatch = /^triggerIds:\s*([^\s,]+)/m.exec(promptText)
+  const evalId = evalMatch?.[1] ?? ''
+  const triggerId = triggerMatch?.[1] ?? ''
+  if (evalId === '' || triggerId === '') {
+    return undefined
+  }
+  const triggersMarker = '\ntriggers:\n'
+  const markerIndex = promptText.indexOf(triggersMarker)
+  const triggersSection = markerIndex === -1 ? promptText : promptText.slice(markerIndex + triggersMarker.length)
+  return { evalId, triggerId, triggersSection, raw: promptText }
+}
+
+function readExecutorToken(famlrHome: string): string {
+  const parsed = JSON.parse(fs.readFileSync(path.join(famlrHome, 'runtime', 'bus-auth.json'), 'utf8')) as {
+    executor: string
+  }
+  return parsed.executor
+}
+
+async function invokeMcpTool(options: {
+  client: BusClient
+  role: 'main' | 'executor'
+  toolName: string
+  args: unknown
+  ticketId?: string
+}): Promise<unknown> {
+  const tools = createMcpTools({
+    client: options.client,
+    role: options.role,
+    ticketId: options.ticketId,
+  })
+  const matched = tools.find(tool => tool.name === options.toolName)
+  if (!matched) {
+    throw new Error(`MCP tool ${options.toolName} not available for role=${options.role}`)
+  }
+  return matched.handler(matched.schema.parse(options.args))
 }
 
 class ScriptedTerminalHost implements TerminalHost {
@@ -97,8 +139,9 @@ class ScriptedTerminalHost implements TerminalHost {
     pane.state = 'working'
     void Promise.resolve(this.onSubmit(agentName, text, spec)).finally(() => {
       const current = this.panes.get(agentName)
-      if (current)
+      if (current) {
         current.state = 'idle'
+      }
     })
   }
 
@@ -110,8 +153,9 @@ class ScriptedTerminalHost implements TerminalHost {
   async reportMetadata(_paneId: string, _meta: PaneMetadata): Promise<void> {}
   async closePane(paneId: string): Promise<void> {
     for (const [name, pane] of this.panes) {
-      if (pane.paneId === paneId)
+      if (pane.paneId === paneId) {
         this.panes.delete(name)
+      }
     }
   }
 
@@ -120,14 +164,115 @@ class ScriptedTerminalHost implements TerminalHost {
   }
 }
 
+interface Loop2MainState {
+  home: string
+  client: BusClient
+  getActiveTicketId: () => string
+  setActiveTicketId: (id: string) => void
+  markRecentTicketsSeen: () => void
+  setReviewTicketId: (id: string) => void
+}
+
+async function handleLoop2WorkerReportNotice(text: string, client: BusClient): Promise<void> {
+  const ticketMatch = /\b(ticket_[0-9a-f]+)\b/.exec(text)
+  const reportedTicketId = ticketMatch?.[1] ?? ''
+  if (reportedTicketId === '') {
+    return
+  }
+  await invokeMcpTool({
+    client,
+    role: 'main',
+    toolName: 'famlr_reply',
+    args: {
+      ticketId: reportedTicketId,
+      purpose: 'result',
+      text: '主控终审通过：生产发布变更单（含 DB 迁移与回滚预案）已就绪。',
+    },
+  })
+}
+
+async function handleLoop2CandidateDecision(
+  candidate: ParsedCandidateEnvelope,
+  state: Loop2MainState,
+): Promise<void> {
+  if (candidate.triggersSection.includes('分析仓库架构')) {
+    const decided = await invokeMcpTool({
+      client: state.client,
+      role: 'main',
+      toolName: 'famlr_decide_candidate',
+      args: {
+        evalId: candidate.evalId,
+        triggerId: candidate.triggerId,
+        decision: {
+          kind: 'accept',
+          title: '分析仓库架构',
+          scope: '梳理模块边界与核心数据流',
+          slug: 'arch-analysis',
+          acknowledgement: '已接单，正在后台分析仓库架构。',
+        },
+      },
+    }) as { ticketId?: string }
+    state.setActiveTicketId(decided.ticketId ?? '')
+    return
+  }
+  if (candidate.triggersSection.includes('顺便问下今天日期')) {
+    if (candidate.raw.includes('recentTickets:') && candidate.raw.includes(state.getActiveTicketId())) {
+      state.markRecentTicketsSeen()
+    }
+    await invokeMcpTool({
+      client: state.client,
+      role: 'main',
+      toolName: 'famlr_decide_candidate',
+      args: {
+        evalId: candidate.evalId,
+        triggerId: candidate.triggerId,
+        decision: { kind: 'direct_reply', text: '今天是 2026-11-26。' },
+      },
+    })
+    return
+  }
+  if (candidate.triggersSection.includes('起草生产发布变更单')) {
+    const decided = await invokeMcpTool({
+      client: state.client,
+      role: 'main',
+      toolName: 'famlr_decide_candidate',
+      args: {
+        evalId: candidate.evalId,
+        triggerId: candidate.triggerId,
+        decision: {
+          kind: 'accept',
+          title: '生产发布变更单',
+          scope: '起草高风险变更方案并交主控终审',
+          slug: 'release-review',
+          deliveryMode: 'main_review',
+          acknowledgement: '已立项，完成后由主控终审回复。',
+        },
+      },
+    }) as { ticketId?: string }
+    state.setReviewTicketId(decided.ticketId ?? '')
+  }
+}
+
+async function handleLoop2MainPrompt(text: string, spec: EnsureAgentPaneSpec, state: Loop2MainState): Promise<void> {
+  expect(spec.cwd).toBe(path.join(state.home, 'wiki'))
+  if (text.includes('[Worker Report]')) {
+    await handleLoop2WorkerReportNotice(text, state.client)
+    return
+  }
+  const candidate = parseCandidateEnvelope(text)
+  if (candidate) {
+    await handleLoop2CandidateDecision(candidate, state)
+  }
+}
+
 describe('famlr E2E acceptance loops', () => {
   const temporaryDirectories: string[] = []
   const daemons: FamlrDaemon[] = []
 
   afterEach(async () => {
-    for (const d of daemons.splice(0)) {
+    for (const daemonInstance of daemons.splice(0)) {
       try {
-        await d.stop()
+        await daemonInstance.stop()
       }
       catch {
         // ignore cleanup error
@@ -139,7 +284,7 @@ describe('famlr E2E acceptance loops', () => {
   })
 
   function makeHome(): string {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'famlr-e2e-'))
+    const directory = createShortTestTemporaryDirectory('famlr-e2e-')
     temporaryDirectories.push(directory)
     return directory
   }
@@ -164,16 +309,23 @@ describe('famlr E2E acceptance loops', () => {
     const socketPath = path.join(home, 'famlr.sock')
     const client = new BusClient(socketPath)
     const host = new ScriptedTerminalHost(async (agentName, text) => {
-      if (agentName !== 'famlr-main')
+      if (agentName !== 'famlr-main') {
         return
-      const triggerId = extractCandidateId(text)
-      if (triggerId === undefined || triggerId === '')
+      }
+      const candidate = parseCandidateEnvelope(text)
+      if (!candidate) {
         return
+      }
       fs.appendFileSync(path.join(home, 'wiki', 'USER.md'), '\n- 偏好：先看结论\n', 'utf8')
-      await client.rpc({
-        method: 'route',
-        triggerId,
-        outcome: { kind: 'direct_reply', text: '已记住：以后回复优先给结论。' },
+      await invokeMcpTool({
+        client,
+        role: 'main',
+        toolName: 'famlr_decide_candidate',
+        args: {
+          evalId: candidate.evalId,
+          triggerId: candidate.triggerId,
+          decision: { kind: 'direct_reply', text: '已记住：以后回复优先给结论。' },
+        },
       })
     })
 
@@ -201,73 +353,68 @@ describe('famlr E2E acceptance loops', () => {
     expect(daemon.store.tickets.list()).toHaveLength(0)
   })
 
-  it('loop 2: background ticket spawns isolated worker, second chat replies immediately, and follow-up routes to worker -> ready -> final summary', async () => {
+  it('loop 2: engine_auto ticket auto-delivers famlr_complete(ready) to Outbox without waking main, while main_review closes via main review', async () => {
     const home = makeHome()
     await initFamlrHome(home, { probeBins: false })
 
     const socketPath = path.join(home, 'famlr.sock')
     const client = new BusClient(socketPath)
     let activeTicketId = ''
-    let workerTurnCount = 0
+    let reviewTicketId = ''
+    let hasRecentTicketsInEnvelope = false
+    let archWorkerTurns = 0
+
+    const mainState: Loop2MainState = {
+      home,
+      client,
+      getActiveTicketId: () => activeTicketId,
+      setActiveTicketId: (id) => { activeTicketId = id },
+      markRecentTicketsSeen: () => { hasRecentTicketsInEnvelope = true },
+      setReviewTicketId: (id) => { reviewTicketId = id },
+    }
 
     const host = new ScriptedTerminalHost(async (agentName, text, spec) => {
       if (agentName === 'famlr-main') {
-        expect(spec.cwd).toBe(path.join(home, 'wiki'))
-        const triggerId = extractCandidateId(text)
-        if (triggerId === undefined || triggerId === '')
-          return
-        if (text.includes('分析仓库架构')) {
-          const decision = await client.rpc<{ ticketId?: string }>({
-            method: 'route',
-            triggerId,
-            outcome: {
-              kind: 'accept',
-              title: '分析仓库架构',
-              scope: '梳理模块边界与核心数据流',
-              slug: 'arch-analysis',
-              acknowledgement: '已接单，正在后台分析仓库架构。',
-            },
-          })
-          activeTicketId = decision.ticketId ?? ''
-          return
-        }
-        if (text.includes('顺便问下今天日期')) {
-          await client.rpc({
-            method: 'route',
-            triggerId,
-            outcome: { kind: 'direct_reply', text: '今天是 2026-11-26。' },
-          })
-          return
-        }
+        await handleLoop2MainPrompt(text, spec, mainState)
+        return
       }
-
-      if (agentName.startsWith('worker-')) {
-        const ticketId = agentName.slice('worker-'.length)
+      if (!agentName.startsWith('worker-')) {
+        return
+      }
+      const ticketId = agentName.slice('worker-'.length)
+      const executorClient = new BusClient(socketPath, {
+        token: readExecutorToken(home),
+        clientOrigin: 'mcp',
+      })
+      if (spec.cwd.endsWith('-arch-analysis')) {
         const expectedWorkDirectory = path.join(home, 'work', `${ticketId}-arch-analysis`)
         expect(spec.cwd).toBe(expectedWorkDirectory)
         expect(fs.existsSync(expectedWorkDirectory)).toBe(true)
-        workerTurnCount += 1
-        if (workerTurnCount === 1) {
-          // Initial assignment turn: keep working/waiting for follow-up
+        archWorkerTurns += 1
+        if (archWorkerTurns === 1) {
           return
         }
-        // Follow-up turn: report ready + deliver final result
-        await client.rpc({
-          method: 'report',
+        await invokeMcpTool({
+          client: executorClient,
+          role: 'executor',
           ticketId,
-          report: {
-            state: 'ready',
-            summary: '仓库包含 core/store/bus/supervisor/agent/mcp/daemon/sources 八大模块。',
-            at: new Date().toISOString(),
+          toolName: 'famlr_complete',
+          args: {
+            outcome: 'ready',
+            summary: '架构分析完成：共 8 个分层模块，核心状态集中于 state.db。',
           },
         })
-        await client.rpc({
-          method: 'reply',
-          request: {
-            ticketId,
-            channel: { source: 'local', thread: { source: 'local', id: 'thread-arch' } },
-            purpose: 'result',
-            text: '架构分析完成：共 8 个分层模块，核心状态集中于 state.db。',
+        return
+      }
+      if (spec.cwd.endsWith('-release-review')) {
+        await invokeMcpTool({
+          client: executorClient,
+          role: 'executor',
+          ticketId,
+          toolName: 'famlr_complete',
+          args: {
+            outcome: 'ready',
+            summary: '草稿 v1：包含 SQLite 迁移检查与自动回滚预案。',
           },
         })
       }
@@ -294,20 +441,54 @@ describe('famlr E2E acceptance loops', () => {
       waitTimeoutMs: 3000,
     })
     expect(second.replies).toEqual(['今天是 2026-11-26。'])
+    expect(hasRecentTicketsInEnvelope).toBe(true)
 
     const followup = await sendLocalMessage(client, '顺便把模块数量也写进结论', {
       threadId: 'thread-arch',
       waitTimeoutMs: 3000,
     })
-    expect(followup.replies.length).toBeGreaterThanOrEqual(1)
-
     const remaining = await runLocalOutboxDrainer(client, {
       threadId: 'thread-arch',
-      timeoutMs: 1500,
+      timeoutMs: 800,
       stopOnFirstReply: false,
     })
     const allReplies = [...followup.replies, ...remaining]
-    expect(allReplies.some(r => r.includes('架构分析完成'))).toBe(true)
+    expect(allReplies).toEqual(['架构分析完成：共 8 个分层模块，核心状态集中于 state.db。'])
+
+    const autoTicket = daemon.store.tickets.get(activeTicketId)
+    expect(autoTicket?.deliveryMode).toBe('engine_auto')
+    expect(autoTicket?.ended?.reason).toBe('ready')
+    const mainNoticesForAuto = host.submittedPrompts.filter(
+      item => item.agentName === 'famlr-main' && item.text.includes('[Worker Report]') && item.text.includes(activeTicketId),
+    )
+    expect(mainNoticesForAuto).toHaveLength(0)
+
+    const duplicateAttempt = await client.rpc<{ status: string }>({
+      method: 'reply',
+      request: {
+        ticketId: activeTicketId,
+        channel: { source: 'local', thread: { source: 'local', id: 'thread-arch' } },
+        purpose: 'result',
+        text: '试图重复发送的结果',
+      },
+    })
+    expect(duplicateAttempt.status).toBe('already_delivered')
+
+    const reviewInitial = await sendLocalMessage(client, '起草生产发布变更单', {
+      threadId: 'thread-release',
+      waitTimeoutMs: 3000,
+    })
+    expect(reviewInitial.replies).toEqual(['已立项，完成后由主控终审回复。'])
+
+    const reviewFinal = await runLocalOutboxDrainer(client, {
+      threadId: 'thread-release',
+      timeoutMs: 3000,
+      stopOnFirstReply: true,
+    })
+    expect(reviewFinal).toEqual(['主控终审通过：生产发布变更单（含 DB 迁移与回滚预案）已就绪。'])
+    const reviewedTicket = daemon.store.tickets.get(reviewTicketId)
+    expect(reviewedTicket?.deliveryMode).toBe('main_review')
+    expect(reviewedTicket?.ended?.reason).toBe('ready')
   })
 
   it('loop 3: self-programmed custom Source probe emits Trigger and delivers proactive notification', async () => {
@@ -322,6 +503,7 @@ describe('famlr E2E acceptance loops', () => {
     fs.writeFileSync(
       probePath,
       [
+        'import { Buffer } from \'node:buffer\';',
         'import http from \'node:http\';',
         'const sock = process.env.FAMLR_SOCKET;',
         'const payload = JSON.stringify({',
@@ -346,23 +528,32 @@ describe('famlr E2E acceptance loops', () => {
     )
 
     const host = new ScriptedTerminalHost(async (agentName, text) => {
-      if (agentName !== 'famlr-main')
+      if (agentName !== 'famlr-main') {
         return
-      const triggerId = extractCandidateId(text)
-      if (triggerId === undefined || triggerId === '' || !text.includes('New release v1.0.0'))
+      }
+      const candidate = parseCandidateEnvelope(text)
+      if (!candidate || !candidate.triggersSection.includes('New release v1.0.0')) {
         return
-      await client.rpc({
-        method: 'reply',
-        request: {
+      }
+      await invokeMcpTool({
+        client,
+        role: 'main',
+        toolName: 'famlr_reply',
+        args: {
           channel: { source: 'local', thread: { source: 'local', id: 'proactive-release' } },
           purpose: 'proactive',
           text: '提醒：release-watch 检测到新版本 v1.0.0 已发布。',
         },
       })
-      await client.rpc({
-        method: 'route',
-        triggerId,
-        outcome: { kind: 'ignore' },
+      await invokeMcpTool({
+        client,
+        role: 'main',
+        toolName: 'famlr_decide_candidate',
+        args: {
+          evalId: candidate.evalId,
+          triggerId: candidate.triggerId,
+          decision: { kind: 'ignore' },
+        },
       })
     })
 
@@ -428,31 +619,43 @@ describe('famlr E2E acceptance loops', () => {
     const client = new BusClient(socketPath)
     let evalCount = 0
 
-    const makeHost = () =>
+    const makeHost = (): ScriptedTerminalHost =>
       new ScriptedTerminalHost(async (agentName, text) => {
-        if (agentName !== 'famlr-main')
+        if (agentName !== 'famlr-main') {
           return
+        }
         evalCount += 1
-        const triggerId = extractCandidateId(text)
-        if (triggerId === undefined || triggerId === '')
+        const candidate = parseCandidateEnvelope(text)
+        if (!candidate) {
           return
-        if (text.includes('长任务')) {
-          await client.rpc({
-            method: 'route',
-            triggerId,
-            outcome: {
-              kind: 'accept',
-              title: '长任务',
-              scope: '跨重启保持状态',
-              acknowledgement: '长任务已受理。',
+        }
+        if (candidate.triggersSection.includes('长任务')) {
+          await invokeMcpTool({
+            client,
+            role: 'main',
+            toolName: 'famlr_decide_candidate',
+            args: {
+              evalId: candidate.evalId,
+              triggerId: candidate.triggerId,
+              decision: {
+                kind: 'accept',
+                title: '长任务',
+                scope: '跨重启保持状态',
+                acknowledgement: '长任务已受理。',
+              },
             },
           })
           return
         }
-        await client.rpc({
-          method: 'route',
-          triggerId,
-          outcome: { kind: 'direct_reply', text: `回复:${text.slice(0, 20)}` },
+        await invokeMcpTool({
+          client,
+          role: 'main',
+          toolName: 'famlr_decide_candidate',
+          args: {
+            evalId: candidate.evalId,
+            triggerId: candidate.triggerId,
+            decision: { kind: 'direct_reply', text: `回复:${candidate.triggersSection.slice(0, 20)}` },
+          },
         })
       })
 
@@ -466,21 +669,20 @@ describe('famlr E2E acceptance loops', () => {
     daemons.push(daemon1)
     await daemon1.start()
 
-    // Send a ticket trigger without draining outbox so ack stays pending in outbox
     await sendLocalMessage(client, '长任务', {
       threadId: 'thread-persist',
       waitTimeoutMs: 0,
     })
     await waitFor(() => {
-      if (daemon1.store.tickets.list().length !== 1)
+      if (daemon1.store.tickets.list().length !== 1) {
         return false
+      }
       const row = daemon1.store.db.prepare('SELECT COUNT(*) AS c FROM outbox').get() as { c: number }
       return row.c >= 1 && host1.panes.get('famlr-main')?.state === 'idle'
     })
     await daemon1.stop()
     daemons.pop()
 
-    // Restart daemon2
     const evalCountBeforeRestart = evalCount
     const daemon2 = new FamlrDaemon({
       famlrHome: home,
@@ -500,7 +702,6 @@ describe('famlr E2E acceptance loops', () => {
     expect(drained).toEqual(['长任务已受理。'])
     expect(evalCount).toBe(evalCountBeforeRestart)
 
-    // Policy pause -> trigger is gated, resume -> works, rollback 1 -> restores rev 1
     await policyPause(home)
     const pausedView = await policyShow(home)
     expect(pausedView.value.paused).toBe(true)
@@ -520,7 +721,6 @@ describe('famlr E2E acceptance loops', () => {
     expect(rolledBack.value.paused).toBe(false)
     expect(rolledBack.revision).toBeGreaterThan(1)
 
-    // Verify store still intact after closing
     await daemon2.stop()
     daemons.pop()
     const verifyStore = openSqliteStore(path.join(home, 'state.db'))
@@ -546,29 +746,45 @@ describe('famlr E2E acceptance loops', () => {
     let activeTicketId: string | undefined
     const host = new ScriptedTerminalHost(async (agentName, text) => {
       if (agentName === 'famlr-main') {
-        const triggerId = extractCandidateId(text)
-        if (triggerId === undefined)
+        const candidate = parseCandidateEnvelope(text)
+        if (!candidate) {
           return
-        if (text.includes('请看上下文')) {
-          const accepted = await client.rpc<{ ok: true, ticketId?: string }>({
-            method: 'route',
-            triggerId,
-            outcome: { kind: 'accept', title: 'v0.3 联调', scope: '验证上下文与表情', acknowledgement: '收到' },
-          })
+        }
+        if (candidate.triggersSection.includes('请看上下文')) {
+          const accepted = await invokeMcpTool({
+            client,
+            role: 'main',
+            toolName: 'famlr_decide_candidate',
+            args: {
+              evalId: candidate.evalId,
+              triggerId: candidate.triggerId,
+              decision: { kind: 'accept', title: 'v0.3 联调', scope: '验证上下文与表情', acknowledgement: '收到' },
+            },
+          }) as { ticketId?: string }
           activeTicketId = accepted.ticketId
           return
         }
-        await client.rpc({ method: 'route', triggerId, outcome: { kind: 'ignore' } })
+        await invokeMcpTool({
+          client,
+          role: 'main',
+          toolName: 'famlr_decide_candidate',
+          args: { evalId: candidate.evalId, triggerId: candidate.triggerId, decision: { kind: 'ignore' } },
+        })
         return
       }
-      if (activeTicketId !== undefined && text.includes('om_v3_2')) {
-        await client.rpc({
-          method: 'reply',
-          request: {
-            ticketId: activeTicketId,
-            channel: { source: 'feishu', thread: { source: 'feishu', id: 'oc_v3_chat:om_v3_1' } },
-            purpose: 'result',
-            text: '已处理完成',
+      if (activeTicketId !== undefined && text.includes('补充说明')) {
+        const executorClient = new BusClient(socketPath, {
+          token: readExecutorToken(home),
+          clientOrigin: 'mcp',
+        })
+        await invokeMcpTool({
+          client: executorClient,
+          role: 'executor',
+          ticketId: activeTicketId,
+          toolName: 'famlr_complete',
+          args: {
+            outcome: 'ready',
+            summary: '已处理完成',
           },
         })
       }
@@ -649,22 +865,27 @@ describe('famlr E2E acceptance loops', () => {
       if (agentName !== 'famlr-main') {
         return
       }
-
-      const triggerId = extractCandidateId(text)
-      if (triggerId === undefined || triggerId === '')
+      const candidate = parseCandidateEnvelope(text)
+      if (!candidate) {
         return
-      if (text.includes('用 codex 写单测')) {
+      }
+      if (candidate.triggersSection.includes('用 codex 写单测')) {
         try {
-          await client.rpc({
-            method: 'route',
-            triggerId,
-            outcome: {
-              kind: 'accept',
-              title: '编写单测',
-              scope: '补全测试覆盖',
-              slug: 'codex-tests',
-              driver: 'bogus',
-              acknowledgement: 'should fail',
+          await invokeMcpTool({
+            client,
+            role: 'main',
+            toolName: 'famlr_decide_candidate',
+            args: {
+              evalId: candidate.evalId,
+              triggerId: candidate.triggerId,
+              decision: {
+                kind: 'accept',
+                title: '编写单测',
+                scope: '补全测试覆盖',
+                slug: 'codex-tests',
+                driver: 'bogus',
+                acknowledgement: 'should fail',
+              },
             },
           })
         }
@@ -673,22 +894,32 @@ describe('famlr E2E acceptance loops', () => {
             invalidDriverError = error
           }
         }
-        const accepted = await client.rpc<{ ticketId?: string }>({
-          method: 'route',
-          triggerId,
-          outcome: {
-            kind: 'accept',
-            title: '编写单测',
-            scope: '补全测试覆盖',
-            slug: 'codex-tests',
-            driver: 'codex',
-            acknowledgement: '已分配 codex 编写单测。',
+        const accepted = await invokeMcpTool({
+          client,
+          role: 'main',
+          toolName: 'famlr_decide_candidate',
+          args: {
+            evalId: candidate.evalId,
+            triggerId: candidate.triggerId,
+            decision: {
+              kind: 'accept',
+              title: '编写单测',
+              scope: '补全测试覆盖',
+              slug: 'codex-tests',
+              driver: 'codex',
+              acknowledgement: '已分配 codex 编写单测。',
+            },
           },
-        })
+        }) as { ticketId?: string }
         activeTicketId = accepted.ticketId ?? ''
         return
       }
-      await client.rpc({ method: 'route', triggerId, outcome: { kind: 'ignore' } })
+      await invokeMcpTool({
+        client,
+        role: 'main',
+        toolName: 'famlr_decide_candidate',
+        args: { evalId: candidate.evalId, triggerId: candidate.triggerId, decision: { kind: 'ignore' } },
+      })
     })
 
     const daemon = new FamlrDaemon({
@@ -724,14 +955,18 @@ describe('famlr E2E acceptance loops', () => {
     expect(workerSpec?.kind).toBe('codex')
     expect(workerSpec?.args).not.toContain('gemini-3.8-flash-medium')
 
-    // Report failed so ticket is retryable, then retryTicket and verify codex is preserved
-    await client.rpc({
-      method: 'report',
+    const executorClient = new BusClient(socketPath, {
+      token: readExecutorToken(home),
+      clientOrigin: 'mcp',
+    })
+    await invokeMcpTool({
+      client: executorClient,
+      role: 'executor',
       ticketId: activeTicketId,
-      report: {
-        state: 'failed',
+      toolName: 'famlr_complete',
+      args: {
+        outcome: 'failed',
         summary: 'transient failure',
-        at: new Date().toISOString(),
       },
     })
     const retried = daemon.engine.retryTicket(activeTicketId)
@@ -750,8 +985,9 @@ class E2EConsumeHandle implements LarkConsumeHandle {
   readonly stdin = new PassThrough()
 
   once(event: 'exit' | 'error', listener: ((code: number | null, signal: NodeJS.Signals | null) => void) | ((error: Error) => void)): this {
-    if (event === 'exit')
+    if (event === 'exit') {
       this.exitListeners.push(listener as (code: number | null, signal: NodeJS.Signals | null) => void)
+    }
     return this
   }
 
@@ -766,8 +1002,9 @@ class E2EConsumeHandle implements LarkConsumeHandle {
   kill(signal?: NodeJS.Signals): boolean {
     this.stdout.end()
     this.stderr.end()
-    for (const listener of this.exitListeners.splice(0))
+    for (const listener of this.exitListeners.splice(0)) {
       listener(0, signal ?? 'SIGTERM')
+    }
     return true
   }
 }

@@ -1,6 +1,7 @@
 import type { DriverKind } from './types.ts'
 import fs from 'node:fs'
 import path from 'node:path'
+import { DriverKindValue } from '../../shared/constants.ts'
 
 const SKILLS_DIR_NAME = 'skills'
 const SKILL_MANIFEST = 'SKILL.md'
@@ -59,11 +60,26 @@ function resolveGitDirectory(cwd: string): string | undefined {
   return path.isAbsolute(rawPath) ? rawPath : path.resolve(cwd, rawPath)
 }
 
-export function ensureGitInfoExclude(cwd: string): void {
+function resolveGitExcludeDirectories(cwd: string): string[] {
   const gitDirectory = resolveGitDirectory(cwd)
   if (gitDirectory === undefined) {
-    return
+    return []
   }
+  const directories = [gitDirectory]
+  const commondirFile = path.join(gitDirectory, 'commondir')
+  if (fs.existsSync(commondirFile) && fs.statSync(commondirFile).isFile()) {
+    const rawCommon = fs.readFileSync(commondirFile, 'utf8').trim()
+    if (rawCommon !== '') {
+      const commonDirectory = path.resolve(gitDirectory, rawCommon)
+      if (!directories.includes(commonDirectory)) {
+        directories.push(commonDirectory)
+      }
+    }
+  }
+  return directories
+}
+
+function writeInfoExcludeEntries(gitDirectory: string): void {
   const infoDirectory = path.join(gitDirectory, 'info')
   fs.mkdirSync(infoDirectory, { recursive: true })
   const excludePath = path.join(infoDirectory, 'exclude')
@@ -75,6 +91,12 @@ export function ensureGitInfoExclude(cwd: string): void {
   }
   const prefix = existing === '' || existing.endsWith('\n') ? existing : `${existing}\n`
   fs.writeFileSync(excludePath, `${prefix}${missing.join('\n')}\n`, 'utf8')
+}
+
+export function ensureGitInfoExclude(cwd: string): void {
+  for (const gitDirectory of resolveGitExcludeDirectories(cwd)) {
+    writeInfoExcludeEntries(gitDirectory)
+  }
 }
 
 function syncSkillSymlink(linkPath: string, targetPath: string): void {
@@ -148,28 +170,30 @@ function collectRuntimeSkillState(options: {
   return { skills, skillRoots }
 }
 
+export interface ProjectRuntimeSkillsOptions {
+  cwd: string
+  famlrHome?: string
+  driverKind?: DriverKind
+  bundledSkillsDir?: string
+}
+
 /**
  * Projects bundled and `<famlrHome>/skills/` skill directories into the agent's
  * native skill discovery directories under `cwd` via symlinks (and `.agents/skills.json`
  * for `agy`) and excludes them from Git status via `.git/info/exclude`.
  */
-export function projectRuntimeSkills(options: {
-  cwd: string
-  famlrHome?: string
-  driverKind?: DriverKind
-  bundledSkillsDir?: string
-}): void {
+export function projectRuntimeSkills(options: ProjectRuntimeSkillsOptions): void {
   const { skills, skillRoots } = collectRuntimeSkillState(options)
   if (skills.size === 0) {
     return
   }
 
   ensureGitInfoExclude(options.cwd)
-  if (options.driverKind === undefined || options.driverKind === 'agy') {
+  if (options.driverKind === undefined || options.driverKind === DriverKindValue.Agy) {
     writeAgentsSkillsJson(options.cwd, skillRoots)
   }
   const targetRoots = [path.join(options.cwd, AGENTS_SKILLS_REL)]
-  if (options.driverKind === undefined || options.driverKind === 'claude') {
+  if (options.driverKind === undefined || options.driverKind === DriverKindValue.Claude) {
     targetRoots.push(path.join(options.cwd, CLAUDE_SKILLS_REL))
   }
 

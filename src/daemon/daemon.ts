@@ -188,6 +188,8 @@ export class FamlrDaemon {
       store,
       outbox,
       engine: engineReference,
+      famlrHome: this.famlrHome,
+      wikiDir: wikiDirectory,
       policyView: getPolicyView,
       validateRouteDriver: (driver, policy) =>
         validateExecutorRouteDriver(driver, policy, this.opts.detectInstalledDrivers),

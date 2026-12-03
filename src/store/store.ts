@@ -12,19 +12,31 @@ import type {
   TriggerDisposition,
   TriggerRepo,
 } from '../core/index.ts'
+import type { StoreQueries } from './compact.ts'
 import type { PolicyConfig, SourceHealth, SourceRecord } from './policy.ts'
 import { DatabaseSync } from 'node:sqlite'
 import { z } from 'zod'
-import { migrateGoalsSchema, migrateMemoryUpkeepPrompt, migrateOutboxChannelIndex } from './migrations.ts'
+import { buildStoreQueries } from './compact.ts'
+import {
+  migrateGoalsSchema,
+  migrateMemoryUpkeepPrompt,
+  migrateOutboxAssignmentIdColumn,
+  migrateOutboxChannelIndex,
+} from './migrations.ts'
 import { PolicyConfigSchema, SourceRecordSchema } from './policy.ts'
 import { initializeSchema } from './schema.ts'
 import { queryPayloadStrings } from './sqlite-rows.ts'
 import { Versions } from './versions.ts'
 
-export interface PageResult<T> {
-  items: T[]
-  total: number
-}
+export type { GoalRepo } from '../core/index.ts'
+export {
+  type CompactTicketSummary,
+  type PageResult,
+  type StoreQueries,
+  type TicketQueryOptions,
+  toCompactTicket,
+  type TriggerQueryOptions,
+} from './compact.ts'
 
 export interface SourceRepo {
   get: (id: string) => SourceRecord | undefined
@@ -33,43 +45,6 @@ export interface SourceRepo {
   delete: (id: string) => boolean
   updateCursor: (id: string, cursor: unknown) => void
   updateHealth: (id: string, health: SourceHealth) => void
-}
-
-export type { GoalRepo } from '../core/index.ts'
-
-export interface TriggerQueryOptions {
-  limit?: number
-  offset?: number
-  source?: string
-  threadId?: string
-}
-
-export interface StoreQueries {
-  tickets: (options?: { limit?: number, offset?: number, ended?: boolean }) => PageResult<Ticket>
-  triggers: (options?: TriggerQueryOptions) => PageResult<Trigger>
-  decisions: (options?: { limit?: number, offset?: number, threadKey?: string }) => PageResult<Decision>
-  threads: (options?: { limit?: number, offset?: number }) => PageResult<Thread>
-}
-
-function buildTriggerWhereClause(options: TriggerQueryOptions): { whereSql: string, bindings: Array<string | null> } {
-  const clauses: string[] = []
-  const bindings: Array<string | null> = []
-  if (options.source !== undefined && options.source !== '') {
-    clauses.push('source = ?')
-    bindings.push(options.source)
-  }
-  if (options.threadId !== undefined && options.threadId !== '') {
-    const sourceFilter = options.source !== undefined && options.source !== '' ? options.source : null
-    clauses.push(
-      `(json_extract(payload, '$.channel.thread.id') = ?`
-      + ` OR EXISTS (SELECT 1 FROM json_each(payload, '$.threads')`
-      + ` WHERE json_extract(value, '$.id') = ?`
-      + ` AND (? IS NULL OR json_extract(value, '$.source') = ?)))`,
-    )
-    bindings.push(options.threadId, options.threadId, sourceFilter, sourceFilter)
-  }
-  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''
-  return { whereSql, bindings }
 }
 
 /**
@@ -95,6 +70,7 @@ export class SqliteStore implements Repositories {
     this.db = new DatabaseSync(databasePath)
     migrateGoalsSchema(this.db)
     migrateOutboxChannelIndex(this.db)
+    migrateOutboxAssignmentIdColumn(this.db)
     initializeSchema(this.db)
 
     this.triggers = this.buildTriggersRepo()
@@ -113,7 +89,7 @@ export class SqliteStore implements Repositories {
       schema: z.array(SourceRecordSchema),
     })
 
-    this.query = this.buildQueries()
+    this.query = buildStoreQueries(this.db)
     migrateMemoryUpkeepPrompt(this.sources)
   }
 
@@ -363,88 +339,6 @@ export class SqliteStore implements Repositories {
         }
         return goal
       },
-    }
-  }
-
-  private queryTickets(options: { limit?: number, offset?: number, ended?: boolean } = {}): PageResult<Ticket> {
-    const limit = options.limit ?? 50
-    const offset = options.offset ?? 0
-    const hasEnded = options.ended !== undefined
-    const endedValue = options.ended === true ? 1 : 0
-    const totalRow = hasEnded
-      ? (this.db.prepare('SELECT COUNT(*) AS total FROM tickets WHERE ended = ?').get(endedValue) as { total: number })
-      : (this.db.prepare('SELECT COUNT(*) AS total FROM tickets').get() as { total: number })
-    const payloads = hasEnded
-      ? queryPayloadStrings(
-          this.db.prepare('SELECT payload FROM tickets WHERE ended = ? ORDER BY updated_at DESC LIMIT ? OFFSET ?'),
-          endedValue,
-          limit,
-          offset,
-        )
-      : queryPayloadStrings(
-          this.db.prepare('SELECT payload FROM tickets ORDER BY updated_at DESC LIMIT ? OFFSET ?'),
-          limit,
-          offset,
-        )
-    return { items: payloads.map(raw => JSON.parse(raw) as Ticket), total: totalRow.total }
-  }
-
-  private queryTriggers(options: TriggerQueryOptions = {}): PageResult<Trigger> {
-    const limit = options.limit ?? 50
-    const offset = options.offset ?? 0
-    const { whereSql, bindings } = buildTriggerWhereClause(options)
-    const totalRow = this.db
-      .prepare(`SELECT COUNT(*) AS total FROM triggers ${whereSql}`)
-      .get(...bindings) as { total: number }
-    const payloads = queryPayloadStrings(
-      this.db.prepare(`SELECT payload FROM triggers ${whereSql} ORDER BY at DESC LIMIT ? OFFSET ?`),
-      ...bindings,
-      limit,
-      offset,
-    )
-    return { items: payloads.map(raw => JSON.parse(raw) as Trigger), total: totalRow.total }
-  }
-
-  private queryDecisions(options: { limit?: number, offset?: number, threadKey?: string } = {}): PageResult<Decision> {
-    const limit = options.limit ?? 50
-    const offset = options.offset ?? 0
-    const hasThread = options.threadKey !== undefined
-    const totalRow = hasThread
-      ? (this.db.prepare('SELECT COUNT(*) AS total FROM decisions WHERE thread_key = ?').get(options.threadKey!) as { total: number })
-      : (this.db.prepare('SELECT COUNT(*) AS total FROM decisions').get() as { total: number })
-    const payloads = hasThread
-      ? queryPayloadStrings(
-          this.db.prepare('SELECT payload FROM decisions WHERE thread_key = ? ORDER BY at DESC LIMIT ? OFFSET ?'),
-          options.threadKey!,
-          limit,
-          offset,
-        )
-      : queryPayloadStrings(
-          this.db.prepare('SELECT payload FROM decisions ORDER BY at DESC LIMIT ? OFFSET ?'),
-          limit,
-          offset,
-        )
-    return { items: payloads.map(raw => JSON.parse(raw) as Decision), total: totalRow.total }
-  }
-
-  private queryThreads(options: { limit?: number, offset?: number } = {}): PageResult<Thread> {
-    const limit = options.limit ?? 50
-    const offset = options.offset ?? 0
-    const totalRow = this.db.prepare('SELECT COUNT(*) AS total FROM threads').get() as { total: number }
-    const payloads = queryPayloadStrings(
-      this.db.prepare('SELECT payload FROM threads ORDER BY created_at DESC LIMIT ? OFFSET ?'),
-      limit,
-      offset,
-    )
-    return { items: payloads.map(raw => JSON.parse(raw) as Thread), total: totalRow.total }
-  }
-
-  private buildQueries(): StoreQueries {
-    return {
-      tickets: options => this.queryTickets(options),
-      triggers: options => this.queryTriggers(options),
-      decisions: options => this.queryDecisions(options),
-      threads: options => this.queryThreads(options),
     }
   }
 

@@ -4,7 +4,7 @@ Direct chat and wiki lets a user send a lightweight preference or question via `
 
 ## Sub-features
 
-- `direct-reply` answers a simple message via `famlr_route({ triggerId, outcome: { kind: 'direct_reply', text } })`.
+- `direct-reply` answers a simple message via `famlr_decide_candidate({ evalId, triggerId, decision: { kind: 'direct_reply', text } })`.
 - `wiki-memory` lets `famlr-main` (when requested in chat) persist user preferences into `$FAMLR_HOME/wiki/USER.md` (rendered under `## Owner (USER.md)`) while preserving `## Repositories`, reads `MEMORY.md` + bundled `skillsDir`, and `renderWikiIndex` surfaces `wiki/projects`, `wiki/people`, `wiki/topics`, and `wiki/goals` slugs.
 - `no-ticket` guarantees no row is created in `tickets` for a direct chat.
 

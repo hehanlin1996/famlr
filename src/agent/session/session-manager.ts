@@ -1,5 +1,6 @@
-import type { AssessorPort, Candidate, ExecutorPort, Trigger } from '../../core/index.ts'
+import type { AssessorPort, Candidate, ExecutorPort, Ticket, Trigger } from '../../core/index.ts'
 import type { DriverKind } from '../driver.ts'
+import type { RecentTicketSummary } from '../prompt-composer.ts'
 import type {
   DeliverPayload,
   HookEvent,
@@ -10,7 +11,7 @@ import type {
 } from './types.ts'
 import path from 'node:path'
 import { isLiveTicket, latestAssignment } from '../../core/index.ts'
-import { AgentPaneStateValue } from '../../shared/constants.ts'
+import { AgentPaneStateValue, TicketWorkerState } from '../../shared/constants.ts'
 import { Later } from '../../shared/later.ts'
 import { detectInstalledDrivers, resolveAvailableExecutorDrivers } from '../driver.ts'
 import { formatCandidateEnvelope, formatWorkerEnvelope } from '../prompt-composer.ts'
@@ -25,6 +26,65 @@ const EFFECT_ASSESSOR_DELIVER = 'assessor.deliver'
 const EFFECT_EXECUTOR_START = 'executor.start'
 const EFFECT_EXECUTOR_DELIVER = 'executor.deliver'
 const EFFECT_EXECUTOR_STOP = 'executor.stop'
+const RECENT_READY_WINDOW_MS = 86_400_000
+const MAX_RECENT_CANDIDATE_TICKETS = 10
+
+function extractCandidateSource(candidate: Candidate, triggers: readonly Trigger[]): string | undefined {
+  const firstTrigger = triggers.at(0)
+  const fromTrigger = firstTrigger?.channel?.source ?? firstTrigger?.source
+  if (fromTrigger !== undefined && fromTrigger !== '') {
+    return fromTrigger
+  }
+  const colonIndex = candidate.threadKey.indexOf(':')
+  return colonIndex > 0 ? candidate.threadKey.slice(0, colonIndex) : undefined
+}
+
+function isTicketMatchingSource(ticket: Ticket, source: string | undefined): boolean {
+  if (source === undefined || source === '') {
+    return true
+  }
+  return ticket.channels.some(channel => channel.source === source)
+    || ticket.mandate?.source === source
+    || (ticket.follows?.some(follow => follow.ref.source === source) ?? false)
+}
+
+function summarizeTicketStatus(ticket: Ticket): string {
+  if (ticket.ended !== undefined) {
+    return ticket.ended.reason
+  }
+  if (ticket.attention !== undefined && (ticket.attention.answeredAt === undefined || ticket.attention.answeredAt === '')) {
+    return TicketWorkerState.Attention
+  }
+  const latest = latestAssignment(ticket)
+  return latest?.report?.state ?? latest?.state ?? 'open'
+}
+
+function selectRecentCandidateTickets(
+  tickets: readonly Ticket[],
+  candidateSource: string | undefined,
+  nowIso: string,
+): RecentTicketSummary[] {
+  const parsedNow = Date.parse(nowIso)
+  const cutoffMs = (Number.isFinite(parsedNow) ? parsedNow : Date.now()) - RECENT_READY_WINDOW_MS
+  return tickets
+    .filter((ticket) => {
+      if (!isTicketMatchingSource(ticket, candidateSource)) {
+        return false
+      }
+      if (ticket.ended === undefined) {
+        return true
+      }
+      return ticket.ended.reason === TicketWorkerState.Ready && Date.parse(ticket.updatedAt) >= cutoffMs
+    })
+    .toSorted((left, right) => right.updatedAt.localeCompare(left.updatedAt))
+    .slice(0, MAX_RECENT_CANDIDATE_TICKETS)
+    .map(ticket => ({
+      id: ticket.id,
+      slug: ticket.slug,
+      status: summarizeTicketStatus(ticket),
+      title: ticket.title,
+    }))
+}
 
 /**
  * Coordinates `famlr-main` and per-ticket Executor panes across `TerminalHost`, `AgentDriver`,
@@ -148,7 +208,13 @@ export class SessionManager implements AssessorPort, ExecutorPort {
       }
       const policy = this.opts.getPolicy()
       const availableDrivers = resolveAvailableExecutorDrivers(policy, this.getInstalledDrivers())
-      const text = formatCandidateEnvelope(candidate, triggers, { availableDrivers })
+      const candidateSource = extractCandidateSource(candidate, triggers)
+      const recentTickets = selectRecentCandidateTickets(
+        this.opts.store.tickets.list(),
+        candidateSource,
+        this.now(),
+      )
+      const text = formatCandidateEnvelope(candidate, triggers, { availableDrivers, recentTickets })
       await this.panes.ensureMainPane()
       await this.delivery.deliverOrQueue(MAIN_AGENT_NAME, {
         role: 'main',
@@ -311,7 +377,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
   }
 
   isBusy(): boolean {
-    return this.delivery.lastObservedState.get(MAIN_AGENT_NAME) === 'working'
+    return this.delivery.lastObservedState.get(MAIN_AGENT_NAME) === AgentPaneStateValue.Working
   }
 
   // --- ExecutorPort ---
@@ -372,7 +438,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
         this.delivery.emitBlockedAlert(event.agentName, ticketId)
         return
       }
-      if (state === 'working') {
+      if (state === AgentPaneStateValue.Working) {
         return
       }
 
@@ -414,7 +480,7 @@ export class SessionManager implements AssessorPort, ExecutorPort {
         const isOwnerWake = ticket.inputs.some(index => index.isOwner && (index.readAt === undefined || index.readAt === ''))
         this.slots.acquire(ticket.id, isOwnerWake)
         this.delivery.lastObservedState.set(agentName, state)
-        if (state === 'working' || state === AgentPaneStateValue.Blocked) {
+        if (state === AgentPaneStateValue.Working || state === AgentPaneStateValue.Blocked) {
           this.delivery.activeTurns.set(agentName, [
             {
               role: 'executor',

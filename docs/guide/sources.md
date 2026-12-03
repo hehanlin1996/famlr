@@ -20,7 +20,7 @@ For an illustrated walkthrough of 1-on-1 DMs, rich media attachments, group chat
 Runs `famlr internal source-cron` on an interval:
 
 - Executes scheduled jobs stored in `sources/cron.json` (with optional `probeCommand` for 0-token pre-checks before waking an agent).
-- Includes a built-in **30-minute `proactive-heartbeat`** (`heartbeat.enabled`, `heartbeat.intervalMs`, and `heartbeat.quietHours` in `famlr.config.json`) that respects quiet hours (e.g. `22:00–08:00`) and supports silent upkeep (`famlr_report({ state: 'ready', silent: true })`).
+- Includes a built-in **30-minute `proactive-heartbeat`** (`heartbeat.enabled`, `heartbeat.intervalMs`, and `heartbeat.quietHours` in `famlr.config.json`) that respects quiet hours (e.g. `22:00–08:00`) and supports silent upkeep (`silentWhenReady: true` with `famlr_complete({ outcome: 'ready', summary })`).
 
 ### 3. Local (`local`)
 

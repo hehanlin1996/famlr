@@ -16,7 +16,7 @@
 ### Driver Selection & Model Routing
 
 - `famlr-main` reads `policy.defaultMainDriver` and `policy.defaultMainModel`. Updating either in `policy` triggers `maybeRecycleMainAfterTurn()` when `famlr-main` becomes idle.
-- For each ticket, `famlr-main` can choose a specific `driver` (and optional `model`) in `famlr_route({ outcome: { kind: 'accept', driver, model } })`.
+- For each ticket, `famlr-main` can choose a specific `driver` (and optional `model` / `repo`) in `famlr_decide_candidate` (`decision.kind: 'accept'`) or `famlr_dispatch_ticket`.
 - `validateExecutorRouteDriver()` checks both `policy.executorDrivers[driver].enabled` and live host `PATH` availability.
 - Session IDs are isolated per driver (`findSavedSessionId`) so a Claude session UUID is never passed to Codex or Agy.
 

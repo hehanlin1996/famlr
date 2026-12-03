@@ -40,6 +40,7 @@ export interface SessionManagerOptions {
 export interface ReportReplyFallback {
   idempotencyKey: string
   ticketId: string
+  assignmentId?: string
   purpose: 'result' | 'attention'
   text: string
   reportedAt: string

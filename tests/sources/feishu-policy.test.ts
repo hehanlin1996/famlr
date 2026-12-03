@@ -77,34 +77,38 @@ describe('feishu-policy & generic source adapter decoupling', () => {
       config: {
         directMessages: true,
         otherChats: 'off',
-        chats: { oc_1: { mode: 'all_messages', name: 'Ops' } },
+        chats: {
+          oc_1: { mode: 'all_messages', name: 'Ops' },
+          oc_2: {},
+        },
       },
     })
-    expect(enabledLines.join('\n')).toContain('feishuScope: directMessages=true, otherChats=off')
-    expect(enabledLines.join('\n')).toContain('feishuChats: Ops(oc_1): all_messages')
-    expect(enabledLines.join('\n')).toContain('lark-cli im +messages-mget')
+    expect(enabledLines).toEqual([
+      '- feishuScope: directMessages=true, otherChats=off',
+      '- feishuChats: Ops(oc_1): all_messages; oc_2(oc_2): mention_only',
+    ])
+    expect(enabledLines.join('\n')).not.toContain('lark-cli')
 
     expect(renderSourcePromptSummary({ id: 'feishu', enabled: false, config: {} })).toEqual([])
     expect(renderSourcePromptSummary({ id: 'custom-webhook', enabled: true, config: {} })).toEqual([])
   })
 
-  it('includes --profile in on-demand lark-cli guidance when larkCliProfile is configured', () => {
+  it('omits duplicate lark-cli command guidance even when larkCliProfile is configured', () => {
     const withProfile = renderFeishuPromptSummary({
       id: 'feishu',
       enabled: true,
-      config: { larkCliProfile: 'cli_bot_123' },
-    }).join('\n')
-    expect(withProfile).toContain('lark-cli --profile cli_bot_123 im +messages-mget')
-    expect(withProfile).toContain('lark-cli --profile cli_bot_123 im +threads-messages-list')
-    expect(withProfile).toContain('lark-cli --profile cli_bot_123 im +chat-messages-list')
+      config: { directMessages: false, larkCliProfile: 'cli_bot_123' },
+    })
+    expect(withProfile).toEqual(['- feishuScope: directMessages=false, otherChats=mention_only'])
+    expect(withProfile.join('\n')).not.toContain('lark-cli')
+    expect(withProfile.join('\n')).not.toContain('--profile')
 
     const blankProfile = renderFeishuPromptSummary({
       id: 'feishu',
       enabled: true,
       config: { larkCliProfile: ' '.repeat(3) },
-    }).join('\n')
-    expect(blankProfile).toContain('`lark-cli im +messages-mget')
-    expect(blankProfile).not.toContain('--profile')
+    })
+    expect(blankProfile).toEqual(['- feishuScope: directMessages=true, otherChats=mention_only'])
   })
 
   it('keeps kernel prompts free of Feishu/lark-cli/gh hardcoding', () => {

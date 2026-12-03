@@ -6,7 +6,6 @@ import type {
 } from '../../src/agent/terminal-host.ts'
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
-import os from 'node:os'
 import path from 'node:path'
 import process from 'node:process'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -15,6 +14,7 @@ import { parseLifecycleFlags } from '../../src/cli/commands/lifecycle.ts'
 import { runCli } from '../../src/cli/run.ts'
 import { FamlrDaemon } from '../../src/daemon/daemon.ts'
 import { startWebServer } from '../../src/web/index.ts'
+import { createShortTestTemporaryDirectory } from '../helpers/short-temporary.ts'
 
 class SimpleTerminalHost implements TerminalHost {
   private readonly panes = new Map<string, PaneInfo>()
@@ -64,11 +64,32 @@ class SimpleTerminalHost implements TerminalHost {
 const temporaryDirectories: string[] = []
 const runningDaemons: FamlrDaemon[] = []
 const runningWebServers: Array<{ close: () => Promise<void> }> = []
+const cleanupCallbacks: Array<() => void> = []
 
 function makeTemporaryDirectory(prefix: string): string {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  const directory = createShortTestTemporaryDirectory(prefix)
   temporaryDirectories.push(directory)
   return directory
+}
+
+function prependMinimalHerdrOnPath(binDirectory: string): void {
+  fs.mkdirSync(binDirectory, { recursive: true })
+  const herdrPath = path.join(binDirectory, 'herdr')
+  const script = [
+    `#!${process.execPath}`,
+    'if (process.argv.includes("--version")) {',
+    String.raw`  process.stdout.write("herdr 0.9.5\n");`,
+    '  process.exit(0);',
+    '}',
+    String.raw`process.stdout.write(JSON.stringify({ ok: true }) + "\n");`,
+  ].join('\n')
+  fs.writeFileSync(herdrPath, `${script}\n`, { mode: 0o755 })
+  fs.symlinkSync(path.resolve(process.cwd(), 'dist/mcp/bin.js'), path.join(binDirectory, 'famlr-mcp'))
+  const previousPath = process.env.PATH ?? ''
+  process.env.PATH = `${binDirectory}${path.delimiter}${previousPath}`
+  cleanupCallbacks.push(() => {
+    process.env.PATH = previousPath
+  })
 }
 
 async function captureStdout(callback: () => Promise<number>): Promise<{ code: number, stdout: string }> {
@@ -95,7 +116,27 @@ async function fetchStatus(url: string, init?: RequestInit): Promise<number> {
   return response.status
 }
 
+async function readSseUntil(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  marker: string,
+  initialBuffer = '',
+): Promise<string> {
+  const decoder = new TextDecoder()
+  let accumulated = initialBuffer
+  while (!accumulated.includes(marker)) {
+    const chunk = await reader.read()
+    if (chunk.done) {
+      break
+    }
+    accumulated += decoder.decode(chunk.value, { stream: true })
+  }
+  return accumulated
+}
+
 afterEach(async () => {
+  while (cleanupCallbacks.length > 0) {
+    cleanupCallbacks.pop()!()
+  }
   for (const web of runningWebServers.splice(0)) {
     await web.close()
   }
@@ -110,6 +151,8 @@ afterEach(async () => {
 describe('e2e CLI & Web Dashboard full coverage', () => {
   it('exercises all runCli commands, flags, and error branches against a live daemon', async () => {
     const famlrHome = makeTemporaryDirectory('famlr-e2e-cli-')
+    prependMinimalHerdrOnPath(path.join(famlrHome, 'test-bin'))
+
     const helpResult = await runCliCode(['--help'])
     expect(helpResult.code).toBe(0)
     expect(helpResult.stdout).toContain('famlr [--home <dir>] <command>')
@@ -196,7 +239,6 @@ describe('e2e CLI & Web Dashboard full coverage', () => {
     }
 
     await expect(runCli(['--home', famlrHome, 'tickets', 'retry', accepted.ticketId])).rejects.toThrow()
-
     await expect(runCli(['--home', famlrHome, 'tickets', 'show'])).rejects.toThrow()
     await expect(runCli(['--home', famlrHome, 'tickets', 'bad', accepted.ticketId])).rejects.toThrow()
     await expect(runCli(['--home', famlrHome, 'internal'])).rejects.toThrow()
@@ -210,7 +252,7 @@ describe('e2e CLI & Web Dashboard full coverage', () => {
     const webDirectory = makeTemporaryDirectory('famlr-e2e-webdist-')
     fs.mkdirSync(path.join(webDirectory, 'assets'), { recursive: true })
     fs.writeFileSync(path.join(webDirectory, 'index.html'), '<html><script src="/assets/app.js"></script></html>', 'utf8')
-    fs.writeFileSync(path.join(webDirectory, 'assets', 'app.js'), 'console.log("ok")', 'utf8')
+    fs.writeFileSync(path.join(webDirectory, 'assets', 'app.js'), 'void 0', 'utf8')
 
     const host = new SimpleTerminalHost()
     const daemon = new FamlrDaemon({ famlrHome, host, evalWindowMs: 10, passIntervalMs: 5000 })
@@ -293,20 +335,12 @@ describe('e2e CLI & Web Dashboard full coverage', () => {
     expect(await fetchStatus(`${base}/api/chat`, { method: 'POST', body: JSON.stringify({ text: 'hi web custom', thread: 'mobile-2', waitTimeoutMs: 0 }) })).toBe(200)
     expect(await fetchStatus(`${base}/api/chat`, { method: 'POST', body: '{bad-json' })).toBe(400)
 
-    // Verify GET /api/chat/messages + live SSE chat reply push
     const sseController = new AbortController()
     const sseResponse = await fetch(`${base}/api/events`, { signal: sseController.signal })
     expect(sseResponse.status).toBe(200)
     const reader = sseResponse.body!.getReader()
-    const decoder = new TextDecoder()
-    let sseText = ''
-    while (!sseText.includes('event: chat')) {
-      const chunk = await reader.read()
-      if (chunk.done)
-        break
-      sseText += decoder.decode(chunk.value, { stream: true })
-    }
-    expect(sseText).toContain('event: chat')
+    const initialSse = await readSseUntil(reader, 'event: chat')
+    expect(initialSse).toContain('event: chat')
 
     const busClient = new BusClient(daemon.socketPath)
     await busClient.rpc({
@@ -318,12 +352,8 @@ describe('e2e CLI & Web Dashboard full coverage', () => {
         text: 'E2E async reply',
       },
     })
-    while (!sseText.includes('E2E async reply')) {
-      const chunk = await reader.read()
-      if (chunk.done)
-        break
-      sseText += decoder.decode(chunk.value, { stream: true })
-    }
+    const finalSse = await readSseUntil(reader, 'E2E async reply', initialSse)
+    expect(finalSse).toContain('E2E async reply')
     sseController.abort()
 
     const chatHistResponse = await fetch(`${base}/api/chat/messages`)

@@ -16,7 +16,7 @@
 ### 动态驱动选择与模型路由
 
 - `famlr-main` 使用 `policy.defaultMainDriver` 与 `policy.defaultMainModel`；策略更新后会在当前轮次结束空闲时自动热重启切换。
-- 接单时 `famlr-main` 可在 `famlr_route` 中按任务特性指定 `driver` 与 `model`，由 `validateExecutorRouteDriver()` 校验策略启用状态与宿主机 `PATH` 可用性。
+- 接单或派单时 `famlr-main` 可在 `famlr_decide_candidate`（`decision.kind: 'accept'`）或 `famlr_dispatch_ticket` 中按任务特性指定 `driver`、`model` 与 `repo`，由 `validateExecutorRouteDriver()` 校验策略启用状态与宿主机 `PATH` 可用性。
 - `findSavedSessionId()` 按驱动隔离保存 `sessionId`，避免跨驱动误用会话 ID。
 
 ## 终端宿主后端

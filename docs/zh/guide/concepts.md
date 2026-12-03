@@ -8,12 +8,12 @@
 
 - **`famlr-main`（前台协调器）**：
   - 常驻单个终端会话（工作目录为 `~/.famlr/wiki`）。
-  - 接收聚合后的 `[FAMLR CANDIDATE]` 批次，通过 `famlr_route` 决策：轻量问答直接 `direct_reply`；噪声直接 `ignore`；追问挂载到已有工单 `attachTicketId`；复杂任务 `accept` 创建后台工单。
+  - 接收聚合后的 `[FAMLR CANDIDATE]` 批次，通过 `famlr_decide_candidate` 决策：轻量问答直接 `direct_reply`；噪声直接 `ignore`；追问挂载到已有工单 `attach`；复杂任务 `accept` 创建后台工单。
   - 后台有多个 Worker 在跑时，前台依然保持秒级响应。
 - **`worker-<ticketId>`（隔离执行器）**：
-  - 按需在独立工作区（`~/.famlr/work/<ticketId>-<slug>` 或目标代码库 worktree）拉起。
+  - 按需在独立工作区（`~/.famlr/work/<ticketId>-<slug>` 或自动创建的目标仓库 `git worktree`）拉起。
   - 仅获得**最小权限**的 `famlr-mcp` 工具集，且 `ticketId` 强绑定，无法越权操作其他工单或全局配置。
-  - 通过 `famlr_report` 上报状态（`progress`、`waiting`、`attention`、`ready`、`blocked`、`failed`、`dropped`）。
+  - 通过 `famlr_progress` 上报阶段状态（`working`、`waiting`、`attention`），通过 `famlr_complete` 提交终态结果（`ready`、`blocked`、`failed`、`dropped`）。
 
 ## 核心领域对象
 
@@ -31,14 +31,14 @@
 
 ```mermaid
 stateDiagram-v2
-  [*] --> Queued: famlr_route(accept)
+  [*] --> Queued: famlr_decide_candidate(accept)
   Queued --> Running: 拉起 Worker 终端并投递任务
-  Running --> Waiting: famlr_report(waiting) 并关闭空闲终端
+  Running --> Waiting: famlr_progress(waiting) 并关闭空闲终端
   Waiting --> Running: Owner 追问触发 --resume 恢复
-  Running --> Attention: famlr_report(attention / blocked)
+  Running --> Attention: famlr_progress(attention) / famlr_complete(blocked)
   Attention --> Running: Owner 回复后继续执行
-  Running --> Ready: famlr_report(ready) 立即结束并回收终端
-  Running --> Failed: famlr_report(failed) 或连续中断 3 次
+  Running --> Ready: famlr_complete(ready) 立即结束并回收终端
+  Running --> Failed: famlr_complete(failed) 或连续中断 3 次
   Running --> Stopped: famlr tickets stop
   Ready --> [*]
   Failed --> Running: famlr tickets retry

@@ -11,6 +11,12 @@ import http from 'node:http'
 import path from 'node:path'
 import process from 'node:process'
 
+export const BUS_ORIGIN_HEADER_NAME = 'x-famlr-origin'
+const RUNTIME_DIR_NAME = 'runtime'
+const BUS_TOKEN_FILE_NAME = 'bus.token'
+
+export type BusClientOrigin = 'mcp' | 'cli' | 'web' | 'daemon'
+
 export interface BusErrorDetails {
   code: string
   message: string
@@ -56,6 +62,7 @@ export interface BusClientOptions {
   token?: string
   famlrHome?: string
   ignoreEnvToken?: boolean
+  clientOrigin?: BusClientOrigin
 }
 
 function tryReadTrimmedToken(filePath: string): string | undefined {
@@ -71,9 +78,9 @@ function tryReadTrimmedToken(filePath: string): string | undefined {
 function readBusTokenFile(socketPath: string, famlrHome?: string): string | undefined {
   const candidates = [
     ...(famlrHome !== undefined && famlrHome !== ''
-      ? [path.join(path.resolve(famlrHome), 'runtime', 'bus.token')]
+      ? [path.join(path.resolve(famlrHome), RUNTIME_DIR_NAME, BUS_TOKEN_FILE_NAME)]
       : []),
-    path.join(path.dirname(socketPath), 'runtime', 'bus.token'),
+    path.join(path.dirname(socketPath), RUNTIME_DIR_NAME, BUS_TOKEN_FILE_NAME),
     `${socketPath}.token`,
   ]
   for (const candidate of candidates) {
@@ -93,6 +100,7 @@ export class BusClient {
   private readonly explicitToken?: string
   private readonly famlrHome?: string
   private readonly ignoreEnvToken: boolean
+  private readonly explicitOrigin?: BusClientOrigin
 
   constructor(socketPath: string, options?: BusClientOptions | string) {
     this.socketPath = socketPath
@@ -100,6 +108,20 @@ export class BusClient {
     this.explicitToken = rawToken !== undefined && rawToken !== '' ? rawToken : undefined
     this.famlrHome = typeof options === 'object' ? options.famlrHome : undefined
     this.ignoreEnvToken = typeof options === 'object' ? options.ignoreEnvToken === true : false
+    this.explicitOrigin = typeof options === 'object' ? options.clientOrigin : undefined
+  }
+
+  private resolveOrigin(): BusClientOrigin | undefined {
+    if (this.explicitOrigin !== undefined) {
+      return this.explicitOrigin
+    }
+    if (!this.ignoreEnvToken) {
+      const role = process.env.FAMLR_ROLE?.trim()
+      if (role === 'main' || role === 'executor') {
+        return 'mcp'
+      }
+    }
+    return undefined
   }
 
   private resolveToken(): string | undefined {
@@ -112,28 +134,40 @@ export class BusClient {
         return environmentToken
       }
     }
+    if (process.env.FAMLR_ROLE?.trim() === 'executor') {
+      return undefined
+    }
     return readBusTokenFile(this.socketPath, this.famlrHome)
+  }
+
+  private buildRequestHeaders(payload: string | undefined): Record<string, string | number> | undefined {
+    const headers: Record<string, string | number> = {}
+    const token = this.resolveToken()
+    if (token !== undefined) {
+      headers.authorization = `Bearer ${token}`
+    }
+    const origin = this.resolveOrigin()
+    if (origin !== undefined) {
+      headers[BUS_ORIGIN_HEADER_NAME] = origin
+    }
+    if (payload !== undefined) {
+      headers['content-type'] = 'application/json'
+      headers['content-length'] = Buffer.byteLength(payload)
+    }
+    return Object.keys(headers).length > 0 ? headers : undefined
   }
 
   private async request<T>(method: string, urlPath: string, body?: unknown): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const payload = body === undefined ? undefined : JSON.stringify(body)
-      const headers: Record<string, string | number> = {}
-      const token = this.resolveToken()
-      if (token !== undefined) {
-        headers.authorization = `Bearer ${token}`
-      }
-      if (payload !== undefined) {
-        headers['content-type'] = 'application/json'
-        headers['content-length'] = Buffer.byteLength(payload)
-      }
+      const headers = this.buildRequestHeaders(payload)
       const request = http.request(
         {
           socketPath: this.socketPath,
           path: urlPath,
           method,
           agent: false,
-          headers: Object.keys(headers).length > 0 ? headers : undefined,
+          headers,
         },
         (response) => {
           const chunks: Buffer[] = []

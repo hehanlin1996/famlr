@@ -23,7 +23,9 @@ export {
   latestAssignment,
   type Mandate,
   type MandateBasis,
+  type OutboundAttachment,
   type ReportState,
+  resolveTicketDeliveryMode,
   runningAssignment,
   type Strength,
   type Thread,
@@ -37,6 +39,7 @@ export {
   type TriggerAttachment,
   type TriggerDisposition,
   type WorkerReport,
+  type WorkerTicketRequest,
 } from './domain/model.ts'
 export type {
   AssessorPort,
@@ -60,8 +63,18 @@ export type {
 } from './domain/ports.ts'
 export type { Reason, ReasonCode } from './domain/reasons.ts'
 export { canRetry, ticketStage, type TicketStage } from './domain/stage.ts'
-export { Assignments } from './engine/assignments.ts'
 export {
+  Assignments,
+  type HandbackByInputOptions,
+  type HandbackByInputResult,
+} from './engine/assignments.ts'
+export {
+  type DispatchCreateOptions,
+  type DispatchFollowupOptions,
+} from './engine/dispatch.ts'
+export {
+  type CandidateDecisionInput,
+  type DecideCandidateOptions,
   Engine,
   type EngineForCli,
   type EngineForExecutor,
@@ -73,7 +86,7 @@ export { type DecisionOutcome, Evals } from './engine/evals.ts'
 export { Intake } from './engine/intake.ts'
 export type { EngineConfig, EnqueueForEvalOptions, PartDependencies, UpdateDispositionOptions } from './engine/part.ts'
 export { Replies, type ReplyPurpose, type ReplyRequest, type ReplyResult } from './engine/replies.ts'
-export { Tickets } from './engine/tickets.ts'
+export { type CreateTicketFromTriggerOptions, Tickets } from './engine/tickets.ts'
 export {
   buildPolicyView,
   BUILTIN_TRUSTED_SOURCES,

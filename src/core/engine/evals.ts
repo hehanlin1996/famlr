@@ -1,6 +1,6 @@
 import type { Assignment, Decision, Thread, Ticket, Trigger } from '../domain/model.ts'
 import type { Candidate } from '../domain/ports.ts'
-import type { DecisionOutcome } from './evals-decision.ts'
+import type { CandidateDecisionInput, DecisionOutcome } from './evals-decision.ts'
 import type { PartDependencies } from './part.ts'
 import type { Replies } from './replies.ts'
 import type { Tickets } from './tickets.ts'
@@ -10,7 +10,22 @@ import { inheritAssignmentConfig, latestAssignment, runningAssignment } from '..
 import { buildEvalDecision } from './evals-decision.ts'
 import { buildGateFields, effectiveModeForTrigger, enqueueForEval, hasOwnThreadTickets, updateDisposition } from './part.ts'
 
-export type { DecisionOutcome } from './evals-decision.ts'
+export type { CandidateDecisionInput, DecisionOutcome } from './evals-decision.ts'
+
+export interface DecideCandidateOptions {
+  evalId: string
+  triggerId: string
+  decision: CandidateDecisionInput
+}
+
+interface EvaluateThreadDueOptions {
+  thread: Thread
+  nowString: string
+  nowMs: number
+  isPaused: boolean
+  shiftMs: number
+  evalTimeoutMs: number
+}
 
 /**
  * Owns Evaluation deadlines, Candidate delivery, Main decisions, attach, and reevaluate.
@@ -211,14 +226,7 @@ export class Evals {
       && nowMs - Date.parse(event_.startedAt) < hardMaxMs
   }
 
-  private evaluateThreadDue(options: {
-    thread: Thread
-    nowString: string
-    nowMs: number
-    isPaused: boolean
-    shiftMs: number
-    evalTimeoutMs: number
-  }): void {
+  private evaluateThreadDue(options: EvaluateThreadDueOptions): void {
     const { thread, nowString, nowMs, isPaused, shiftMs, evalTimeoutMs } = options
     const event_ = thread.evaluating
     if (event_ === undefined || (event_.finishedAt !== undefined && event_.finishedAt !== '')) {
@@ -312,6 +320,20 @@ export class Evals {
         this.reassessForPolicyChange(thread, event_, now)
       }
     }
+  }
+
+  decideCandidate(options: DecideCandidateOptions): Decision | Ticket {
+    const active = this.candidate(options.triggerId)
+    if (!active || active.evalId !== options.evalId) {
+      throw new DomainError(
+        'noActiveCandidate',
+        'No active candidate evaluation matches evalId/triggerId; use famlr_dispatch_ticket or famlr_followup_ticket when acting outside [FAMLR CANDIDATE].',
+      )
+    }
+    if (options.decision.kind === 'attach') {
+      return this.attach(options.decision.ticketId, options.triggerId, options.decision.note)
+    }
+    return this.decide(options.triggerId, options.decision)
   }
 
   decide(triggerId: string, outcome: DecisionOutcome): Decision {

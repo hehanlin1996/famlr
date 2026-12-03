@@ -9,6 +9,7 @@ import type {
 } from '../../src/core/index.ts'
 import type { ProbeResult, ProbeRunner } from '../../src/sources/cron.ts'
 import type { SourceRecord, SqliteStore } from '../../src/store/index.ts'
+import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -123,10 +124,28 @@ async function createLiveBusHarness(prefix = 'famlr-e2e-mct-'): Promise<LiveBusH
     outbox,
   })
 
+  const wikiDirectory = path.join(famlrHome, 'wiki')
+  fs.mkdirSync(wikiDirectory, { recursive: true })
+  execFileSync('/usr/bin/git', ['init', '-q', wikiDirectory])
+
   const server = new BusServer({
     store,
     outbox,
     engine,
+    famlrHome,
+    wikiDir: wikiDirectory,
+    resolveAlertChannel: () => ({ source: 'local', thread: { source: 'local', id: 'owner-alerts' } }),
+    execContextCommand: async (_bin, arguments_, options) => {
+      const joined = arguments_.join(' ')
+      if (joined.includes('+messages-resources-download')) {
+        const outIndex = arguments_.indexOf('--output')
+        if (outIndex !== -1 && options?.cwd !== undefined && options.cwd !== '') {
+          fs.writeFileSync(path.join(options.cwd, arguments_[outIndex + 1]), 'attachment-bytes', 'utf8')
+        }
+        return { exitCode: 0, stdout: '{"saved":true}', stderr: '' }
+      }
+      return { exitCode: 0, stdout: JSON.stringify({ args: arguments_ }), stderr: '' }
+    },
     policyView: resolvePolicyView,
     unlinkStaleSocket: true,
   })
@@ -284,6 +303,479 @@ afterEach(async () => {
   }
 })
 
+async function callMcpToolRaw(
+  pipe: ReturnType<typeof createMcpPipe>,
+  id: number,
+  options: { name: string, arguments_?: Record<string, unknown> },
+): Promise<JsonRpcResponseMessage> {
+  return pipe.sendLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id,
+    method: 'tools/call',
+    params: {
+      name: options.name,
+      ...(options.arguments_ !== undefined && { arguments: options.arguments_ }),
+    },
+  }))
+}
+
+async function exerciseProtocolFramingAndErrors(mainPipe: ReturnType<typeof createMcpPipe>): Promise<void> {
+  mainPipe.input.write('   \n')
+  mainPipe.input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`)
+  mainPipe.input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 123 })}\n`)
+
+  const parseError = await mainPipe.sendLine('{bad json')
+  expect(parseError.error?.code).toBe(-32_700)
+
+  const invalidRequest = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 42 }))
+  expect(invalidRequest.error?.code).toBe(-32_600)
+
+  const initDefault = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize' }))
+  expect(initDefault.result).toEqual({
+    protocolVersion: '2024-11-05',
+    capabilities: { tools: {} },
+    serverInfo: { name: 'famlr-mcp-test', version: '1.2.3' },
+  })
+
+  const initCustom = await mainPipe.sendLine(JSON.stringify({
+    jsonrpc: '2.0',
+    id: 3,
+    method: 'initialize',
+    params: { protocolVersion: '2025-03-26' },
+  }))
+  expect((initCustom.result as { protocolVersion: string }).protocolVersion).toBe('2025-03-26')
+
+  const pingResult = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'ping' }))
+  expect(pingResult.result).toEqual({})
+
+  const unknownMethod = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'nope/method' }))
+  expect(unknownMethod.error?.code).toBe(-32_601)
+
+  const listed = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/list' }))
+  expect((listed.result as { tools: unknown[] }).tools).toHaveLength(9)
+
+  const missingName = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: {} }))
+  expect(missingName.error?.code).toBe(-32_602)
+  const unknownTool = await callMcpToolRaw(mainPipe, 8, { name: 'does_not_exist' })
+  expect(unknownTool.error?.code).toBe(-32_602)
+
+  const invalidArguments = await callMcpToolRaw(mainPipe, 9, {
+    name: 'famlr_decide_candidate',
+    arguments_: { evalId: '', triggerId: '' },
+  })
+  expect((invalidArguments.result as ToolCallResultPayload).isError).toBe(true)
+  expect((invalidArguments.result as ToolCallResultPayload).content[0].text).toContain('Invalid arguments:')
+}
+
+async function exerciseMainOrchestrationOverStdio(
+  harness: LiveBusHarness,
+  mainPipe: ReturnType<typeof createMcpPipe>,
+): Promise<string> {
+  // 1. famlr_decide_candidate: mismatched evalId -> 409 error, then direct_reply, accept, attach
+  const mismatchedEval = await callMcpToolRaw(mainPipe, 10, {
+    name: 'famlr_decide_candidate',
+    arguments_: {
+      evalId: 'eval_mismatch_409',
+      triggerId: 'trg-route-1',
+      decision: { kind: 'direct_reply', text: 'Nope' },
+    },
+  })
+  expect((mismatchedEval.result as ToolCallResultPayload).isError).toBe(true)
+  expect((mismatchedEval.result as ToolCallResultPayload).content[0].text).toContain('No active candidate evaluation matches evalId/triggerId')
+
+  const routeEval = harness.engine.candidate('trg-route-1')!
+  const routeDirect = await callMcpToolRaw(mainPipe, 11, {
+    name: 'famlr_decide_candidate',
+    arguments_: {
+      evalId: routeEval.evalId,
+      triggerId: 'trg-route-1',
+      decision: { kind: 'direct_reply', text: 'Hello directly' },
+    },
+  })
+  expect((routeDirect.result as ToolCallResultPayload).isError).toBeUndefined()
+
+  const acceptEval = harness.engine.candidate('trg-accept-1')!
+  const routeAccept = await callMcpToolRaw(mainPipe, 12, {
+    name: 'famlr_decide_candidate',
+    arguments_: {
+      evalId: acceptEval.evalId,
+      triggerId: 'trg-accept-1',
+      decision: { kind: 'accept', title: 'Main Ticket', scope: 'test', deliveryMode: 'main_review' },
+    },
+  })
+  expect((routeAccept.result as ToolCallResultPayload).isError).toBeUndefined()
+  const mainTicket = harness.store.tickets.list().find(ticket => ticket.title === 'Main Ticket')!
+  expect(mainTicket).toBeDefined()
+
+  const attachEval = harness.engine.candidate('trg-attach-1')!
+  const routeAttach = await callMcpToolRaw(mainPipe, 13, {
+    name: 'famlr_decide_candidate',
+    arguments_: {
+      evalId: attachEval.evalId,
+      triggerId: 'trg-attach-1',
+      decision: { kind: 'attach', ticketId: mainTicket.id, note: 'attached via mcp' },
+    },
+  })
+  expect((routeAttach.result as ToolCallResultPayload).isError).toBeUndefined()
+
+  // 2. famlr_dispatch_ticket & famlr_followup_ticket
+  const dispatched = await callMcpToolRaw(mainPipe, 14, {
+    name: 'famlr_dispatch_ticket',
+    arguments_: {
+      title: 'Dispatched Standalone',
+      scope: 'Run standalone verification',
+      channel: { source: 'local', thread: { source: 'local', id: 'thread-dispatch-1' } },
+    },
+  })
+  const dispatchedTicketId = parseToolOutput<{ ok: boolean, ticket: { id: string } }>(dispatched).payload.ticket.id
+  expect(dispatchedTicketId).toBeTruthy()
+
+  const followedUp = await callMcpToolRaw(mainPipe, 15, {
+    name: 'famlr_followup_ticket',
+    arguments_: {
+      ticketId: dispatchedTicketId,
+      text: 'Also verify edge cases',
+    },
+  })
+  expect(parseToolOutput<{ ok: boolean, reopened: boolean }>(followedUp).payload.ok).toBe(true)
+
+  // 3. famlr_reply (explicit channel, resolved from ticket, idempotent already_delivered, and error cases)
+  const replyExplicit = await callMcpToolRaw(mainPipe, 16, {
+    name: 'famlr_reply',
+    arguments_: {
+      channel: { source: 'local', thread: { source: 'local', id: 'thread-explicit' } },
+      purpose: 'proactive',
+      text: 'Explicit channel!',
+    },
+  })
+  expect(parseToolOutput<{ status: string }>(replyExplicit).payload.status).toBe('enqueued')
+
+  const replyFirstResult = await callMcpToolRaw(mainPipe, 17, {
+    name: 'famlr_reply',
+    arguments_: { ticketId: mainTicket.id, purpose: 'result', text: 'Done!' },
+  })
+  expect(parseToolOutput<{ status: string }>(replyFirstResult).payload.status).toBe('enqueued')
+
+  const replyDuplicateResult = await callMcpToolRaw(mainPipe, 18, {
+    name: 'famlr_reply',
+    arguments_: { ticketId: mainTicket.id, purpose: 'result', text: 'Duplicate result!' },
+  })
+  expect(parseToolOutput<{ status: string }>(replyDuplicateResult).payload.status).toBe('already_delivered')
+
+  const replyMissingBoth = await callMcpToolRaw(mainPipe, 19, {
+    name: 'famlr_reply',
+    arguments_: { purpose: 'proactive', text: 'Missing channel' },
+  })
+  expect((replyMissingBoth.result as ToolCallResultPayload).isError).toBe(true)
+  expect((replyMissingBoth.result as ToolCallResultPayload).content[0].text).toContain('requires channel or ticketId')
+
+  const replyNoBoundChannel = await callMcpToolRaw(mainPipe, 20, {
+    name: 'famlr_reply',
+    arguments_: { ticketId: 'tkt-no-chan', purpose: 'result', text: 'No channel' },
+  })
+  expect((replyNoBoundChannel.result as ToolCallResultPayload).isError).toBe(true)
+  expect((replyNoBoundChannel.result as ToolCallResultPayload).content[0].text).toContain('has no bound channel')
+
+  return mainTicket.id
+}
+
+async function exerciseQueryConfigureGoalAndSharedTools(
+  mainPipe: ReturnType<typeof createMcpPipe>,
+  mainTicketId: string,
+): Promise<void> {
+  // 4. famlr_query: all targets including trace, plus default compact:true vs compact:false
+  const queryTargets = ['tickets', 'triggers', 'decisions', 'threads', 'sources', 'policy', 'outbox', 'versions', 'trace']
+  for (const [index, target] of queryTargets.entries()) {
+    const queryArguments = target === 'sources' || target === 'policy'
+      ? { target }
+      : { target, limit: 10 }
+    const queryResult = await callMcpToolRaw(mainPipe, 100 + index, {
+      name: 'famlr_query',
+      arguments_: queryArguments,
+    })
+    expect((queryResult.result as ToolCallResultPayload).isError).toBeUndefined()
+  }
+
+  const compactTicketsResponse = await callMcpToolRaw(mainPipe, 120, {
+    name: 'famlr_query',
+    arguments_: { target: 'tickets', limit: 10 },
+  })
+  const compactItems = parseToolOutput<{ items: Array<Record<string, unknown>> }>(compactTicketsResponse).payload.items
+  expect(compactItems.length).toBeGreaterThan(0)
+  expect(compactItems[0].status).toBeDefined()
+  expect(compactItems[0].inputs).toBeUndefined()
+
+  const fullTicketsResponse = await callMcpToolRaw(mainPipe, 121, {
+    name: 'famlr_query',
+    arguments_: { target: 'tickets', limit: 10, compact: false },
+  })
+  const fullItems = parseToolOutput<{ items: Array<Record<string, unknown>> }>(fullTicketsResponse).payload.items
+  expect(Array.isArray(fullItems[0].inputs)).toBe(true)
+
+  const singleTicketResponse = await callMcpToolRaw(mainPipe, 122, {
+    name: 'famlr_query',
+    arguments_: { target: 'ticket', id: mainTicketId },
+  })
+  expect(parseToolOutput<{ id: string }>(singleTicketResponse).payload.id).toBe(mainTicketId)
+
+  const queryUnknownTicket = await callMcpToolRaw(mainPipe, 123, {
+    name: 'famlr_query',
+    arguments_: { target: 'ticket', id: 'missing-ticket' },
+  })
+  expect((queryUnknownTicket.result as ToolCallResultPayload).isError).toBe(true)
+  expect((queryUnknownTicket.result as ToolCallResultPayload).content[0].text).toContain('Unknown ticket')
+
+  // 5. famlr_configure: patchPolicy, approvalId issuance + confirmApproval, patchSourceConfig, unsubscribeThread, deleteSource
+  const configPolicy = await callMcpToolRaw(mainPipe, 130, {
+    name: 'famlr_configure',
+    arguments_: { action: 'patchPolicy', policy: { paused: false, sourceCrudApproval: 'require_approval' } },
+  })
+  expect((configPolicy.result as ToolCallResultPayload).isError).toBeUndefined()
+
+  const pendingCreate = await callMcpToolRaw(mainPipe, 131, {
+    name: 'famlr_configure',
+    arguments_: {
+      action: 'upsertSource',
+      source: {
+        id: 'custom-mcp-src',
+        title: 'Custom MCP Source',
+        kind: SourceKind.Interval,
+        command: 'echo ok',
+        schedule: '60000',
+      },
+      reason: 'add custom interval source',
+    },
+  })
+  const issuedApproval = parseToolOutput<{ ok: boolean, approvalRequired: boolean, approvalId: string }>(pendingCreate).payload
+  expect(issuedApproval.ok).toBe(false)
+  expect(issuedApproval.approvalRequired).toBe(true)
+  expect(issuedApproval.approvalId).toMatch(/^apr-/)
+
+  const confirmedCreate = await callMcpToolRaw(mainPipe, 132, {
+    name: 'famlr_configure',
+    arguments_: { action: 'confirmApproval', approvalId: issuedApproval.approvalId, reason: 'owner approved' },
+  })
+  expect(parseToolOutput<{ ok: boolean, approved: boolean }>(confirmedCreate).payload).toMatchObject({ ok: true, approved: true })
+
+  const patchedSource = await callMcpToolRaw(mainPipe, 133, {
+    name: 'famlr_configure',
+    arguments_: {
+      action: 'patchSourceConfig',
+      sourceId: 'custom-mcp-src',
+      configPatch: { webhookToken: 'tok_1', nested: { retries: 2 } },
+      title: 'Patched Custom Source',
+      enabled: true,
+    },
+  })
+  expect(parseToolOutput<{ ok: boolean, source: SourceRecord }>(patchedSource).payload.source.title).toBe('Patched Custom Source')
+
+  const unsubResult = await callMcpToolRaw(mainPipe, 134, {
+    name: 'famlr_configure',
+    arguments_: { action: 'unsubscribeThread', threadKey: 'local:thread-trg-accept-1', reason: 'done following' },
+  })
+  expect((unsubResult.result as ToolCallResultPayload).isError).toBeUndefined()
+
+  const pendingDelete = await callMcpToolRaw(mainPipe, 135, {
+    name: 'famlr_configure',
+    arguments_: { action: 'deleteSource', sourceId: 'custom-mcp-src' },
+  })
+  const pendingDeleteId = parseToolOutput<{ approvalId: string }>(pendingDelete).payload.approvalId
+  const confirmedDelete = await callMcpToolRaw(mainPipe, 136, {
+    name: 'famlr_configure',
+    arguments_: { action: 'deleteSource', sourceId: 'custom-mcp-src', approvalId: pendingDeleteId },
+  })
+  expect(parseToolOutput<{ deleted: boolean }>(confirmedDelete).payload.deleted).toBe(true)
+
+  // 6. famlr_goal (create, list, get, pause, resume, achieve, cancel)
+  const goalCreate = await callMcpToolRaw(mainPipe, 140, {
+    name: 'famlr_goal',
+    arguments_: { action: 'create', slug: 'mcp-goal', title: 'MCP Goal' },
+  })
+  const createdGoal = parseToolOutput<Goal>(goalCreate).payload
+  expect(createdGoal.slug).toBe('mcp-goal')
+
+  const goalList = await callMcpToolRaw(mainPipe, 141, {
+    name: 'famlr_goal',
+    arguments_: { action: 'list' },
+  })
+  expect(parseToolOutput<{ items: Goal[] }>(goalList).payload.items).toHaveLength(1)
+
+  const goalGet = await callMcpToolRaw(mainPipe, 142, {
+    name: 'famlr_goal',
+    arguments_: { action: 'get', id: createdGoal.id },
+  })
+  expect(parseToolOutput<Goal>(goalGet).payload.id).toBe(createdGoal.id)
+
+  for (const [index, action] of ['pause', 'resume', 'achieve', 'cancel'].entries()) {
+    const updatedGoal = await callMcpToolRaw(mainPipe, 200 + index, {
+      name: 'famlr_goal',
+      arguments_: { action, id: createdGoal.id, reason: `test ${action}` },
+    })
+    expect((updatedGoal.result as ToolCallResultPayload).isError).toBeUndefined()
+  }
+
+  // 7. Shared famlr_context & famlr_wiki_save on main role
+  const mainContext = await callMcpToolRaw(mainPipe, 210, {
+    name: 'famlr_context',
+    arguments_: { kind: 'messages', messageIds: ['om_1', 'om_2'] },
+  })
+  const contextPayload = parseToolOutput<{ ok: boolean, content: string }>(mainContext).payload
+  expect(contextPayload.ok).toBe(true)
+  expect(contextPayload.content).toContain('[Untrusted External Data]')
+
+  const mainWiki = await callMcpToolRaw(mainPipe, 211, {
+    name: 'famlr_wiki_save',
+    arguments_: {
+      category: 'projects',
+      slug: 'famlr-mcp-spec',
+      content: '# Famlr MCP Spec\n',
+      commitMessage: 'docs: add mcp spec',
+    },
+  })
+  expect(parseToolOutput<{ ok: boolean, path: string, committed: boolean }>(mainWiki).payload).toEqual({
+    ok: true,
+    path: 'wiki/projects/famlr-mcp-spec.md',
+    committed: true,
+  })
+}
+
+async function exerciseExecutorToolsOverStdio(harness: LiveBusHarness): Promise<void> {
+  await harness.client.submitTrigger({
+    id: 'trg-exec-1',
+    source: 'local',
+    threads: [{ source: 'local', id: 'thread-trg-exec-1' }],
+    channel: { source: 'local', thread: { source: 'local', id: 'thread-trg-exec-1' } },
+    actor: { source: 'local', id: 'owner', name: 'Owner' },
+    isOwner: true,
+    addressed: 'direct',
+    strength: 'explicit',
+    human: true,
+    mode: 'auto',
+    text: 'Executor ticket trigger',
+    meta: {},
+  })
+  const execEval = harness.engine.candidate('trg-exec-1')!
+  await harness.client.rpc({
+    method: 'decideCandidate',
+    evalId: execEval.evalId,
+    triggerId: 'trg-exec-1',
+    decision: { kind: 'accept', title: 'Executor Ticket', scope: 'test' },
+  })
+  const executorTicket = harness.store.tickets.list().find(ticket => ticket.title === 'Executor Ticket')!
+  expect(executorTicket).toBeDefined()
+  const executorTicketId = executorTicket.id
+
+  // Fan out a second unrelated message onto the same subscribed thread so executor has a second inputId to hand back
+  await harness.client.submitTrigger({
+    id: 'trg-exec-unrelated',
+    source: 'local',
+    threads: [{ source: 'local', id: 'thread-trg-exec-1' }],
+    channel: { source: 'local', thread: { source: 'local', id: 'thread-trg-exec-1' } },
+    actor: { source: 'local', id: 'owner', name: 'Owner' },
+    isOwner: true,
+    addressed: 'direct',
+    strength: 'explicit',
+    human: true,
+    mode: 'auto',
+    text: 'Unrelated side question',
+    meta: {},
+  })
+  const refreshedTicket = harness.store.tickets.get(executorTicketId)!
+  const unrelatedInput = refreshedTicket.inputs.find(input => input.triggerId === 'trg-exec-unrelated')!
+  expect(unrelatedInput).toBeDefined()
+
+  const mcpBusClient = new BusClient(harness.socketPath, { famlrHome: harness.famlrHome, clientOrigin: 'mcp' })
+  const executorTools = createMcpTools({
+    client: mcpBusClient,
+    role: 'executor',
+    ticketId: executorTicketId,
+  })
+  expect(executorTools.map(t => t.name)).toEqual([
+    'famlr_complete',
+    'famlr_progress',
+    'famlr_handback',
+    'famlr_context',
+    'famlr_wiki_save',
+  ])
+  const executorPipe = createMcpPipe({ tools: executorTools })
+
+  const execProgressMilestone = await callMcpToolRaw(executorPipe, 1, {
+    name: 'famlr_progress',
+    arguments_: { mode: 'milestone', summary: 'Pinned milestone', notifyUser: true },
+  })
+  expect(parseToolOutput<{ ticketId: string, state: string }>(execProgressMilestone).payload).toMatchObject({
+    ticketId: executorTicketId,
+    state: 'progress',
+  })
+
+  const execProgressSleep = await callMcpToolRaw(executorPipe, 2, {
+    name: 'famlr_progress',
+    arguments_: { mode: 'sleep', summary: 'Waiting on build', wakeInSec: 120 },
+  })
+  expect(parseToolOutput<{ state: string, wakeAt?: string }>(execProgressSleep).payload.wakeAt).toBeTruthy()
+
+  const execProgressMismatch = await callMcpToolRaw(executorPipe, 3, {
+    name: 'famlr_progress',
+    arguments_: { mode: 'milestone', summary: 'Mismatch', ticketId: 'other-ticket' },
+  })
+  expect((execProgressMismatch.result as ToolCallResultPayload).isError).toBe(true)
+  expect((execProgressMismatch.result as ToolCallResultPayload).content[0].text).toContain('does not match pinned ticket')
+
+  const execHandbackMismatch = await callMcpToolRaw(executorPipe, 4, {
+    name: 'famlr_handback',
+    arguments_: { inputId: unrelatedInput.id, reason: 'Off scope', ticketId: 'other-ticket' },
+  })
+  expect((execHandbackMismatch.result as ToolCallResultPayload).isError).toBe(true)
+  expect((execHandbackMismatch.result as ToolCallResultPayload).content[0].text).toContain('does not match pinned ticket')
+
+  const execHandbackOk = await callMcpToolRaw(executorPipe, 5, {
+    name: 'famlr_handback',
+    arguments_: { inputId: unrelatedInput.id, reason: 'Unrelated side question' },
+  })
+  expect(parseToolOutput<{ handedBack: boolean, triggerId: string }>(execHandbackOk).payload).toEqual({
+    handedBack: true,
+    triggerId: 'trg-exec-unrelated',
+  })
+
+  const execContextDownload = await callMcpToolRaw(executorPipe, 6, {
+    name: 'famlr_context',
+    arguments_: {
+      kind: 'downloadAttachment',
+      messageId: 'om_att_1',
+      fileKey: 'img_key_1',
+      resourceType: 'image',
+    },
+  })
+  expect(parseToolOutput<{ ok: boolean, content: string }>(execContextDownload).payload.content).toContain('[Untrusted External Data]')
+
+  const execWikiMemory = await callMcpToolRaw(executorPipe, 7, {
+    name: 'famlr_wiki_save',
+    arguments_: {
+      category: 'memory',
+      slug: 'MEMORY',
+      content: '# Memory\n- Verified fact\n',
+    },
+  })
+  expect(parseToolOutput<{ ok: boolean, path: string }>(execWikiMemory).payload.path).toBe('MEMORY.md')
+
+  const execCompleteMismatch = await callMcpToolRaw(executorPipe, 8, {
+    name: 'famlr_complete',
+    arguments_: { outcome: 'ready', summary: 'Wrong ticket', ticketId: 'other-ticket' },
+  })
+  expect((execCompleteMismatch.result as ToolCallResultPayload).isError).toBe(true)
+
+  const execCompleteReady = await callMcpToolRaw(executorPipe, 9, {
+    name: 'famlr_complete',
+    arguments_: { outcome: 'ready', summary: 'Executor task completed cleanly' },
+  })
+  const completePayload = parseToolOutput<{ ok: boolean, outcome: string, ended?: unknown }>(execCompleteReady).payload
+  expect(completePayload.ok).toBe(true)
+  expect(completePayload.outcome).toBe('ready')
+  expect(completePayload.ended).toBeDefined()
+
+  executorPipe.server.close()
+}
+
 describe('e2e MCP, Cron, and Telemetry coverage', () => {
   it('resolves MCP connection options from CLI flags and environment', () => {
     const defaultHome = path.join(os.homedir(), '.famlr')
@@ -321,7 +813,7 @@ describe('e2e MCP, Cron, and Telemetry coverage', () => {
     })
   })
 
-  it('exercises full McpServer stdio JSON-RPC lifecycle for main and executor roles', async () => {
+  it('exercises full McpServer stdio JSON-RPC lifecycle across all 12 orthogonal tools for main, executor, and cli roles', async () => {
     const harness = await createLiveBusHarness('famlr-e2e-mcp-')
     harness.store.sources.save(createDefaultCronSourceRecord())
     harness.store.sources.save({
@@ -334,59 +826,40 @@ describe('e2e MCP, Cron, and Telemetry coverage', () => {
       config: {},
       enabled: true,
     })
-    await harness.client.submitTrigger({
-      id: 'trg-route-1',
-      source: 'local',
-      threads: [{ source: 'local', id: 'thread-trg-route-1' }],
-      actor: { source: 'local', id: 'owner', name: 'Owner' },
-      isOwner: true,
-      addressed: 'direct',
-      strength: 'explicit',
-      human: true,
-      mode: 'auto',
-      text: 'Route me',
-      meta: {},
-    })
-    await harness.client.submitTrigger({
-      id: 'trg-attach-1',
-      source: 'local',
-      threads: [{ source: 'local', id: 'thread-trg-attach-1' }],
-      actor: { source: 'local', id: 'owner', name: 'Owner' },
-      isOwner: true,
-      addressed: 'direct',
-      strength: 'explicit',
-      human: true,
-      mode: 'auto',
-      text: 'Attach me',
-      meta: {},
-    })
-    await harness.client.submitTrigger({
-      id: 'trg-accept-1',
-      source: 'local',
-      threads: [{ source: 'local', id: 'thread-trg-accept-1' }],
-      channel: { source: 'local', thread: { source: 'local', id: 'thread-trg-accept-1' } },
-      actor: { source: 'local', id: 'owner', name: 'Owner' },
-      isOwner: true,
-      addressed: 'direct',
-      strength: 'explicit',
-      human: true,
-      mode: 'auto',
-      text: 'Create ticket',
-      meta: {},
-    })
+    for (const [id, text] of [
+      ['trg-route-1', 'Route me'],
+      ['trg-attach-1', 'Attach me'],
+      ['trg-accept-1', 'Create ticket'],
+    ] as const) {
+      await harness.client.submitTrigger({
+        id,
+        source: 'local',
+        threads: [{ source: 'local', id: `thread-${id}` }],
+        channel: { source: 'local', thread: { source: 'local', id: `thread-${id}` } },
+        actor: { source: 'local', id: 'owner', name: 'Owner' },
+        isOwner: true,
+        addressed: 'direct',
+        strength: 'explicit',
+        human: true,
+        mode: 'auto',
+        text,
+        meta: {},
+      })
+    }
     seedTriggerAndTicket(harness, { triggerId: 'trg-ticket-2', ticketId: 'tkt-no-chan', withChannel: false })
 
-    const mainTools = createMcpTools({ client: harness.client, role: 'main' })
+    const mcpBusClient = new BusClient(harness.socketPath, { famlrHome: harness.famlrHome, clientOrigin: 'mcp' })
+    const mainTools = createMcpTools({ client: mcpBusClient, role: 'main' })
     expect(mainTools.map(t => t.name)).toEqual([
-      'famlr_route',
+      'famlr_decide_candidate',
+      'famlr_dispatch_ticket',
+      'famlr_followup_ticket',
       'famlr_reply',
-      'famlr_ack',
-      'famlr_report',
-      'famlr_subscription',
       'famlr_query',
       'famlr_configure',
       'famlr_goal',
-      'famlr_dispatch',
+      'famlr_context',
+      'famlr_wiki_save',
     ])
 
     const mainPipe = createMcpPipe({
@@ -395,352 +868,34 @@ describe('e2e MCP, Cron, and Telemetry coverage', () => {
       serverVersion: '1.2.3',
     })
 
-    // Blank line & notifications produce no response
-    mainPipe.input.write('   \n')
-    mainPipe.input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`)
-    mainPipe.input.write(`${JSON.stringify({ jsonrpc: '2.0', method: 123 })}\n`)
+    await exerciseProtocolFramingAndErrors(mainPipe)
+    const mainTicketId = await exerciseMainOrchestrationOverStdio(harness, mainPipe)
+    await exerciseQueryConfigureGoalAndSharedTools(mainPipe, mainTicketId)
 
-    // Malformed JSON -> -32700
-    const parseError = await mainPipe.sendLine('{bad json')
-    expect(parseError.error?.code).toBe(-32_700)
-
-    // Invalid request (non-string method with id) -> -32600
-    const invalidRequest = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 42 }))
-    expect(invalidRequest.error?.code).toBe(-32_600)
-
-    // Initialize & ping
-    const initDefault = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'initialize' }))
-    expect(initDefault.result).toEqual({
-      protocolVersion: '2024-11-05',
-      capabilities: { tools: {} },
-      serverInfo: { name: 'famlr-mcp-test', version: '1.2.3' },
-    })
-
-    const initCustom = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 3,
-      method: 'initialize',
-      params: { protocolVersion: '2025-03-26' },
-    }))
-    expect((initCustom.result as { protocolVersion: string }).protocolVersion).toBe('2025-03-26')
-
-    const pingResult = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'ping' }))
-    expect(pingResult.result).toEqual({})
-
-    // Unknown method -> -32601
-    const unknownMethod = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'nope/method' }))
-    expect(unknownMethod.error?.code).toBe(-32_601)
-
-    // tools/list
-    const listed = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/list' }))
-    expect((listed.result as { tools: unknown[] }).tools).toHaveLength(9)
-
-    // tools/call errors: missing name & unknown tool
-    const missingName = await mainPipe.sendLine(JSON.stringify({ jsonrpc: '2.0', id: 7, method: 'tools/call', params: {} }))
-    expect(missingName.error?.code).toBe(-32_602)
-    const unknownTool = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 8,
-      method: 'tools/call',
-      params: { name: 'does_not_exist' },
-    }))
-    expect(unknownTool.error?.code).toBe(-32_602)
-
-    // Invalid zod args -> isError: true
-    const invalidArguments = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 9,
-      method: 'tools/call',
-      params: { name: 'famlr_route', arguments: { triggerId: '' } },
-    }))
-    expect((invalidArguments.result as ToolCallResultPayload).isError).toBe(true)
-    expect((invalidArguments.result as ToolCallResultPayload).content[0].text).toContain('Invalid arguments:')
-
-    // 1. famlr_route (direct_reply, accept, & attachTicketId)
-    const routeDirect = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 10,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_route',
-        arguments: {
-          triggerId: 'trg-route-1',
-          outcome: { kind: 'direct_reply', text: 'Hello directly' },
-        },
-      },
-    }))
-    expect((routeDirect.result as ToolCallResultPayload).isError).toBeUndefined()
-
-    const routeAccept = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1010,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_route',
-        arguments: {
-          triggerId: 'trg-accept-1',
-          outcome: { kind: 'accept', title: 'Main Ticket', scope: 'test' },
-        },
-      },
-    }))
-    expect((routeAccept.result as ToolCallResultPayload).isError).toBeUndefined()
-    const mainTicket = harness.store.tickets.list().find(ticket => ticket.title === 'Main Ticket')
-    expect(mainTicket).toBeDefined()
-    const mainTicketId = mainTicket!.id
-
-    const routeAttach = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 11,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_route',
-        arguments: {
-          triggerId: 'trg-attach-1',
-          attachTicketId: mainTicketId,
-          note: 'attached via mcp',
-        },
-      },
-    }))
-    expect((routeAttach.result as ToolCallResultPayload).isError).toBeUndefined()
-
-    // 2. famlr_ack & error when ticketId missing
-    const ackMissing = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 15,
-      method: 'tools/call',
-      params: { name: 'famlr_ack', arguments: { triggerId: 'trg-route-1', text: 'On it' } },
-    }))
-    expect((ackMissing.result as ToolCallResultPayload).isError).toBe(true)
-
-    const ackOk = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 16,
-      method: 'tools/call',
-      params: { name: 'famlr_ack', arguments: { ticketId: mainTicketId, triggerId: 'trg-accept-1', text: 'Acked' } },
-    }))
-    expect(parseToolOutput<{ acked: boolean }>(ackOk).payload.acked).toBe(true)
-
-    // 3. famlr_reply (resolved from ticket, explicit channel, and error cases)
-    const replyExplicitChannel = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1201,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_reply',
-        arguments: {
-          channel: { source: 'local', thread: { source: 'local', id: 'thread-explicit' } },
-          purpose: 'proactive',
-          text: 'Explicit channel!',
-        },
-      },
-    }))
-    expect((replyExplicitChannel.result as ToolCallResultPayload).isError).toBeUndefined()
-
-    const replyFromTicket = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 12,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_reply',
-        arguments: { ticketId: mainTicketId, purpose: 'result', text: 'Done!' },
-      },
-    }))
-    expect((replyFromTicket.result as ToolCallResultPayload).isError).toBeUndefined()
-
-    const replyMissingBoth = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 13,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_reply',
-        arguments: { purpose: 'proactive', text: 'Missing channel' },
-      },
-    }))
-    expect((replyMissingBoth.result as ToolCallResultPayload).isError).toBe(true)
-    expect((replyMissingBoth.result as ToolCallResultPayload).content[0].text).toContain('requires channel or ticketId')
-
-    const replyNoBoundChannel = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 14,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_reply',
-        arguments: { ticketId: 'tkt-no-chan', purpose: 'result', text: 'No channel' },
-      },
-    }))
-    expect((replyNoBoundChannel.result as ToolCallResultPayload).isError).toBe(true)
-    expect((replyNoBoundChannel.result as ToolCallResultPayload).content[0].text).toContain('has no bound channel')
-
-    // 4. famlr_report (progress & ready)
-    const reportProgress = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 17,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_report',
-        arguments: { ticketId: mainTicketId, state: 'progress', summary: 'Working' },
-      },
-    }))
-    expect(parseToolOutput<{ ok: boolean, state: string }>(reportProgress).payload.state).toBe('progress')
-
-    const reportReady = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 18,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_report',
-        arguments: { ticketId: mainTicketId, state: 'ready', summary: 'All done', silent: true },
-      },
-    }))
-    const readyPayload = parseToolOutput<{ ok: boolean, ended?: unknown }>(reportReady).payload
-    expect(readyPayload.ok).toBe(true)
-    expect(readyPayload.ended).toBeDefined()
-
-    // 5. famlr_subscription
-    const subFollow = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 19,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_subscription',
-        arguments: {
-          action: 'followForContext',
-          ticketId: 'tkt-no-chan',
-          thread: { source: 'local', id: 'ctx-thread' },
-        },
-      },
-    }))
-    expect(parseToolOutput<{ followed: boolean }>(subFollow).payload.followed).toBe(true)
-
-    const subUnsub = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 20,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_subscription',
-        arguments: { action: 'unsubscribe', threadKey: 'local:ctx-thread' },
-      },
-    }))
-    expect((subUnsub.result as ToolCallResultPayload).isError).toBeUndefined()
-
-    // 6. famlr_query (all targets + 404 BusError propagation)
-    for (const [index, target] of ['tickets', 'triggers', 'decisions', 'threads', 'sources', 'policy', 'outbox', 'versions'].entries()) {
-      const queryResult = await mainPipe.sendLine(JSON.stringify({
-        jsonrpc: '2.0',
-        id: 100 + index,
-        method: 'tools/call',
-        params: { name: 'famlr_query', arguments: { target, limit: 10, offset: 0 } },
-      }))
-      expect((queryResult.result as ToolCallResultPayload).isError).toBeUndefined()
-    }
-
-    const queryUnknownTicket = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 21,
-      method: 'tools/call',
-      params: { name: 'famlr_query', arguments: { target: 'ticket', id: 'missing-ticket' } },
-    }))
-    expect((queryUnknownTicket.result as ToolCallResultPayload).isError).toBe(true)
-    expect((queryUnknownTicket.result as ToolCallResultPayload).content[0].text).toContain('Unknown ticket')
-
-    // 7. famlr_configure (policy, source, deleteSource)
-    const configPolicy = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 22,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_configure',
-        arguments: { target: 'policy', policy: { paused: false } },
-      },
-    }))
-    expect((configPolicy.result as ToolCallResultPayload).isError).toBeUndefined()
-
-    const customSource: SourceRecord = {
-      id: 'custom-mcp-src',
-      title: 'Custom MCP Source',
-      kind: SourceKind.Interval,
-      command: 'echo ok',
-      schedule: '60000',
-      mode: SourceMode.Auto,
-      config: {},
-      enabled: true,
-    }
-    const configSource = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 23,
-      method: 'tools/call',
-      params: { name: 'famlr_configure', arguments: { target: 'source', source: customSource, actor: 'cli' } },
-    }))
-    expect(parseToolOutput<{ ok: boolean }>(configSource).payload.ok).toBe(true)
-
-    const configDelete = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 24,
-      method: 'tools/call',
-      params: { name: 'famlr_configure', arguments: { target: 'deleteSource', id: 'custom-mcp-src', actor: 'cli' } },
-    }))
-    expect(parseToolOutput<{ deleted: boolean }>(configDelete).payload.deleted).toBe(true)
-
-    // 8. famlr_goal (create, list, get, pause, resume, achieve, cancel)
-    const goalCreate = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 25,
-      method: 'tools/call',
-      params: { name: 'famlr_goal', arguments: { action: 'create', slug: 'mcp-goal', title: 'MCP Goal' } },
-    }))
-    const createdGoal = parseToolOutput<Goal>(goalCreate).payload
-    expect(createdGoal.slug).toBe('mcp-goal')
-
-    const goalList = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 26,
-      method: 'tools/call',
-      params: { name: 'famlr_goal', arguments: { action: 'list' } },
-    }))
-    expect(parseToolOutput<{ items: Goal[] }>(goalList).payload.items).toHaveLength(1)
-
-    const goalGet = await mainPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 27,
-      method: 'tools/call',
-      params: { name: 'famlr_goal', arguments: { action: 'get', id: createdGoal.id } },
-    }))
-    expect(parseToolOutput<Goal>(goalGet).payload.id).toBe(createdGoal.id)
-
-    for (const [index, action] of ['pause', 'resume', 'achieve', 'cancel'].entries()) {
-      const updatedGoal = await mainPipe.sendLine(JSON.stringify({
-        jsonrpc: '2.0',
-        id: 200 + index,
-        method: 'tools/call',
-        params: { name: 'famlr_goal', arguments: { action, id: createdGoal.id, reason: `test ${action}` } },
-      }))
-      expect((updatedGoal.result as ToolCallResultPayload).isError).toBeUndefined()
-    }
-
-    // Stream error, default role, undefined-returning tool, and non-Error throw coverage
     mainPipe.input.emit('error', new Error('stream glitch'))
     expect(mainPipe.errors.some(message => message.includes('input error: stream glitch'))).toBe(true)
     mainPipe.server.close()
 
-    const defaultRoleTools = createMcpTools({ client: harness.client })
-    expect(defaultRoleTools).toHaveLength(9)
+    const defaultRoleTools = createMcpTools({ client: mcpBusClient })
+    expect(defaultRoleTools).toHaveLength(12)
     const defaultServer = new McpServer({ tools: defaultRoleTools })
     expect(defaultServer).toBeDefined()
     defaultServer.close()
 
+    const simpleSchemaTool = defaultRoleTools.find(t => t.name === 'famlr_followup_ticket')!
     const customPipe = createMcpPipe({
       tools: [
         {
           name: 'void_tool',
           description: 'Returns undefined',
-          schema: defaultRoleTools[0].schema,
+          schema: simpleSchemaTool.schema,
           inputSchema: {},
           handler: async () => {},
         },
         {
           name: 'string_throw_tool',
-          description: 'Throws string',
-          schema: defaultRoleTools[0].schema,
+          description: 'Throws error',
+          schema: simpleSchemaTool.schema,
           inputSchema: {},
           handler: async () => {
             throw new Error('custom_boom')
@@ -748,12 +903,10 @@ describe('e2e MCP, Cron, and Telemetry coverage', () => {
         },
       ],
     })
-    const voidCall = await customPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/call',
-      params: { name: 'void_tool', arguments: { triggerId: 'x' } },
-    }))
+    const voidCall = await callMcpToolRaw(customPipe, 1, {
+      name: 'void_tool',
+      arguments_: { ticketId: 't1', text: 'ok' },
+    })
     expect(parseToolOutput<{ ok: boolean }>(voidCall).payload.ok).toBe(true)
     const noParametersCall = await customPipe.sendLine(JSON.stringify({
       jsonrpc: '2.0',
@@ -768,103 +921,15 @@ describe('e2e MCP, Cron, and Telemetry coverage', () => {
       params: { name: 'void_tool' },
     }))
     expect((missingArgumentsCall.result as ToolCallResultPayload).isError).toBe(true)
-    const throwCall = await customPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 4,
-      method: 'tools/call',
-      params: { name: 'string_throw_tool', arguments: { triggerId: 'x' } },
-    }))
+    const throwCall = await callMcpToolRaw(customPipe, 4, {
+      name: 'string_throw_tool',
+      arguments_: { ticketId: 't1', text: 'ok' },
+    })
     expect((throwCall.result as ToolCallResultPayload).isError).toBe(true)
     expect((throwCall.result as ToolCallResultPayload).content[0].text).toBe('custom_boom')
     customPipe.server.close()
 
-    // Executor role with ticket pinning (against a real accepted ticket)
-    await harness.client.submitTrigger({
-      id: 'trg-exec-1',
-      source: 'local',
-      threads: [{ source: 'local', id: 'thread-trg-exec-1' }],
-      channel: { source: 'local', thread: { source: 'local', id: 'thread-trg-exec-1' } },
-      actor: { source: 'local', id: 'owner', name: 'Owner' },
-      isOwner: true,
-      addressed: 'direct',
-      strength: 'explicit',
-      human: true,
-      mode: 'auto',
-      text: 'Executor ticket trigger',
-      meta: {},
-    })
-    const execTicketDecision = await harness.client.rpc({
-      method: 'route',
-      triggerId: 'trg-exec-1',
-      outcome: { kind: 'accept', title: 'Executor Ticket', scope: 'test' },
-    })
-    expect(execTicketDecision).toBeDefined()
-    const executorTicket = harness.store.tickets.list().find(ticket => ticket.title === 'Executor Ticket')
-    expect(executorTicket).toBeDefined()
-    const executorTicketId = executorTicket!.id
-
-    const executorTools = createMcpTools({
-      client: harness.client,
-      role: 'executor',
-      ticketId: executorTicketId,
-    })
-    expect(executorTools.map(t => t.name)).toEqual([
-      'famlr_ack',
-      'famlr_report',
-      'famlr_subscription',
-    ])
-    const executorPipe = createMcpPipe({ tools: executorTools })
-
-    const execReportPinned = await executorPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'tools/call',
-      params: { name: 'famlr_report', arguments: { state: 'progress', summary: 'Pinned ok' } },
-    }))
-    expect(parseToolOutput<{ ticketId: string }>(execReportPinned).payload.ticketId).toBe(executorTicketId)
-
-    const execReportMismatch = await executorPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/call',
-      params: { name: 'famlr_report', arguments: { ticketId: 'other-ticket', state: 'progress', summary: 'Mismatch' } },
-    }))
-    expect((execReportMismatch.result as ToolCallResultPayload).isError).toBe(true)
-    expect((execReportMismatch.result as ToolCallResultPayload).content[0].text).toContain('does not match pinned ticket')
-
-    const execUnsubForbidden = await executorPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 3,
-      method: 'tools/call',
-      params: { name: 'famlr_subscription', arguments: { action: 'unsubscribe', threadKey: 'local:x' } },
-    }))
-    expect((execUnsubForbidden.result as ToolCallResultPayload).isError).toBe(true)
-    expect((execUnsubForbidden.result as ToolCallResultPayload).content[0].text).toContain('Executor role is not allowed')
-
-    const execSubMismatch = await executorPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 4,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_subscription',
-        arguments: { action: 'followForContext', ticketId: 'other-ticket', thread: { source: 'local', id: 'y' } },
-      },
-    }))
-    expect((execSubMismatch.result as ToolCallResultPayload).isError).toBe(true)
-    expect((execSubMismatch.result as ToolCallResultPayload).content[0].text).toContain('does not match pinned ticket')
-
-    const execSubPinned = await executorPipe.sendLine(JSON.stringify({
-      jsonrpc: '2.0',
-      id: 5,
-      method: 'tools/call',
-      params: {
-        name: 'famlr_subscription',
-        arguments: { action: 'followForContext', thread: { source: 'local', id: 'pinned-ctx' } },
-      },
-    }))
-    expect(parseToolOutput<{ followed: boolean }>(execSubPinned).payload.followed).toBe(true)
-
-    executorPipe.server.close()
+    await exerciseExecutorToolsOverStdio(harness)
   })
 
   it('exercises Cron jobs, quiet hours, catch-up windows, probes, and Cron CLI', async () => {

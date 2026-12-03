@@ -17,6 +17,7 @@ export interface OutboxRow {
   id: string
   source: string
   ticketId?: string
+  assignmentId?: string
   channelKey: string
   kind: OutboundMessage['kind']
   status: OutboxStatus
@@ -40,6 +41,7 @@ interface RawOutboxRow {
   id: string
   source: string
   ticket_id: string | null
+  assignment_id: string | null
   channel_key: string
   kind: OutboundMessage['kind']
   status: OutboxStatus
@@ -56,6 +58,7 @@ function decodeRawOutboxRow(row: SqliteRowRecord): RawOutboxRow {
     id: readSqliteString(row, 'id'),
     source: readSqliteString(row, 'source'),
     ticket_id: readSqliteNullableString(row, 'ticket_id'),
+    assignment_id: readSqliteNullableString(row, 'assignment_id'),
     channel_key: readSqliteString(row, 'channel_key'),
     kind: readSqliteString(row, 'kind') as OutboundMessage['kind'],
     status: readSqliteString(row, 'status') as OutboxStatus,
@@ -101,17 +104,20 @@ export class DurableOutbox implements OutboxPort {
   }
 
   private mapRow(row: RawOutboxRow): OutboxRow {
+    const message = JSON.parse(row.payload) as OutboundMessage
+    const assignmentId = row.assignment_id ?? message.assignmentId
     return {
       id: row.id,
       source: row.source,
       ticketId: row.ticket_id ?? undefined,
+      ...(assignmentId !== undefined && assignmentId !== '' && { assignmentId }),
       channelKey: row.channel_key,
       kind: row.kind,
       status: row.status,
       attempts: row.attempts,
       nextAttemptAt: row.next_attempt_at,
       lastError: row.last_error ?? undefined,
-      message: JSON.parse(row.payload) as OutboundMessage,
+      message,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     }
@@ -133,13 +139,14 @@ export class DurableOutbox implements OutboxPort {
     this.store.db
       .prepare(
         `INSERT OR IGNORE INTO outbox
-         (id, source, ticket_id, channel_key, kind, status, attempts, next_attempt_at, payload, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)`,
+         (id, source, ticket_id, assignment_id, channel_key, kind, status, attempts, next_attempt_at, payload, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)`,
       )
       .run(
         message.idempotencyKey,
         message.channel.source,
         message.ticketId ?? null,
+        message.assignmentId ?? null,
         channelKey,
         message.kind,
         ts,
@@ -167,13 +174,45 @@ export class DurableOutbox implements OutboxPort {
   }
 
   /**
+   * Returns true if a non-withdrawn `result` message already exists for `(ticketId, assignmentId)` (optionally strictly after `sinceIso`).
+   */
+  hasAssignmentResult(ticketId: string, assignmentId: string, sinceIso?: string): boolean {
+    if (sinceIso !== undefined && sinceIso !== '') {
+      const row = this.store.db
+        .prepare(
+          `SELECT 1 FROM outbox
+           WHERE ticket_id = ?
+             AND assignment_id = ?
+             AND kind = 'result'
+             AND status != 'withdrawn'
+             AND created_at > ?
+           LIMIT 1`,
+        )
+        .get(ticketId, assignmentId, sinceIso)
+      return row !== undefined
+    }
+
+    const row = this.store.db
+      .prepare(
+        `SELECT 1 FROM outbox
+         WHERE ticket_id = ?
+           AND assignment_id = ?
+           AND kind = 'result'
+           AND status != 'withdrawn'
+         LIMIT 1`,
+      )
+      .get(ticketId, assignmentId)
+    return row !== undefined
+  }
+
+  /**
    * Returns the current outbox row for `id`, or undefined if not found.
    */
   status(id: string): OutboxRow | undefined {
     const row = this.store.db
       .prepare(SELECT_OUTBOX_BY_ID_SQL)
-      .get(id) as RawOutboxRow | undefined
-    return row ? this.mapRow(row) : undefined
+      .get(id)
+    return row ? this.mapRow(decodeRawOutboxRow(row)) : undefined
   }
 
   /**
@@ -230,10 +269,10 @@ export class DurableOutbox implements OutboxPort {
     let failedLogContext: { source: string, ticketId?: string, channelKey: string, kind: OutboundMessage['kind'], attempts: number, error: string } | undefined
 
     this.store.atomic(() => {
-      const row = this.store.db
+      const rawRow = this.store.db
         .prepare(SELECT_OUTBOX_BY_ID_SQL)
-        .get(id) as RawOutboxRow | undefined
-      if (!row) {
+        .get(id)
+      if (!rawRow) {
         throw new Error(`Unknown outbox message: ${id}`)
       }
 
@@ -251,6 +290,7 @@ export class DurableOutbox implements OutboxPort {
         return
       }
 
+      const row = decodeRawOutboxRow(rawRow)
       const nextAttempts = row.attempts + 1
       const nextStatus: OutboxStatus = nextAttempts >= MAX_BLOCKING_FAILURES ? OutboxStatusValue.Failed : OutboxStatusValue.Pending
       const backoffMs = Math.min(300_000, 5000 * 2 ** row.attempts)

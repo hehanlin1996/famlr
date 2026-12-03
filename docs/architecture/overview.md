@@ -39,14 +39,14 @@ flowchart TB
   Engine <--> Effects
   Effects -->|"Deliver / Spawn"| Host
   Host --> Main & Exec
-  Main & Exec -->|"famlr_route / famlr_reply / famlr_report"| MCP
+  Main & Exec -->|"famlr_decide_candidate / famlr_reply / famlr_complete"| MCP
   MCP --> Bus
   Main & Exec <--> FS
 ```
 
 ## Design Principles
 
-1. **No fragile screen scraping**: Agents communicate exclusively through typed `famlr-mcp` JSON-RPC tools (`famlr_route`, `famlr_reply`, `famlr_report`, `famlr_ack`, `famlr_query`, `famlr_configure`, `famlr_goal`, `famlr_subscription`) and lifecycle hooks.
+1. **No fragile screen scraping**: Agents communicate exclusively through orthogonal typed `famlr-mcp` JSON-RPC tools (`famlr_decide_candidate`, `famlr_dispatch_ticket`, `famlr_followup_ticket`, `famlr_reply`, `famlr_progress`, `famlr_complete`, `famlr_handback`, `famlr_query`, `famlr_configure`, `famlr_goal`, `famlr_wiki_save`, `famlr_context`) and lifecycle hooks.
 2. **Deterministic durability**: Every inbound trigger, evaluation, ticket mutation, effect, and outbound reply is stored atomically in SQLite WAL.
 3. **Strict layer boundaries**: Enforced by ESLint `ts/no-restricted-imports` and `scripts/check-structure.mjs` (each directory under `src/` and `web/src/` contains at most 15 source files).
 4. **Zero-trust local bus**: `BusServer` binds a `0600` Unix domain socket with persistent `admin` and `executor` bearer tokens.

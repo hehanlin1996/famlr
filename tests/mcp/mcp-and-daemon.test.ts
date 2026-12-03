@@ -118,7 +118,7 @@ async function waitFor(isReady: () => boolean | Promise<boolean>, timeoutMs = 30
   throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`)
 }
 
-function createMcpClientHarness(socketPath: string, options?: { role?: 'main' | 'executor', ticketId?: string }) {
+function createMcpClientHarness(socketPath: string, options?: { role?: 'main' | 'executor' | 'cli', ticketId?: string }) {
   const input = new PassThrough()
   const output = new PassThrough()
   const client = new BusClient(socketPath)
@@ -194,7 +194,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     fs.rmSync(temporaryDirectory, { recursive: true, force: true })
   })
 
-  it('exposes exactly the 7 famlr_* tools over stdio JSON-RPC 2.0', async () => {
+  it('exposes role-scoped orthogonal famlr_* tools over stdio JSON-RPC 2.0 (main=9, executor=5, cli=12)', async () => {
     const host = new FakeTerminalHost()
     daemon = new FamlrDaemon({
       famlrHome: temporaryDirectory,
@@ -204,30 +204,53 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     })
     await daemon.start()
 
-    const mcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
-    const initResponse = await mcp.call('initialize', { protocolVersion: '2024-11-05' })
+    const mainMcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
+    const initResponse = await mainMcp.call('initialize', { protocolVersion: '2024-11-05' })
     expect((initResponse.result as { serverInfo: { name: string } }).serverInfo.name).toBe('famlr-mcp')
-    mcp.notify('notifications/initialized')
+    mainMcp.notify('notifications/initialized')
 
-    const listResponse = await mcp.call('tools/list')
-    const toolNames = ((listResponse.result as { tools: Array<{ name: string }> }).tools ?? [])
+    const mainList = await mainMcp.call('tools/list')
+    const mainToolNames = ((mainList.result as { tools: Array<{ name: string }> }).tools ?? [])
       .map(t => t.name)
       .toSorted((a, b) => a.localeCompare(b))
-    expect(toolNames).toEqual([
-      'famlr_ack',
+    expect(mainToolNames).toEqual([
       'famlr_configure',
-      'famlr_dispatch',
+      'famlr_context',
+      'famlr_decide_candidate',
+      'famlr_dispatch_ticket',
+      'famlr_followup_ticket',
       'famlr_goal',
       'famlr_query',
       'famlr_reply',
-      'famlr_report',
-      'famlr_route',
-      'famlr_subscription',
+      'famlr_wiki_save',
     ])
-    mcp.close()
+
+    const executorMcp = createMcpClientHarness(daemon.socketPath, { role: 'executor', ticketId: 'tkt_1' })
+    const execList = await executorMcp.call('tools/list')
+    const execToolNames = ((execList.result as { tools: Array<{ name: string }> }).tools ?? [])
+      .map(t => t.name)
+      .toSorted((a, b) => a.localeCompare(b))
+    expect(execToolNames).toEqual([
+      'famlr_complete',
+      'famlr_context',
+      'famlr_handback',
+      'famlr_progress',
+      'famlr_wiki_save',
+    ])
+
+    const cliMcp = createMcpClientHarness(daemon.socketPath, { role: 'cli' })
+    const cliList = await cliMcp.call('tools/list')
+    const cliToolNames = ((cliList.result as { tools: Array<{ name: string }> }).tools ?? [])
+      .map(t => t.name)
+      .toSorted((a, b) => a.localeCompare(b))
+    expect(cliToolNames).toHaveLength(12)
+
+    mainMcp.close()
+    executorMcp.close()
+    cliMcp.close()
   })
 
-  it('runs trigger -> famlr_route(accept) -> famlr_report(progress/ready) -> famlr_reply(result) end-to-end', async () => {
+  it('runs engine_auto 2-turn direct delivery without waking famlr-main and main_review end-to-end closed loops', async () => {
     const host = new FakeTerminalHost()
     daemon = new FamlrDaemon({
       famlrHome: temporaryDirectory,
@@ -252,7 +275,10 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     })
 
     const client = new BusClient(daemon.socketPath)
-    const sub = await client.submitTrigger({
+    const mainMcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
+
+    // 1) Default deliveryMode: 'engine_auto' -> 2-turn closed loop, atomic direct Outbox enqueue, 0 extra Main wakes
+    const subAuto = await client.submitTrigger({
       id: 'trig-e2e-1',
       source: 'lark',
       threads: [{ source: 'lark', id: 'chat-1' }],
@@ -263,68 +289,104 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
       text: 'Please do task X',
       channel: { source: 'lark', thread: { source: 'lark', id: 'chat-1' } },
     })
-    expect(sub.status).toBe('stored')
+    expect(subAuto.status).toBe('stored')
 
-    // Wait for afterCommit + evalWindowMs to deliver candidate to Main without waiting 5s
     await waitFor(() => host.submittedPrompts.some(p => p.agentName === 'famlr-main'))
-    const mainMcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
+    const evalAuto = daemon.engine.candidate('trig-e2e-1')!
+    expect(evalAuto).toBeDefined()
 
-    const decision = (await mainMcp.callTool('famlr_route', {
+    const decisionAuto = (await mainMcp.callTool('famlr_decide_candidate', {
+      evalId: evalAuto.evalId,
       triggerId: 'trig-e2e-1',
-      outcome: {
+      decision: {
         kind: 'accept',
         title: 'Task X',
         scope: 'Complete task X',
       },
     })) as { ticketId: string }
-    expect(decision.ticketId).toBeTruthy()
-    const ticketId = decision.ticketId
+    expect(decisionAuto.ticketId).toBeTruthy()
+    const autoTicketId = decisionAuto.ticketId
 
-    // Wait for Executor pane to be launched and prompted
-    await waitFor(() => host.submittedPrompts.some(p => p.agentName === `worker-${ticketId}`))
-
-    // Mark famlr-main idle so any wake would immediately submitPrompt
+    await waitFor(() => host.submittedPrompts.some(p => p.agentName === `worker-${autoTicketId}`))
     host.panes.get('famlr-main')!.state = 'idle'
-    const mainPromptsBeforeProgress = host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length
+    const mainPromptsBeforeAutoWorker = host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length
+    expect(mainPromptsBeforeAutoWorker).toBe(1)
 
-    const execMcp = createMcpClientHarness(daemon.socketPath, { role: 'executor', ticketId })
-    await execMcp.callTool('famlr_report', {
-      state: 'progress',
+    const execAutoMcp = createMcpClientHarness(daemon.socketPath, { role: 'executor', ticketId: autoTicketId })
+    await execAutoMcp.callTool('famlr_progress', {
+      mode: 'milestone',
       summary: 'Halfway through X',
     })
+    await execAutoMcp.callTool('famlr_complete', {
+      outcome: 'ready',
+      summary: 'Done X directly',
+    })
 
-    // Give microtasks/effects a moment to run and confirm Main was NOT woken
     await new Promise(r => setTimeout(r, 80))
-    expect(host.submittedPrompts.filter(p => p.agentName === 'famlr-main')).toHaveLength(
-      mainPromptsBeforeProgress,
-    )
+    expect(host.submittedPrompts.filter(p => p.agentName === 'famlr-main')).toHaveLength(mainPromptsBeforeAutoWorker)
+    const autoClaimed = await client.claimOutbox('lark', 10, 'chat-1')
+    expect(autoClaimed).toHaveLength(1)
+    expect(autoClaimed[0].kind).toBe('result')
+    expect(autoClaimed[0].message.text).toBe('Done X directly')
+    execAutoMcp.close()
 
-    // Now report ready -> Main MUST be woken with summary
-    await execMcp.callTool('famlr_report', {
-      state: 'ready',
-      summary: 'Done X',
+    // 2) Explicit deliveryMode: 'main_review' -> wakes famlr-main -> famlr_reply(result)
+    const subReview = await client.submitTrigger({
+      id: 'trig-e2e-2',
+      source: 'lark',
+      threads: [{ source: 'lark', id: 'chat-2' }],
+      actor: { source: 'lark', id: 'ou_owner', name: 'Owner' },
+      isOwner: true,
+      addressed: 'direct',
+      strength: 'explicit',
+      text: 'Please do reviewed task Y',
+      channel: { source: 'lark', thread: { source: 'lark', id: 'chat-2' } },
+    })
+    expect(subReview.status).toBe('stored')
+
+    await waitFor(() => host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length === 2)
+    const evalReview = daemon.engine.candidate('trig-e2e-2')!
+    const decisionReview = (await mainMcp.callTool('famlr_decide_candidate', {
+      evalId: evalReview.evalId,
+      triggerId: 'trig-e2e-2',
+      decision: {
+        kind: 'accept',
+        title: 'Task Y',
+        scope: 'Complete task Y',
+        deliveryMode: 'main_review',
+      },
+    })) as { ticketId: string }
+    const reviewTicketId = decisionReview.ticketId
+
+    await waitFor(() => host.submittedPrompts.some(p => p.agentName === `worker-${reviewTicketId}`))
+    host.panes.get('famlr-main')!.state = 'idle'
+    const mainPromptsBeforeReviewComplete = host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length
+
+    const execReviewMcp = createMcpClientHarness(daemon.socketPath, { role: 'executor', ticketId: reviewTicketId })
+    await execReviewMcp.callTool('famlr_complete', {
+      outcome: 'ready',
+      summary: 'Draft Y ready',
     })
 
     await waitFor(
-      () => host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length > mainPromptsBeforeProgress,
+      () => host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length > mainPromptsBeforeReviewComplete,
     )
     const latestMainPrompt = host.submittedPrompts.findLast(p => p.agentName === 'famlr-main')!
-    expect(latestMainPrompt.text).toContain('Done X')
+    expect(latestMainPrompt.text).toContain('Draft Y ready')
 
-    // Main sends final result via famlr_reply (without explicit channel -> resolved from ticket)
     await mainMcp.callTool('famlr_reply', {
       purpose: 'result',
-      ticketId,
-      text: 'Here is X',
+      ticketId: reviewTicketId,
+      text: 'Here is Y',
     })
 
-    const outboxItems = await client.claimOutbox('lark', 10)
-    expect(outboxItems.some(item => item.kind === 'result' && item.message.text === 'Here is X')).toBe(
-      true,
-    )
+    const reviewClaimed = await client.claimOutbox('lark', 10, 'chat-2')
+    expect(reviewClaimed).toHaveLength(1)
+    expect(reviewClaimed[0].kind).toBe('result')
+    expect(reviewClaimed[0].message.text).toBe('Here is Y')
 
     mainMcp.close()
-    execMcp.close()
+    execReviewMcp.close()
   })
 
   it('famlr_configure updates policy revision and triggers SourceSupervisor.sync()', async () => {
@@ -341,7 +403,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     const mcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
 
     await mcp.callTool('famlr_configure', {
-      target: 'policy',
+      action: 'patchPolicy',
       policy: {
         ownerOpenId: 'ou_123',
         maxWorkers: 4,
@@ -352,7 +414,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
 
     const markerFile = path.join(temporaryDirectory, 'source-ran.txt')
     await mcp.callTool('famlr_configure', {
-      target: 'source',
+      action: 'upsertSource',
       source: {
         id: 'test-interval',
         title: 'Test Interval',
@@ -507,12 +569,11 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     mcp.notify('notifications/initialized')
 
     const configured = await mcp.callTool('famlr_configure', {
-      target: 'policy',
+      action: 'patchPolicy',
       policy: {
         paused: true,
         maxWorkers: 5,
       },
-      actor: 'ou_owner',
       reason: 'pause and scale workers',
     }) as { revision: number }
 
@@ -535,11 +596,11 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
 
     const mcp = createMcpClientHarness(daemon.socketPath, { role: 'main' })
     await mcp.callTool('famlr_configure', {
-      target: 'policy',
+      action: 'patchPolicy',
       policy: { ownerOpenId: 'ou_owner', sourceCrudApproval: 'auto' },
     })
     await mcp.callTool('famlr_configure', {
-      target: 'source',
+      action: 'upsertSource',
       source: {
         id: 'feishu',
         title: 'Feishu',
@@ -551,7 +612,7 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
       },
     })
     await mcp.callTool('famlr_configure', {
-      target: 'source',
+      action: 'upsertSource',
       source: {
         id: 'feishu-obs',
         title: 'Feishu Observe',
@@ -643,9 +704,11 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     expect(observeResult.shouldReact).toBeUndefined()
 
     // 6. Fanned out to an own ticket -> shouldReact: true
-    const accepted = await mcp.callTool('famlr_route', {
+    const reactEval = daemon.engine.candidate('trig-react-human')!
+    const accepted = await mcp.callTool('famlr_decide_candidate', {
+      evalId: reactEval.evalId,
       triggerId: 'trig-react-human',
-      outcome: { kind: 'accept', title: 'React ticket', scope: 'Handle om_1' },
+      decision: { kind: 'accept', title: 'React ticket', scope: 'Handle om_1' },
     }) as { ticketId: string }
     expect(accepted.ticketId).toBeTruthy()
 
@@ -693,12 +756,12 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
 
       // Add a failing daemon source via famlr_configure so policy.reload + SourceSupervisor logs fire
       await mcp.callTool('famlr_configure', {
-        target: 'policy',
+        action: 'patchPolicy',
         policy: { sourceCrudApproval: 'auto' },
       })
       const childScript = String.raw`process.stderr.write('child stderr line\n'); process.exit(2)`
       await mcp.callTool('famlr_configure', {
-        target: 'source',
+        action: 'upsertSource',
         source: {
           id: 'noisy-source',
           title: 'Noisy Source',
@@ -725,9 +788,11 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
 
       await waitFor(() => stderrLogs.join('').includes('[daemon] eval.started'))
 
-      const routeResult = await mcp.callTool('famlr_route', {
+      const logEval = daemon.engine.candidate('trig-log-1')!
+      const routeResult = await mcp.callTool('famlr_decide_candidate', {
+        evalId: logEval.evalId,
         triggerId: 'trig-log-1',
-        outcome: { kind: 'accept', title: 'Logged ticket', scope: 'Verify lifecycle logs' },
+        decision: { kind: 'accept', title: 'Logged ticket', scope: 'Verify lifecycle logs' },
       }) as { ticketId: string }
 
       await waitFor(() => stderrLogs.join('').includes('[supervisor] source.backoff'))
@@ -770,14 +835,14 @@ describe('famlr-mcp stdio server & FamlrDaemon', () => {
     mcp.notify('notifications/initialized')
 
     await mcp.callTool('famlr_configure', {
-      target: 'policy',
+      action: 'patchPolicy',
       policy: {
         ownerOpenId: 'ou_owner',
         executorDrivers: { codex: { enabled: false, defaultModel: 'o3' } },
       },
     })
     await mcp.callTool('famlr_configure', {
-      target: 'policy',
+      action: 'patchPolicy',
       policy: {
         executorDrivers: { codex: { description: 'Tests only' } },
       },
@@ -1112,7 +1177,7 @@ describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
     }
   })
 
-  it('enforces executor MCP least-privilege tool list, blocks unsubscribe, and enforces ticketId pinning', async () => {
+  it('enforces executor MCP least-privilege tool list and cross-ticket forgery pinning on complete/progress/handback', async () => {
     const dummyClient = new BusClient(path.join(temporaryDirectory, 'unused.sock'))
 
     const executorTools = createMcpTools({
@@ -1121,47 +1186,56 @@ describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
       ticketId: 'tkt_pinned',
     })
     expect(executorTools.map(tool => tool.name).toSorted((a, b) => a.localeCompare(b))).toEqual([
-      'famlr_ack',
-      'famlr_report',
-      'famlr_subscription',
+      'famlr_complete',
+      'famlr_context',
+      'famlr_handback',
+      'famlr_progress',
+      'famlr_wiki_save',
     ])
 
-    for (const role of ['main', 'cli', undefined] as const) {
+    expect(createMcpTools({ client: dummyClient, role: 'main' })).toHaveLength(9)
+    for (const role of ['cli', undefined] as const) {
       const fullTools = createMcpTools({ client: dummyClient, role })
-      expect(fullTools).toHaveLength(9)
+      expect(fullTools).toHaveLength(12)
     }
 
     const byName = new Map(executorTools.map(tool => [tool.name, tool]))
     await expect(
-      byName.get('famlr_subscription')!.handler({
-        action: 'unsubscribe',
-        threadKey: 'th_1',
-      }),
-    ).rejects.toThrow(/unsubscribe/)
-
-    await expect(
-      byName.get('famlr_ack')!.handler({
+      byName.get('famlr_complete')!.handler({
+        outcome: 'ready',
+        summary: 'done',
         ticketId: 'tkt_other',
-        triggerId: 'trig_1',
-        text: 'hi',
       }),
     ).rejects.toThrow(/pinned ticket/)
 
     await expect(
-      byName.get('famlr_report')!.handler({
-        ticketId: 'tkt_other',
-        state: 'progress',
+      byName.get('famlr_progress')!.handler({
+        mode: 'milestone',
         summary: 'working',
+        ticketId: 'tkt_other',
       }),
     ).rejects.toThrow(/pinned ticket/)
 
     await expect(
-      byName.get('famlr_subscription')!.handler({
-        action: 'followForContext',
+      byName.get('famlr_handback')!.handler({
+        inputId: 'inp_1',
+        reason: 'unrelated',
         ticketId: 'tkt_other',
-        thread: { source: 'local', id: 'ctx-1' },
       }),
     ).rejects.toThrow(/pinned ticket/)
+
+    const unpinnedTools = new Map(
+      createMcpTools({ client: dummyClient, role: 'executor' }).map(tool => [tool.name, tool]),
+    )
+    await expect(
+      unpinnedTools.get('famlr_complete')!.handler({ outcome: 'ready', summary: 'done' }),
+    ).rejects.toThrow(/requires ticketId/)
+    await expect(
+      unpinnedTools.get('famlr_progress')!.handler({ mode: 'milestone', summary: 'step' }),
+    ).rejects.toThrow(/requires ticketId/)
+    await expect(
+      unpinnedTools.get('famlr_handback')!.handler({ inputId: 'inp_1', reason: 'off' }),
+    ).rejects.toThrow(/requires ticketId/)
   })
 
   it('writes 0o600 runtime/bus.token on daemon start, removes on stop, and scopes main vs executor tokens', async () => {
@@ -1325,27 +1399,33 @@ describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
       text: 'Check fallback',
     })
     await waitFor(() => host.submittedPrompts.some(p => p.agentName === 'famlr-main'))
-    const decided = await client.rpc<{ ticketId?: string }>({
-      method: 'route',
+    const fallbackEval = daemon.engine.candidate(submitted.id)!
+    const mainTools = createMcpTools({ client, role: 'main' })
+    const decideTool = mainTools.find(t => t.name === 'famlr_decide_candidate')!
+    const decided = await decideTool.handler({
+      evalId: fallbackEval.evalId,
       triggerId: submitted.id,
-      outcome: { kind: 'accept', title: 'Fallback test', scope: 'Check fallback', slug: 'fallback-test' },
-    })
+      decision: {
+        kind: 'accept',
+        title: 'Fallback test',
+        scope: 'Check fallback',
+        slug: 'fallback-test',
+        deliveryMode: 'main_review',
+      },
+    }) as { ticketId?: string }
     const ticketId = decided.ticketId!
     await daemon.runPass()
 
-    // Clear main turn from route/candidate if any, then report ready
+    // Clear main turn from route/candidate if any, then complete via famlr_complete
     host.setAgentState('famlr-main', 'idle')
     await client.rpc({ method: 'hookEvent', event: { agentName: 'famlr-main', event: 'stop' } })
 
     const mainPromptsBefore = host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length
-    await client.rpc({
-      method: 'report',
-      ticketId,
-      report: {
-        state: 'ready',
-        summary: 'Worker completed fallback summary',
-        at: new Date().toISOString(),
-      },
+    const executorTools = createMcpTools({ client, role: 'executor', ticketId })
+    const completeTool = executorTools.find(t => t.name === 'famlr_complete')!
+    await completeTool.handler({
+      outcome: 'ready',
+      summary: 'Worker completed fallback summary',
     })
     await waitFor(
       () => host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length > mainPromptsBefore,
@@ -1400,11 +1480,20 @@ describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
       text: 'Check no duplicate',
     })
     await waitFor(() => host.submittedPrompts.some(p => p.agentName === 'famlr-main'))
-    const decided = await client.rpc<{ ticketId?: string }>({
-      method: 'route',
+    const noDupEval = daemon.engine.candidate(submitted.id)!
+    const mainMcpForDecide = createMcpTools({ client, role: 'main' })
+    const decideTool = mainMcpForDecide.find(t => t.name === 'famlr_decide_candidate')!
+    const decided = await decideTool.handler({
+      evalId: noDupEval.evalId,
       triggerId: submitted.id,
-      outcome: { kind: 'accept', title: 'No dup test', scope: 'Check no dup', slug: 'no-dup-test' },
-    })
+      decision: {
+        kind: 'accept',
+        title: 'No dup test',
+        scope: 'Check no dup',
+        slug: 'no-dup-test',
+        deliveryMode: 'main_review',
+      },
+    }) as { ticketId?: string }
     const ticketId = decided.ticketId!
     await daemon.runPass()
 
@@ -1412,15 +1501,11 @@ describe('famlr_goal MCP tool, cascade closeout, and famlr goals CLI', () => {
     await client.rpc({ method: 'hookEvent', event: { agentName: 'famlr-main', event: 'stop' } })
 
     const mainPromptsBefore = host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length
-    const reportedAt = new Date().toISOString()
-    await client.rpc({
-      method: 'report',
-      ticketId,
-      report: {
-        state: 'ready',
-        summary: 'Raw worker summary',
-        at: reportedAt,
-      },
+    const execMcpTools = createMcpTools({ client, role: 'executor', ticketId })
+    const completeTool = execMcpTools.find(t => t.name === 'famlr_complete')!
+    await completeTool.handler({
+      outcome: 'ready',
+      summary: 'Raw worker summary',
     })
     await waitFor(
       () => host.submittedPrompts.filter(p => p.agentName === 'famlr-main').length > mainPromptsBefore,

@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DriverKindValue } from '../../shared/constants.ts'
 import { ensureGitInfoExclude } from './skill-injection.ts'
-import { writeCommonRuntimeFiles } from './types.ts'
+import { hookCommand, writeCommonRuntimeFiles } from './types.ts'
 
 function stagePiProjectMcpConfig(cwd: string, mcpConfigPath: string): void {
   const piDirectory = path.join(cwd, '.pi')
@@ -13,13 +13,14 @@ function stagePiProjectMcpConfig(cwd: string, mcpConfigPath: string): void {
 }
 
 /**
- * Generates launch specs, mcp.json, and prompt.md for `pi` coding assistant.
+ * Generates launch specs, mcp.json, prompt.md, and symmetric stop hooks for `pi` coding assistant.
  */
 export class PiDriver implements AgentDriver {
   readonly kind: DriverKind = DriverKindValue.Pi
 
   prepareLaunch(context: DriverLaunchContext): DriverLaunchSpec {
-    const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, {})
+    const hooksPayload = { stop: hookCommand(context, 'stop') }
+    const { mcpConfigPath, promptPath, hooksPath, env } = writeCommonRuntimeFiles(context, hooksPayload)
     stagePiProjectMcpConfig(context.cwd, mcpConfigPath)
 
     const arguments_: string[] = ['--append-system-prompt', promptPath]

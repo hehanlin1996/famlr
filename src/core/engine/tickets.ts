@@ -1,6 +1,8 @@
+import type { TicketDeliveryModeValue } from '../../shared/constants.ts'
 import type { Assignment, Mandate, ThreadReference, Ticket, TicketEnded, TicketInput, Trigger } from '../domain/model.ts'
 import type { PartDependencies } from './part.ts'
 import type { Replies } from './replies.ts'
+import { TicketDeliveryMode } from '../../shared/constants.ts'
 import { isoTime, key, threadKey } from '../../shared/ids.ts'
 import { slugifyTitle } from '../../shared/slug.ts'
 import { DomainError } from '../domain/errors.ts'
@@ -15,10 +17,44 @@ import { resetStallOnExternalInput } from './watchdog.ts'
 
 const TICKET_UPDATED_EVENT = 'ticket.updated'
 
+export interface CreateTicketFromTriggerOptions {
+  title: string
+  scope: string
+  slug?: string
+  mandate?: Mandate
+  driver?: string
+  model?: string
+  repo?: string
+  deliveryMode?: TicketDeliveryModeValue
+  silentWhenReady?: boolean
+}
+
 function extractGoalId(trigger: Trigger): string | undefined {
   return typeof trigger.meta.goalId === 'string' && trigger.meta.goalId !== ''
     ? trigger.meta.goalId
     : undefined
+}
+
+function resolveTriggerSilentWhenReady(trigger: Trigger, explicit: boolean | undefined): boolean | undefined {
+  if (explicit !== undefined) {
+    return explicit
+  }
+  return trigger.meta.silentUpkeep === true || trigger.meta.upkeep === true ? true : undefined
+}
+
+function buildOptionalTriggerTicketFields(
+  trigger: Trigger,
+  options: CreateTicketFromTriggerOptions,
+): Partial<Ticket> {
+  const goalId = extractGoalId(trigger)
+  const repo = options.repo !== undefined && options.repo !== '' ? options.repo : undefined
+  const silentWhenReady = resolveTriggerSilentWhenReady(trigger, options.silentWhenReady)
+  return {
+    ...(goalId !== undefined && { goalId }),
+    ...(repo !== undefined && { repo }),
+    ...(silentWhenReady !== undefined && { silentWhenReady }),
+    ...(options.mandate !== undefined && { mandate: options.mandate }),
+  }
 }
 
 /**
@@ -91,13 +127,11 @@ export class Tickets {
   createFromTrigger(
     trigger: Trigger,
     triggerIds: string[],
-    options: { title: string, scope: string, slug?: string, mandate?: Mandate, driver?: string, model?: string },
+    options: CreateTicketFromTriggerOptions,
   ): Ticket {
     const now = isoTime(this.deps.now())
     const ticketId = key('ticket', trigger.id)
     const slug = options.slug ?? slugifyTitle(options.title)
-    const goalId = extractGoalId(trigger)
-
     const allTriggerIds = triggerIds.length > 0 ? triggerIds : [trigger.id]
     const inputs = this.collectTriggerInputs(ticketId, trigger, allTriggerIds)
 
@@ -106,8 +140,8 @@ export class Tickets {
       slug,
       title: options.title,
       scope: options.scope,
-      ...(goalId !== undefined && { goalId }),
-      ...(options.mandate !== undefined && { mandate: options.mandate }),
+      ...buildOptionalTriggerTicketFields(trigger, options),
+      deliveryMode: options.deliveryMode ?? TicketDeliveryMode.EngineAuto,
       origin: {
         triggerId: trigger.id,
         triggerIds: allTriggerIds,
@@ -392,7 +426,7 @@ export class Tickets {
   }
 
   /**
-  Exposed for replies dependency check if needed.
+   * Exposed for replies dependency check if needed.
    */
   getReplies(): Replies {
     return this.replies

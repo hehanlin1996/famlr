@@ -39,14 +39,14 @@ flowchart TB
   Engine <--> Effects
   Effects -->|"Deliver / Spawn"| Host
   Host --> Main & Exec
-  Main & Exec -->|"famlr_route / famlr_reply / famlr_report"| MCP
+  Main & Exec -->|"famlr_decide_candidate / famlr_reply / famlr_complete"| MCP
   MCP --> Bus
   Main & Exec <--> FS
 ```
 
 ## 核心设计原则
 
-1. **告别脆弱的终端抓屏**：Agent 全部通过强类型 `famlr-mcp` 工具（`famlr_route`、`famlr_reply`、`famlr_report` 等）与生命周期 Hook 反向回调控制面。
+1. **告别脆弱的终端抓屏**：Agent 全部通过正交强类型 `famlr-mcp` 工具（`famlr_decide_candidate`、`famlr_dispatch_ticket`、`famlr_reply`、`famlr_progress`、`famlr_complete`、`famlr_handback`、`famlr_wiki_save`、`famlr_context` 等）与生命周期 Hook 反向回调控制面。
 2. **确定性持久化**：所有 Trigger、Eval、Ticket 变更、副作用队列和 Outbox 消息均在 SQLite WAL 事务内原子落盘。
 3. **严格的模块边界**：由 ESLint `ts/no-restricted-imports` 与 `scripts/check-structure.mjs` 强制约束（`src/` 与 `web/src/` 下每个子目录最多 15 个源文件）。
 4. **最小权限本地总线**：`BusServer` 监听 `0600` Unix Domain Socket，并按 `admin`（Main/CLI/Web）与 `executor`（Worker）角色隔离权限。

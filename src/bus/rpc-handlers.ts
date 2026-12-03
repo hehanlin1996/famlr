@@ -1,20 +1,76 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import type { DecisionOutcome, Engine, Goal, PolicyView } from '../core/index.ts'
+import type {
+  ChannelReference,
+  Decision,
+  Engine,
+  Goal,
+  PolicyView,
+  ReplyRequest,
+  Ticket,
+  WorkerReport,
+} from '../core/index.ts'
 import type { DurableOutbox, GoalCascadeResult, PolicyConfig, SqliteStore } from '../store/index.ts'
+import type { ContextCommandRunner } from './fetch-context.ts'
 import type { RpcRequest } from './protocol.ts'
+import type { PendingSourceApproval } from './rpc-approvals.ts'
+import type { CandidateDecisionRpcInput } from './rpc-candidate-handback.ts'
+import type { WikiTaskQueue } from './wiki-save.ts'
 import { Buffer } from 'node:buffer'
 import { randomUUID } from 'node:crypto'
-import { ApprovalModeValue, BuiltinSourceId } from '../shared/constants.ts'
+import { latestAssignment } from '../core/index.ts'
 import { isBusRpcAllowed, isConstantTimeTokenMatch } from '../shared/permissions.ts'
-import { buildUpdatedGoalStatus, cascadeDisableGoalSources, mergePolicyConfig, PolicyConfigSchema, queryTraceOnDatabase } from '../store/index.ts'
+import { buildUpdatedGoalStatus, cascadeDisableGoalSources, queryTraceOnDatabase } from '../store/index.ts'
+import { handleRpcFetchContext } from './fetch-context.ts'
+import { handleRpcConfigure } from './rpc-approvals.ts'
+import { handleRpcDecideCandidate, handleRpcHandback, handleRpcRoute } from './rpc-candidate-handback.ts'
 import { handleRpcDispatch } from './rpc-dispatch.ts'
+import { handleRpcWikiSave } from './wiki-save.ts'
 
 export type { BusAuthRole } from '../shared/permissions.ts'
+export type { CandidateDecisionRpcInput } from './rpc-candidate-handback.ts'
+
+export interface OutboundAttachmentPayload {
+  path: string
+  kind?: 'image' | 'file'
+  name?: string
+}
+
+interface ExtendedReplyRequest extends ReplyRequest {
+  assignmentId?: string
+  attachments?: OutboundAttachmentPayload[]
+  card?: Record<string, unknown>
+}
+
+interface ExtendedWorkerReport extends WorkerReport {
+  attachments?: OutboundAttachmentPayload[]
+  card?: Record<string, unknown>
+}
+
+export type BusRpcEngine = Omit<Engine, 'decideCandidate' | 'handbackByInput'> & {
+  decideCandidate?: (options: {
+    evalId: string
+    triggerId: string
+    decision: CandidateDecisionRpcInput
+  }) => Decision | Ticket
+  handbackByInput?: (options: {
+    ticketId: string
+    inputId: string
+    reason: string
+    scopeRelation?: 'handback_to_main' | 'ignore_unrelated'
+  }) => { handedBack: boolean, triggerId?: string }
+}
 
 export interface BusRpcContext {
   store: SqliteStore
   outbox: DurableOutbox
-  engine: Engine
+  engine: BusRpcEngine
+  famlrHome?: string
+  wikiDir?: string
+  isMcpOrigin?: boolean
+  pendingApprovals?: Map<string, PendingSourceApproval>
+  enqueueWikiTask?: WikiTaskQueue
+  resolveAlertChannel?: () => ChannelReference | undefined
+  execContextCommand?: ContextCommandRunner
   resolvePolicyView: () => PolicyView
   validateRouteDriver?: (driver: string | undefined, policy: PolicyConfig) => string | undefined
   ensureGoalWikiFile?: (goal: Goal) => void
@@ -72,9 +128,16 @@ export function sendJson(response: ServerResponse, statusCode: number, payload: 
   response.end(body)
 }
 
+const BAD_REQUEST_CODE = 'badRequest'
+const NOT_FOUND_CODE = 'notFound'
+const TICKET_ID_FIELD = 'ticketId'
+const THREAD_KEY_FIELD = 'threadKey'
+const TRIGGER_ID_FIELD = 'triggerId'
+const REASON_FIELD = 'reason'
+
 function requireNonEmpty(value: string | undefined, label: string): string {
   if (value === undefined || value === '') {
-    throw new HttpError(400, 'badRequest', `${label} is required`)
+    throw new HttpError(400, BAD_REQUEST_CODE, `${label} is required`)
   }
   return value
 }
@@ -88,43 +151,6 @@ function slugifyGoalInput(raw: string): string {
     .join('-')
 }
 
-function validateRouteDriver(context: BusRpcContext, driver: string | undefined): void {
-  if (!context.validateRouteDriver) {
-    return
-  }
-  const policy = context.store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
-  const errorMessage = context.validateRouteDriver(driver, policy)
-  if (errorMessage !== undefined) {
-    throw new HttpError(400, 'invalidDriver', errorMessage)
-  }
-}
-
-function handleRpcRoute(context: BusRpcContext, request: Extract<RpcRequest, { method: 'route' }>): unknown {
-  const { engine } = context
-  if (request.attachTicketId !== undefined && request.attachTicketId !== '') {
-    return engine.attach(request.attachTicketId, request.triggerId, request.note)
-  }
-  if (!request.outcome) {
-    throw new HttpError(400, 'badRequest', 'route requires outcome or attachTicketId')
-  }
-  if (request.outcome.kind === 'accept') {
-    validateRouteDriver(context, request.outcome.driver)
-  }
-  const normalizedOutcome = {
-    ...request.outcome,
-    ...(request.outcome.reasons && {
-      reasons: request.outcome.reasons.map(({ message, detail, ...rest }) => {
-        const resolvedDetail = detail ?? message
-        return {
-          ...rest,
-          ...(resolvedDetail !== undefined && { detail: resolvedDetail }),
-        }
-      }),
-    }),
-  }
-  return engine.decide(request.triggerId, normalizedOutcome as DecisionOutcome)
-}
-
 function handleRpcSubscription(
   context: BusRpcContext,
   request: Extract<RpcRequest, { method: 'subscription' }>,
@@ -132,36 +158,78 @@ function handleRpcSubscription(
   const { engine } = context
   switch (request.action) {
     case 'unsubscribe': {
-      const threadKey = requireNonEmpty(request.threadKey, 'threadKey')
-      return { unsubscribed: engine.unsubscribe(threadKey) }
+      const threadKeyValue = requireNonEmpty(request.threadKey, THREAD_KEY_FIELD)
+      return { unsubscribed: engine.unsubscribe(threadKeyValue) }
     }
     case 'followForContext': {
-      const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
+      const ticketId = requireNonEmpty(request.ticketId, TICKET_ID_FIELD)
       if (!request.thread) {
-        throw new HttpError(400, 'badRequest', 'ticketId and thread are required')
+        throw new HttpError(400, BAD_REQUEST_CODE, 'ticketId and thread are required')
       }
       return { followed: engine.followForContext(ticketId, request.thread) }
     }
     case 'markUnrelated': {
-      const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
-      const threadKey = requireNonEmpty(request.threadKey, 'threadKey')
-      const reason = requireNonEmpty(request.reason, 'reason')
-      engine.markUnrelated(ticketId, threadKey, reason)
+      const ticketId = requireNonEmpty(request.ticketId, TICKET_ID_FIELD)
+      const threadKeyValue = requireNonEmpty(request.threadKey, THREAD_KEY_FIELD)
+      const reason = requireNonEmpty(request.reason, REASON_FIELD)
+      engine.markUnrelated(ticketId, threadKeyValue, reason)
       return { ok: true }
     }
     case 'handback': {
-      const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
-      const triggerId = requireNonEmpty(request.triggerId, 'triggerId')
-      const reason = requireNonEmpty(request.reason, 'reason')
+      const ticketId = requireNonEmpty(request.ticketId, TICKET_ID_FIELD)
+      const triggerId = requireNonEmpty(request.triggerId, TRIGGER_ID_FIELD)
+      const reason = requireNonEmpty(request.reason, REASON_FIELD)
       return { handedBack: engine.handback(ticketId, triggerId, reason) }
     }
+  }
+}
+
+type CompactableTicket = Ticket & {
+  deliveryMode?: 'engine_auto' | 'main_review'
+}
+
+function resolveTicketStatusLabel(ticket: Ticket): string {
+  if (ticket.ended !== undefined) {
+    return ticket.ended.reason
+  }
+  const latest = latestAssignment(ticket)
+  return latest?.report?.state ?? latest?.state ?? 'queued'
+}
+
+function resolveCompactDeliveryMode(ticket: CompactableTicket): 'engine_auto' | 'main_review' {
+  if (ticket.deliveryMode !== undefined) {
+    return ticket.deliveryMode
+  }
+  return ticket.goalId !== undefined || ticket.parentTicketId !== undefined ? 'main_review' : 'engine_auto'
+}
+
+function toCompactTicketItem(ticket: CompactableTicket): Record<string, unknown> {
+  return {
+    id: ticket.id,
+    slug: ticket.slug,
+    title: ticket.title,
+    status: resolveTicketStatusLabel(ticket),
+    deliveryMode: resolveCompactDeliveryMode(ticket),
+    goalId: ticket.goalId,
+    parentTicketId: ticket.parentTicketId,
+    ended: ticket.ended,
+    updatedAt: ticket.updatedAt,
   }
 }
 
 function handleRpcQuery(context: BusRpcContext, request: Extract<RpcRequest, { method: 'query' }>): unknown {
   const { store, outbox } = context
   const handlers: Record<Extract<RpcRequest, { method: 'query' }>['target'], () => unknown> = {
-    tickets: () => store.query.tickets({ limit: request.limit, offset: request.offset, ended: request.ended }),
+    tickets: () => {
+      const page = store.query.tickets({ limit: request.limit, offset: request.offset, ended: request.ended })
+      if (request.compact === true) {
+        return {
+          items: page.items.map(ticket => toCompactTicketItem(ticket)),
+          total: page.total,
+        }
+      }
+      return page
+    },
     triggers: () => store.query.triggers({
       limit: request.limit,
       offset: request.offset,
@@ -178,7 +246,7 @@ function handleRpcQuery(context: BusRpcContext, request: Extract<RpcRequest, { m
       const id = requireNonEmpty(request.id, 'id')
       const ticket = store.tickets.get(id)
       if (!ticket) {
-        throw new HttpError(404, 'notFound', `Unknown ticket: ${id}`)
+        throw new HttpError(404, NOT_FOUND_CODE, `Unknown ticket: ${id}`)
       }
       return ticket
     },
@@ -205,102 +273,6 @@ function handleRpcQuery(context: BusRpcContext, request: Extract<RpcRequest, { m
   return handlers[request.target]()
 }
 
-function configurePolicy(context: BusRpcContext, request: Extract<RpcRequest, { method: 'configure' }>): unknown {
-  if (!request.policy) {
-    throw new HttpError(400, 'badRequest', 'policy is required')
-  }
-  const { store } = context
-  const nextPolicy = request.replace === true
-    ? PolicyConfigSchema.parse(request.policy)
-    : mergePolicyConfig(store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({}), request.policy)
-  const version = store.policyVersions.save(nextPolicy, request.actor ?? 'rpc')
-  context.onPolicyOrSourcesChanged?.()
-  return version
-}
-
-function isTrustedDirectActor(actor: string | undefined): boolean {
-  if (actor === undefined || actor === '') {
-    return false
-  }
-  return actor === 'web:owner' || actor === 'cli' || actor.startsWith('cli:') || actor.startsWith('web:')
-}
-
-function requiresSourceCrudApproval(
-  context: BusRpcContext,
-  request: Extract<RpcRequest, { method: 'configure' }>,
-): boolean {
-  if (request.approved === true || isTrustedDirectActor(request.actor)) {
-    return false
-  }
-  const policy = context.store.policyVersions.current()?.value ?? PolicyConfigSchema.parse({})
-  return policy.sourceCrudApproval === ApprovalModeValue.RequireApproval
-}
-
-const LOW_RISK_BUILTIN_SOURCE_IDS: ReadonlySet<string> = new Set([
-  BuiltinSourceId.Cron,
-  BuiltinSourceId.Telemetry,
-  BuiltinSourceId.Local,
-])
-
-function isLowRiskBuiltinSourceId(id: string): boolean {
-  return LOW_RISK_BUILTIN_SOURCE_IDS.has(id)
-}
-
-function configureSource(context: BusRpcContext, request: Extract<RpcRequest, { method: 'configure' }>): unknown {
-  if (!request.source) {
-    throw new HttpError(400, 'badRequest', 'source is required')
-  }
-  const { store } = context
-  const isNewSource = !store.sources.get(request.source.id)
-  if (isNewSource && !isLowRiskBuiltinSourceId(request.source.id) && requiresSourceCrudApproval(context, request)) {
-    return {
-      ok: false,
-      approvalRequired: true,
-      action: 'createSource',
-      sourceId: request.source.id,
-      reason: `Creating external source "${request.source.id}" requires owner approval`,
-    }
-  }
-  store.sources.save(request.source)
-  store.sourceVersions.save(store.sources.list(), request.actor ?? 'rpc')
-  context.onPolicyOrSourcesChanged?.()
-  return { ok: true, source: request.source }
-}
-
-function deleteConfiguredSource(context: BusRpcContext, request: Extract<RpcRequest, { method: 'configure' }>): unknown {
-  const id = requireNonEmpty(request.id, 'id')
-  if (requiresSourceCrudApproval(context, request)) {
-    return {
-      ok: false,
-      approvalRequired: true,
-      action: 'deleteSource',
-      sourceId: id,
-      reason: `Deleting source "${id}" requires owner approval`,
-    }
-  }
-  const { store } = context
-  const isDeleted = store.sources.delete(id)
-  if (isDeleted) {
-    store.sourceVersions.save(store.sources.list(), request.actor ?? 'rpc')
-  }
-  context.onPolicyOrSourcesChanged?.()
-  return { deleted: isDeleted }
-}
-
-function handleRpcConfigure(context: BusRpcContext, request: Extract<RpcRequest, { method: 'configure' }>): unknown {
-  switch (request.target) {
-    case 'policy': {
-      return configurePolicy(context, request)
-    }
-    case 'source': {
-      return configureSource(context, request)
-    }
-    case 'deleteSource': {
-      return deleteConfiguredSource(context, request)
-    }
-  }
-}
-
 function assertTicketControlAuthorized(
   context: BusRpcContext,
   actor: Extract<RpcRequest, { method: 'policyAction' }>['actor'],
@@ -322,28 +294,28 @@ function handleRpcPolicyAction(
   const { engine } = context
   switch (request.action) {
     case 'stopTicket': {
-      const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
+      const ticketId = requireNonEmpty(request.ticketId, TICKET_ID_FIELD)
       assertTicketControlAuthorized(context, request.actor, ticketId)
       return engine.stopTicket(ticketId, request.reason)
     }
     case 'retryTicket': {
-      const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
+      const ticketId = requireNonEmpty(request.ticketId, TICKET_ID_FIELD)
       assertTicketControlAuthorized(context, request.actor, ticketId)
       return engine.retryTicket(ticketId)
     }
     case 'reevaluate': {
-      const triggerId = requireNonEmpty(request.triggerId, 'triggerId')
+      const triggerId = requireNonEmpty(request.triggerId, TRIGGER_ID_FIELD)
       return { reevaluated: engine.reevaluate(triggerId) }
     }
     case 'note': {
-      const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
+      const ticketId = requireNonEmpty(request.ticketId, TICKET_ID_FIELD)
       if (request.text === undefined) {
-        throw new HttpError(400, 'badRequest', 'ticketId and text are required')
+        throw new HttpError(400, BAD_REQUEST_CODE, 'ticketId and text are required')
       }
       return engine.note(ticketId, request.text)
     }
     case 'requestStatus': {
-      const ticketId = requireNonEmpty(request.ticketId, 'ticketId')
+      const ticketId = requireNonEmpty(request.ticketId, TICKET_ID_FIELD)
       return { requested: engine.requestStatus(ticketId) }
     }
   }
@@ -378,7 +350,7 @@ function updateGoalStatusFromRpc(
 ): GoalCascadeResult {
   const idOrSlug = requireNonEmpty(request.id ?? request.slug, 'id')
   if (!request.status) {
-    throw new HttpError(400, 'badRequest', 'status is required')
+    throw new HttpError(400, BAD_REQUEST_CODE, 'status is required')
   }
   const { store, engine } = context
   const status = request.status
@@ -388,7 +360,7 @@ function updateGoalStatusFromRpc(
   return store.atomic(() => {
     const existing = store.goals.get(idOrSlug) ?? store.goals.getBySlug(idOrSlug)
     if (!existing) {
-      throw new HttpError(404, 'notFound', `Unknown goal: ${idOrSlug}`)
+      throw new HttpError(404, NOT_FOUND_CODE, `Unknown goal: ${idOrSlug}`)
     }
     const updated = store.goals.update(buildUpdatedGoalStatus(existing, status, nowIso))
     if (status === 'active') {
@@ -425,7 +397,7 @@ function handleRpcGoals(context: BusRpcContext, request: Extract<RpcRequest, { m
       const idOrSlug = requireNonEmpty(request.id ?? request.slug, 'id')
       const goal = store.goals.get(idOrSlug) ?? store.goals.getBySlug(idOrSlug)
       if (!goal) {
-        throw new HttpError(404, 'notFound', `Unknown goal: ${idOrSlug}`)
+        throw new HttpError(404, NOT_FOUND_CODE, `Unknown goal: ${idOrSlug}`)
       }
       return goal
     }
@@ -438,22 +410,30 @@ function handleRpcGoals(context: BusRpcContext, request: Extract<RpcRequest, { m
 export async function dispatchBusRpc(context: BusRpcContext, request: RpcRequest): Promise<unknown> {
   const { engine, store } = context
   const handlers: Record<RpcRequest['method'], () => Promise<unknown> | unknown> = {
+    decideCandidate: () => handleRpcDecideCandidate(context, request as Extract<RpcRequest, { method: 'decideCandidate' }>),
     route: () => handleRpcRoute(context, request as Extract<RpcRequest, { method: 'route' }>),
-    reply: () => engine.reply((request as Extract<RpcRequest, { method: 'reply' }>).request),
+    reply: () => {
+      const replyRequest: ExtendedReplyRequest = (request as Extract<RpcRequest, { method: 'reply' }>).request
+      return engine.reply(replyRequest)
+    },
     ack: () => {
       const ackRequest = request as Extract<RpcRequest, { method: 'ack' }>
       return { acked: engine.ack(ackRequest.ticketId, ackRequest.triggerId, ackRequest.text) }
     },
     report: () => {
       const reportRequest = request as Extract<RpcRequest, { method: 'report' }>
-      return engine.report(reportRequest.ticketId, reportRequest.report)
+      const reportPayload: ExtendedWorkerReport = reportRequest.report
+      return engine.report(reportRequest.ticketId, reportPayload)
     },
+    handback: () => handleRpcHandback(context, request as Extract<RpcRequest, { method: 'handback' }>),
     subscription: () => handleRpcSubscription(context, request as Extract<RpcRequest, { method: 'subscription' }>),
     query: () => handleRpcQuery(context, request as Extract<RpcRequest, { method: 'query' }>),
     configure: () => handleRpcConfigure(context, request as Extract<RpcRequest, { method: 'configure' }>),
     policyAction: () => handleRpcPolicyAction(context, request as Extract<RpcRequest, { method: 'policyAction' }>),
     goals: () => handleRpcGoals(context, request as Extract<RpcRequest, { method: 'goals' }>),
     dispatch: () => handleRpcDispatch(context, request as Extract<RpcRequest, { method: 'dispatch' }>),
+    wikiSave: async () => handleRpcWikiSave(context, request as Extract<RpcRequest, { method: 'wikiSave' }>),
+    fetchContext: async () => handleRpcFetchContext(context, (request as Extract<RpcRequest, { method: 'fetchContext' }>).request),
     hookEvent: async () => {
       const hookRequest = request as Extract<RpcRequest, { method: 'hookEvent' }>
       return context.onHookEvent
